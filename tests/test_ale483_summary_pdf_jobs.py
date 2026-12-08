@@ -4,6 +4,7 @@ import time
 import unittest
 from unittest.mock import patch
 from fastapi.testclient import TestClient
+from PIL import Image, ImageOps
 from pypdf import PdfReader
 from backend.app.main import app
 from backend.app.repositories.summary import normalized_summary_filters
@@ -43,6 +44,42 @@ class SummaryPDFJobTests(unittest.TestCase):
                     self.assertEqual(a.extract_text(),b.extract_text())
                     self.assertEqual(a.get_contents().get_data(),b.get_contents().get_data())
                     self.assertEqual(len(a.images),len(b.images))
+
+    def test_export_extracts_full_size_photos_with_original_detail(self):
+        folder = self.root / "Source" / "1"
+        original = folder / "award.jpg"
+        rotated = folder / "document.jpg"
+        transparent = folder / "transparent.png"
+        small = folder / "small.png"
+        Image.effect_mandelbrot((2401, 1603), (-2.5, -1.5, 1, 1.5), 30).convert("RGB").save(original)
+        exif = Image.Exif()
+        exif[274] = 6
+        Image.linear_gradient("L").resize((811, 579)).save(rotated, exif=exif)
+        Image.new("RGBA", (630, 801), (91, 82, 73, 128)).save(transparent)
+        Image.new("RGB", (13, 9), (29, 21, 12)).save(small)
+        before = {path: path.read_bytes() for path in (original, rotated, transparent, small)}
+
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("update rewards set front_foto='Source/1/award.jpg' where id=10")
+            db.execute("update rewards set front_foto='Source/1/document.jpg' where id=14")
+            db.execute("update person set main_foto='Source/1/transparent.png', card1_foto='Source/1/small.png' where id=1")
+
+        for orientation in ("portrait", "landscape"):
+            job = self.jobs.prepare(self.settings, normalized_summary_filters(name_id="1"),
+                                    "front_foto,main_foto,card1_foto", pdf_orientation=orientation)
+            self.assertEqual(self.wait(job)["state"], "ready")
+            pdf = PdfReader(BytesIO(self.jobs.content(self.settings, job["id"])))
+            extracted = {picture.image.size: picture for page in pdf.pages for picture in page.images}
+            jpeg = extracted[(2401, 1603)].indirect_reference.get_object()
+            self.assertIn("/DCTDecode", jpeg["/Filter"])
+            self.assertEqual(jpeg.get_data(), before[original])
+            for path, size in [(rotated, (579, 811)), (transparent, (630, 801)), (small, (13, 9))]:
+                with self.subTest(orientation=orientation, source=path.name), Image.open(path) as source:
+                    expected = ImageOps.exif_transpose(source)
+                    output = extracted[size].image.convert(expected.mode)
+                    self.assertEqual(output.tobytes(), expected.tobytes())
+
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
 
     def test_real_pause_play_stop_cleanup_double_start_restart(self):
         with sqlite3.connect(self.db_path) as db:

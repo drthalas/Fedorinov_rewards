@@ -54,6 +54,11 @@ def _generate_matrix_pdf(settings_values, payload, directory, connection, pause_
         connection.send(('progress', completed))
 
     try:
+        from reportlab import rl_config
+
+        # This worker has its own process. Binary streams avoid expanding large
+        # original JPEGs by another 25% with ReportLab's default ASCII85 wrapper.
+        rl_config.useA85 = 0
         labels = dict((*SUMMARY_MATRIX_PHOTO_COLUMNS, *SUMMARY_MATRIX_REWARD_PHOTO_COLUMNS))
         labels.update({field: label for field, (_source, label) in SUMMARY_PDF_REWARD_PHOTO_FIELDS.items()})
         columns = [(field, labels[field]) for field in payload['media_columns']]

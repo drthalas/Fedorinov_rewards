@@ -1,6 +1,5 @@
-from io import BytesIO
+from math import ceil
 from pathlib import Path
-from tempfile import TemporaryDirectory
 import unittest
 
 from PIL import Image
@@ -9,8 +8,8 @@ from backend.app.repositories.summary import SUMMARY_MATRIX_PHOTO_COLUMNS, SUMMA
 from backend.app.services.summary_pdf import (
     SUMMARY_PDF_CELL_PADDING,
     SUMMARY_PDF_IMAGE_SPACING,
-    _pdf_ready_image_bytes,
     _summary_pdf_column_widths,
+    _summary_pdf_layout_size,
     _summary_pdf_per_image_height,
     normalize_summary_pdf_media_fields,
     normalize_summary_pdf_sort,
@@ -105,18 +104,13 @@ class SummaryPDFOptionsTests(unittest.TestCase):
         occupied = per_image * image_count + SUMMARY_PDF_IMAGE_SPACING * (image_count - 1)
         self.assertLessEqual(occupied, total_height)
 
-    def test_pdf_ready_image_is_bounded_without_mutating_source(self) -> None:
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / "large.png"
-            Image.new("RGB", (2400, 1600), (70, 90, 110)).save(path)
-            before = path.read_bytes()
-
-            content = _pdf_ready_image_bytes(path, 600, 400)
-
-            with Image.open(BytesIO(content)) as prepared:
-                self.assertLessEqual(prepared.width, 600)
-                self.assertLessEqual(prepared.height, 400)
-            self.assertEqual(path.read_bytes(), before)
+    def test_image_layout_keeps_the_production_thumbnail_geometry(self) -> None:
+        for size in [(2400, 1601), (721, 1200), (2000, 3), (3, 2000), (30, 25)]:
+            for width, height in [(115.1, 142.5), (141.7, 45.9), (1, 140), (140, 1)]:
+                with self.subTest(size=size, width=width, height=height):
+                    reference = Image.new("L", size)
+                    reference.thumbnail((ceil(width * 200 / 72), ceil(height * 200 / 72)))
+                    self.assertEqual(_summary_pdf_layout_size(size, width, height), reference.size)
 
     def test_pdf_typography_uses_larger_bold_identity_and_filters(self) -> None:
         source = (ROOT / "backend/app/services/summary_pdf.py").read_text(encoding="utf-8")

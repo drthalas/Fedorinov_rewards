@@ -4,7 +4,6 @@ from unittest.mock import patch
 
 from backend.app.repositories.summary import normalized_summary_filters
 from backend.app.services.summary_pdf import (
-    SUMMARY_PDF_IMAGE_DPI,
     normalize_summary_pdf_media_fields,
     _summary_pdf_header_text,
 )
@@ -63,14 +62,6 @@ class SummaryPDFLayoutTests(unittest.TestCase):
                 _summary_pdf_header_text(Path("unused.sqlite"), filters, {"rows": []}),
                 "existing filters",
             )
-
-    def test_accepted_render_profile_remains_frozen(self) -> None:
-        source = (ROOT / "backend/app/services/summary_pdf.py").read_text(encoding="utf-8")
-
-        self.assertEqual(SUMMARY_PDF_IMAGE_DPI, 200)
-        self.assertIn("subsampling=0", source)
-        self.assertIn("image._restrictSize(safe_width, safe_height)", source)
-
 
 if __name__ == "__main__":
     unittest.main()

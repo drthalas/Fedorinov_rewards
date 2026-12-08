@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from html import escape
 from io import BytesIO
-from math import ceil
+from math import ceil, floor
 from pathlib import Path
 import re
 from typing import Iterable
@@ -26,8 +26,7 @@ from .media import resolve_media
 
 
 SUMMARY_MATRIX_MAX_COLUMNS = 130
-SUMMARY_PDF_IMAGE_DPI = 200
-SUMMARY_PDF_JPEG_QUALITY = 92
+SUMMARY_PDF_LAYOUT_DPI = 200
 SUMMARY_PDF_CELL_PADDING = 8
 SUMMARY_PDF_IMAGE_SPACING = 4
 
@@ -227,7 +226,7 @@ def _build_summary_cards_pdf(
     )
     card_width = widths[0]
     photo_widths = widths[2:] if include_reward_number else widths[1:]
-    image_cache: dict[tuple[str, int, int], bytes] = {}
+    image_cache: dict[str, tuple[Path | bytes, tuple[int, int]]] = {}
     story: list[object] = []
     guide_image = _summary_pdf_header_image(
         settings,
@@ -454,39 +453,50 @@ def _summary_pdf_header_image(settings, raw_path, Image, max_width, max_height, 
 def _summary_pdf_image(path, Image, max_width, max_height, image_cache):
     safe_width = max(1, float(max_width))
     safe_height = max(1, float(max_height))
-    pixel_width = max(1, ceil(safe_width * SUMMARY_PDF_IMAGE_DPI / 72))
-    pixel_height = max(1, ceil(safe_height * SUMMARY_PDF_IMAGE_DPI / 72))
-    cache_key = (str(path).casefold(), pixel_width, pixel_height)
-    content = image_cache.get(cache_key)
-    if content is None:
-        content = _pdf_ready_image_bytes(Path(path), pixel_width, pixel_height)
-        image_cache[cache_key] = content
-    image = Image(BytesIO(content))
+    if path not in image_cache:
+        image_cache[path] = _pdf_ready_image(Path(path))
+    source, size = image_cache[path]
+    width, height = _summary_pdf_layout_size(size, safe_width, safe_height)
+    image = Image(str(source) if isinstance(source, Path) else BytesIO(source), width=width, height=height)
     image._restrictSize(safe_width, safe_height)
     return image
 
 
-def _pdf_ready_image_bytes(path: Path, pixel_width: int, pixel_height: int) -> bytes:
+def _summary_pdf_layout_size(size: tuple[int, int], width: float, height: float) -> tuple[int, int]:
+    # Keep the old Pillow thumbnail rounding for table geometry only.
+    x = ceil(width * SUMMARY_PDF_LAYOUT_DPI / 72)
+    y = ceil(height * SUMMARY_PDF_LAYOUT_DPI / 72)
+    if x >= size[0] and y >= size[1]:
+        return size
+
+    aspect = size[0] / size[1]
+    if x / y >= aspect:
+        target = y * aspect
+        x = max(1, min((floor(target), ceil(target)), key=lambda n: abs(aspect - n / y)))
+    else:
+        target = x / aspect
+        y = max(1, min((floor(target), ceil(target)), key=lambda n: abs(aspect - x / n) if n else 0))
+    return x, y
+
+
+def _pdf_ready_image(path: Path) -> tuple[Path | bytes, tuple[int, int]]:
     from PIL import Image as PILImage
     from PIL import ImageOps
 
     with PILImage.open(path) as source:
+        if source.format == "JPEG" and source.mode in {"RGB", "L"} and source.getexif().get(274, 1) == 1:
+            # ReportLab embeds JPEG files directly as DCT streams. Decode once to
+            # retain the existing corrupt-image fallback before the table is drawn.
+            source.load()
+            return path, source.size
+
         image = ImageOps.exif_transpose(source)
-        image.load()
-        image.thumbnail((pixel_width, pixel_height), PILImage.Resampling.LANCZOS)
-        buffer = BytesIO()
         has_alpha = "A" in image.getbands() or "transparency" in image.info
-        if has_alpha:
-            image.save(buffer, format="PNG", compress_level=3)
-        else:
-            image.convert("RGB").save(
-                buffer,
-                format="JPEG",
-                quality=SUMMARY_PDF_JPEG_QUALITY,
-                subsampling=0,
-                optimize=False,
-            )
-        return buffer.getvalue()
+        if image.mode not in {"RGB", "RGBA", "L"} or (has_alpha and image.mode != "RGBA"):
+            image = image.convert("RGBA" if has_alpha else "RGB")
+        buffer = BytesIO()
+        image.save(buffer, format="PNG", compress_level=3)
+        return buffer.getvalue(), image.size
 
 
 def _build_pdf(
