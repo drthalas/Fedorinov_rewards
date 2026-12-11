@@ -35,4 +35,8 @@ class ProjectTeamTests(unittest.TestCase):
                 if state and state.get('update_available'):
                     self.assertIn('action="/updates/apply"', text)
                     self.assertIn('data-update-progress', text)
-                self.assertIn('Это preview рабочей версии', text)
+                self.assertIn(
+                    '<div class="notice">База и фотографии остаются локально на компьютере, облако не используется.</div>',
+                    text,
+                )
+                self.assertNotIn('Это preview рабочей версии', text)
