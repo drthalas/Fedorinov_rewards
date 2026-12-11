@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -188,3 +189,81 @@ class WorkspaceTests(unittest.TestCase):
             self.assertTrue(result["read_only"])
             self.assertFalse(result["write_mode"])
             self.assertEqual(self.controller.settings.rewards_db_path, self.db_b)
+
+
+    def click_recent(self, position, generation=None):
+        return self.client.post(
+            "/legacy/about/workspace/recent", params={"position": position}, headers=self.headers(generation),
+        )
+
+    def test_recent_click_deduplicates_caps_and_restores_split_profile(self):
+        same_name_as_b = self.root / "Отдельный путь" / self.b.name
+        d = self.root / "Четвёртая база"
+        create_fixture(same_name_as_b, "Гамма", "forestgreen")
+        create_fixture(d, "Дельта", "purple")
+        self.assertEqual(self.controller.recent, (self.a,))
+        self.assertEqual(self.click_recent(0).json(), {"generation": self.controller.generation})
+        self.assertFalse(self.controller.state_file.exists())
+        self.choose(self.b)
+        self.assertEqual(self.controller.recent, (self.a,))
+        self.assertEqual(self.apply(self.choose(self.b)["selection"]).status_code, 200)
+        self.assertEqual(self.controller.recent, (self.b, self.a))
+        self.assertEqual(self.click_recent(1).status_code, 200)
+        self.assertEqual(self.controller.settings.rewards_db_path, self.db_a)
+        self.assertEqual(self.controller.recent, (self.a, self.b))
+        self.assertEqual(self.click_recent(1).status_code, 200)
+        self.assertEqual(self.controller.settings.rewards_db_path, self.db_b)
+
+        alias = self.b / ".." / self.b.name
+        self.assertEqual(self.apply(self.choose(alias)["selection"]).status_code, 200)
+        self.assertEqual(self.controller.recent, (self.b, self.a))
+        self.assertEqual(self.apply(self.choose(same_name_as_b)["selection"]).status_code, 200)
+        self.assertEqual(self.controller.recent, (same_name_as_b, self.b, self.a))
+        about = self.client.get("/legacy?tab=about").text
+        self.assertIn("Последние базы", about)
+        self.assertIn("Активна", about)
+        self.assertIn(str(self.b), about)
+        self.assertIn(str(same_name_as_b), about)
+        self.assertIn('<div class="notice">База и фотографии остаются локально на компьютере, облако не используется.</div>', about)
+        self.assertNotIn("Это preview рабочей версии старого Windows-приложения.", about)
+
+        self.assertEqual(self.apply(self.choose(d)["selection"]).status_code, 200)
+        self.assertEqual(self.controller.recent, (d, same_name_as_b, self.b))
+        self.assertTrue(self.db_a.exists())
+        restored = workspace.Workspace(self.base)
+        self.assertEqual(restored.recent, self.controller.recent)
+        self.assertEqual(restored.settings.rewards_data_dir, d)
+        self.assertEqual(self.apply(self.choose(self.a)["selection"]).status_code, 200)
+        self.assertEqual(self.controller.settings.rewards_db_path, self.db_a)
+        self.assertEqual(self.controller.recent, (self.a, d, same_name_as_b))
+
+    def test_recent_failure_keeps_order_and_supports_old_workspace_state(self):
+        self.assertEqual(self.apply(self.choose(self.b)["selection"]).status_code, 200)
+        previous_file = self.controller.state_file.read_bytes()
+        previous_generation = self.controller.generation
+        self.assertEqual(self.click_recent(1, "stale").status_code, 409)
+        self.assertEqual(self.click_recent(1).status_code, 200)
+        self.b.rename(self.root / "Недоступная папка")
+        before_failure = self.controller.state_file.read_bytes()
+        response = self.click_recent(1)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("недоступна", response.json()["detail"])
+        self.assertEqual(self.controller.state_file.read_bytes(), before_failure)
+        self.assertEqual(self.controller.settings.rewards_db_path, self.db_a)
+        self.assertEqual(workspace.Workspace(self.base).recent, (self.a, self.b))
+
+        with patch.object(self.controller, "_save", side_effect=OSError):
+            valid_path = self.root / "База Гамма"
+            create_fixture(valid_path, "Гамма", "forestgreen")
+            self.assertEqual(self.apply(self.choose(valid_path)["selection"]).status_code, 400)
+        self.assertEqual(self.controller.state_file.read_bytes(), before_failure)
+        self.assertEqual(self.controller.recent, (self.a, self.b))
+
+        (self.root / "Недоступная папка").rename(self.b)
+        legacy_state = json.loads(previous_file)
+        del legacy_state["recent"]
+        self.controller.state_file.write_text(json.dumps(legacy_state), encoding="utf-8")
+        restored = workspace.Workspace(self.base)
+        self.assertEqual(restored.recent, (self.b,))
+        self.assertEqual(restored.settings.rewards_db_path, self.db_b)
+        self.assertEqual(restored.generation, previous_generation)

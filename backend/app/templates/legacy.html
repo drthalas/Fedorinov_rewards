@@ -973,6 +973,24 @@
           <p class="notice" role="status">Рабочая папка изменилась. Откройте карточку или форму заново.</p>
           {% endif %}
           {% if workspace_state and workspace_state.workspace_local %}
+          {% if workspace_state.workspace_recent %}
+          <h2 class="workspace-recent-heading">Последние базы</h2>
+          <ul class="workspace-recent-list">
+            {% for folder in workspace_state.workspace_recent %}
+            {% set active = loop.first and not workspace_state.workspace_error %}
+            <li>
+              <button type="button" class="workspace-recent" data-workspace-recent="{{ loop.index0 }}"
+                      {% if active %}aria-current="true" disabled{% endif %}>
+                <span class="workspace-recent-label">
+                  <strong>{{ folder.name or folder }}</strong>
+                  {% if active %}<span class="workspace-recent-active">Активна</span>{% endif %}
+                </span>
+                <span class="workspace-recent-path">{{ folder }}</span>
+              </button>
+            </li>
+            {% endfor %}
+          </ul>
+          {% endif %}
           <div class="workspace-actions">
             <button type="button" data-workspace-choose>Выбрать папку…</button>
             <button type="button" data-workspace-apply disabled>Применить</button>
@@ -996,7 +1014,7 @@
           <p class="about-team-name">Николаев А. Г.</p>
         </div>
       </section>
-      <div class="notice">Это preview рабочей версии старого Windows-приложения. База и фотографии остаются локально на компьютере, облако не используется.</div>
+      <div class="notice">База и фотографии остаются локально на компьютере, облако не используется.</div>
 
       <section class="legacy-block update-block">
         <h2>Обновления</h2>

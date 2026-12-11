@@ -1,4 +1,5 @@
 """One SQLite/media profile per local Windows runtime."""
+from collections.abc import Iterable
 from contextlib import ExitStack, closing
 import hashlib
 import json
@@ -24,6 +25,7 @@ class WorkspaceBusy(WorkspaceError):
 BUSY = "Выполняется другая операция с данными. Дождитесь её завершения и повторите."
 STALE = "Рабочая папка изменилась. Откройте карточку или форму заново."
 RECOVERY = "Рабочая папка недоступна. Выберите доступную папку в разделе «О программе»."
+RECENT_LIMIT = 3
 
 # Optional additions (for example biography, guide images and rating) have
 # compatibility paths in the repositories and are intentionally absent here.
@@ -173,6 +175,7 @@ class Workspace:
         self.switching = False
         self.picker_lock = Lock()
         self.selection: tuple[str, Path] | None = None
+        self.recent: tuple[Path, ...] = ()
         self._restore()
 
     def _profile(self, folder: Path, revision: str) -> Settings:
@@ -193,6 +196,14 @@ class Workspace:
         try:
             contents = self.state_file.read_text(encoding="utf-8")
         except FileNotFoundError:
+            # The original installation already knows this pair through .env.
+            # Only put it in history when it is a usable Rewards profile.
+            try:
+                with ExitStack() as checks:
+                    validate_profile(self.base.model_copy(update={"write_mode": False}), checks)
+                self.recent = (self.base.rewards_data_dir.resolve(),)
+            except (WorkspaceError, OSError):
+                pass
             return
         except OSError:
             self.error = "Не удалось прочитать сохранённый выбор рабочей папки."
@@ -206,6 +217,9 @@ class Workspace:
                 raise ValueError("Invalid workspace state")
             self.generation = revision
             self.settings = self._profile(folder, revision)
+            saved = value.get("recent", [])
+            previous = (Path(item) for item in saved if isinstance(item, str)) if isinstance(saved, list) else ()
+            self.recent = self._remember(folder, previous)
             with ExitStack() as checks:
                 validate_profile(self.settings, checks)
         except (TypeError, ValueError, KeyError, OSError):
@@ -227,12 +241,25 @@ class Workspace:
         finally:
             self.picker_lock.release()
 
-    def _save(self, folder: Path, revision: str) -> None:
+    @staticmethod
+    def _remember(folder: Path, previous: Iterable[Path]) -> tuple[Path, ...]:
+        # Successful selections are resolved before saving. Windows Path
+        # equality also ignores case and slash spelling, without probing history.
+        recent = [folder]
+        for item in previous:
+            if len(recent) == RECENT_LIMIT:
+                break
+            if item.is_absolute() and item not in recent:
+                recent.append(item)
+        return tuple(recent)
+
+    def _save(self, folder: Path, revision: str, recent: tuple[Path, ...]) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         fd, filename = tempfile.mkstemp(dir=self.state_file.parent, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
-                json.dump({"folder": str(folder), "revision": revision}, file, ensure_ascii=False)
+                payload = {"folder": str(folder), "revision": revision, "recent": [str(item) for item in recent]}
+                json.dump(payload, file, ensure_ascii=False)
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(filename, self.state_file)
@@ -240,19 +267,29 @@ class Workspace:
             Path(filename).unlink(missing_ok=True)
 
     def apply(self, selection: str) -> str:
+        if not self.selection or selection != self.selection[0]:
+            raise WorkspaceError("Сначала выберите папку в системном диалоге.")
+        return self._apply_folder(self.selection[1])
+
+    def apply_recent(self, position: int) -> str:
+        if not 0 <= position < len(self.recent):
+            raise WorkspaceError("Обновите список последних баз и повторите выбор.")
+        if position == 0 and not self.error:
+            return self.generation
+        return self._apply_folder(self.recent[position])
+
+    def _apply_folder(self, folder: Path) -> str:
         from .data_operation_lock import exclusive
         from .updater import update_is_running
         from .write_guard import WriteBlockedError
 
-        if not self.selection or selection != self.selection[0]:
-            raise WorkspaceError("Сначала выберите папку в системном диалоге.")
         if update_is_running(self.settings):
             raise WorkspaceBusy("Идёт обновление программы. Дождитесь его завершения и повторите.")
         if _background_work_active(self.settings):
             raise WorkspaceBusy("Идёт фоновая обработка данных. Завершите её и повторите.")
 
         try:
-            folder = self.selection[1].resolve()
+            folder = folder.resolve()
             revision = secrets.token_hex(16)
             candidate = self._profile(folder, revision)
             current_db = self.settings.rewards_db_path.resolve()
@@ -279,13 +316,16 @@ class Workspace:
                 if unchanged:
                     self.selection = None
                     return self.generation
-                self._save(candidate.rewards_data_dir.resolve(), revision)
+                active_folder = candidate.rewards_data_dir.resolve()
+                recent = self._remember(active_folder, self.recent)
+                self._save(active_folder, revision, recent)
         except WriteBlockedError as exc:
             raise WorkspaceBusy(str(exc)) from exc
         except OSError as exc:
             raise WorkspaceError("Не удалось открыть или сохранить выбранную рабочую папку.") from exc
 
         self.settings = candidate
+        self.recent = recent
         self.generation = revision
         self.error = ""
         self.selection = None

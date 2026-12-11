@@ -70,7 +70,7 @@ class WorkspaceMiddleware:
         request = Request(scope)
         about = path == "/legacy" and request.method in {"GET", "HEAD"} and request.query_params.get("tab") == "about"
         action = path.startswith(PREFIX)
-        applying = path == PREFIX + "apply" and request.method == "POST"
+        applying = path in {PREFIX + "apply", PREFIX + "recent"} and request.method == "POST"
         writes = request.method not in {"GET", "HEAD", "OPTIONS"}
         response = None
         with controller.lock:
@@ -94,6 +94,7 @@ class WorkspaceMiddleware:
 
         request.state.workspace_generation = controller.generation
         request.state.workspace_error = controller.error
+        request.state.workspace_recent = controller.recent
         request.state.workspace_local = bool(_local_origin(request, controller))
 
         async def send_uncached(message):
@@ -130,3 +131,8 @@ def choose():
 @router.post(PREFIX + "apply")
 def apply(selection: str = ""):
     return {"generation": _run(workspace.current.apply, selection)}
+
+
+@router.post(PREFIX + "recent")
+def apply_recent(position: int):
+    return {"generation": _run(workspace.current.apply_recent, position)}

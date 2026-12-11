@@ -66,6 +66,7 @@
     const choose = controls?.querySelector("[data-workspace-choose]");
     if (!choose) return;
     const apply = controls.querySelector("[data-workspace-apply]");
+    const recent = [...controls.querySelectorAll("[data-workspace-recent]:not([disabled])")];
     const selected = controls.querySelector("[data-workspace-selected]");
     const message = controls.querySelector("[data-workspace-message]");
     let selection = "";
@@ -78,6 +79,7 @@
 
     async function run(operation, progress) {
       choose.disabled = apply.disabled = true;
+      recent.forEach(button => { button.disabled = true; });
       status(progress);
       try {
         await operation();
@@ -86,6 +88,7 @@
       } finally {
         choose.disabled = false;
         apply.disabled = !selection;
+        recent.forEach(button => { button.disabled = false; });
       }
     }
 
@@ -105,15 +108,22 @@
       }, "Ожидаем выбора в системном диалоге…");
     });
 
-    apply.addEventListener("click", () => {
+    function switchWorkspace(action, values) {
       void run(async () => {
-        const value = await send("apply", { selection });
+        const value = await send(action, values);
         selection = "";
         try {
           localStorage.setItem(key, value.generation);
         } catch (_) {}
         location.replace(about);
       }, "Проверяем и применяем рабочую папку…");
+    }
+
+    apply.addEventListener("click", () => switchWorkspace("apply", { selection }));
+    recent.forEach(button => {
+      button.addEventListener("click", () => {
+        switchWorkspace("recent", { position: button.dataset.workspaceRecent });
+      });
     });
   });
 })();
