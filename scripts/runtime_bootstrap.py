@@ -39,18 +39,31 @@ def _parser() -> argparse.ArgumentParser:
     start = subparsers.add_parser("start", help="Start or reuse the single confirmed backend.")
     start.add_argument("--open-browser", action="store_true")
     start.add_argument("--wait", action="store_true")
+    start.add_argument("--windows-bat", action="store_true", help=argparse.SUPPRESS)
 
     update = subparsers.add_parser("update", help="Apply an update outside the backend process.")
     update.add_argument("--requester-pid", type=int, required=True)
     return parser
 
 
-def _start(open_browser: bool, wait: bool) -> int:
+def _start(open_browser: bool, wait: bool, windows_bat: bool = False) -> int:
     from backend.app.config import get_settings
     from backend.app.services.runtime_identity import process_snapshot
     from backend.app.services.runtime_supervisor import RuntimeLifecycleError, RuntimeSupervisor
     from backend.app.services.updater import read_update_status
     from backend.app.version import APP_VERSION
+
+    if windows_bat:
+        from dotenv import load_dotenv
+
+        # cmd.exe's OEM parser mangles UTF-8 paths in .env. Keep the existing
+        # BAT precedence, then enforce its local-only bind independently.
+        load_dotenv(PROJECT_ROOT / ".env", override=True)
+        data_dir = os.getenv("REWARDS_DATA_DIR", "").strip()
+        if not data_dir or data_dir.casefold() == r"C:\Path\To\Rewards".casefold():
+            print("Укажите фактический путь REWARDS_DATA_DIR в .env и запустите снова.", file=sys.stderr)
+            return 1
+        os.environ["APP_HOST"] = "127.0.0.1"
 
     settings = get_settings()
     supervisor = RuntimeSupervisor()
@@ -122,11 +135,13 @@ def _start(open_browser: bool, wait: bool) -> int:
 
 
 def _update(requester_pid: int) -> int:
-    from backend.app.config import get_settings
+    from backend.app.config import get_base_settings
     from backend.app.services.supervised_update import run_supervised_update
     from backend.app.services.updater import UpdateError, write_update_status
 
-    settings = get_settings()
+    from backend.app.services.workspace import startup_settings
+
+    settings = startup_settings(get_base_settings())
     try:
         result = run_supervised_update(settings, requester_pid=requester_pid)
     except Exception as exc:
@@ -145,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     os.chdir(PROJECT_ROOT)
     if args.command == "start":
-        return _start(args.open_browser, args.wait)
+        return _start(args.open_browser, args.wait, args.windows_bat)
     return _update(args.requester_pid)
 
 

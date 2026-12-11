@@ -8082,6 +8082,7 @@ body.legacy-rewards-theme::after {
 .legacy-about-tab {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 240px;
+  grid-auto-rows: max-content;
   column-gap: 28px;
   align-items: start;
 }
@@ -8263,4 +8264,16 @@ body.legacy-rewards-theme::after {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   text-align: left;
+}
+
+.workspace-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+[data-workspace-active],
+[data-workspace-selected] {
+  overflow-wrap: anywhere;
 }

@@ -677,13 +677,22 @@ def assess_payload(values, original, current, biography):
                  if key(values.get('Звание в карточке')) and key(values['Звание в карточке']) != key(current['rank']) else ''))
 
 
-def _save(settings, token, record):
+def preview_path(settings, token):
     root = _state(settings)
+    if settings.workspace_revision:
+        root = root / settings.workspace_revision
+        root.mkdir(exist_ok=True, mode=0o700)
+    return root / (token + '.json')
+
+
+def _save(settings, token, record):
+    target = preview_path(settings, token)
+    root = target.parent
     fd, path = tempfile.mkstemp(dir=root, suffix='.tmp')
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             stream.write(canonical(record))
-        os.replace(path, root / (token + '.json'))
+        os.replace(path, target)
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -692,7 +701,7 @@ def load_preview(settings, token):
     if not re.fullmatch(r'[0-9a-f]{64}', token):
         raise ValidationError('Предпросмотр не найден. Загрузите XLSX заново.')
     try:
-        record = json.loads((_state(settings) / (token + '.json')).read_text(encoding='utf-8'))
+        record = json.loads(preview_path(settings, token).read_text(encoding='utf-8'))
     except (OSError, ValueError) as exc:
         raise ValidationError('Предпросмотр не найден. Загрузите XLSX заново.') from exc
     if time.time() - record['created'] > TTL:

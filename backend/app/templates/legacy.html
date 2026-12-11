@@ -6,7 +6,7 @@
     <div class="notice">PDF export будет реализован позже. Сейчас кнопка оставлена как заглушка legacy-интерфейса.</div>
   {% endif %}
 
-  {% if not settings.db_exists %}
+  {% if not settings.db_exists and tab != "about" %}
     <div class="notice notice-error">База не найдена: {{ settings.rewards_db_path }}</div>
   {% elif tab == "rewards" %}
     <div class="legacy-layout" data-legacy-rewards-layout>
@@ -960,7 +960,27 @@
         <dt>Режим</dt><dd>{% if settings.write_mode %}Рабочий режим{% else %}Режим просмотра{% endif %}</dd>
         <dt>Редактирование</dt><dd>{% if settings.write_mode and not settings.read_only %}Обычное редактирование включено{% else %}Редактирование выключено{% endif %}</dd>
         <dt>Резервные копии</dt><dd>Рекомендуется регулярно создавать резервные копии. Удаление требует подтверждения и проверяет ссылки на материалы.</dd>
-        <dt>Папка данных</dt><dd>{{ settings.rewards_data_dir }}</dd>
+        <dt>Папка данных</dt>
+        <dd data-workspace-controls>
+          {% set workspace_state = request.state if request is defined and request.state is defined else none %}
+          {% if workspace_state and workspace_state.workspace_error %}
+          <span>Сохранённая папка</span>
+          {% endif %}
+          <span data-workspace-active>{{ settings.rewards_data_dir }}</span>
+          {% if workspace_state and workspace_state.workspace_error %}
+          <p class="notice notice-error">{{ workspace_state.workspace_error }} Выберите доступную рабочую папку.</p>
+          {% elif workspace_state and request.query_params.get("workspace_notice") == "changed" %}
+          <p class="notice" role="status">Рабочая папка изменилась. Откройте карточку или форму заново.</p>
+          {% endif %}
+          {% if workspace_state and workspace_state.workspace_local %}
+          <div class="workspace-actions">
+            <button type="button" data-workspace-choose>Выбрать папку…</button>
+            <button type="button" data-workspace-apply disabled>Применить</button>
+          </div>
+          <p data-workspace-selected hidden>Выбрана папка <span></span></p>
+          <p data-workspace-message class="notice" role="status" hidden></p>
+          {% endif %}
+        </dd>
         <dt>Commit</dt><dd>{{ commit }}</dd>
       </dl>
       <section class="about-project-team" aria-labelledby="about-project-team-title">

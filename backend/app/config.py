@@ -13,6 +13,7 @@ load_dotenv(PROJECT_ROOT / ".env")
 class Settings(BaseModel):
     rewards_data_dir: Path
     rewards_db_path: Path
+    workspace_revision: str = ""
     app_host: str = "127.0.0.1"
     app_port: int = 8080
     read_only: bool = False
@@ -98,6 +99,14 @@ def _env_optional_path(name: str, default: Path) -> Path:
 
 
 def get_settings() -> Settings:
+    from .services import workspace
+
+    if workspace.current is not None:
+        return workspace.current.settings
+    return get_base_settings()
+
+
+def get_base_settings() -> Settings:
     data_dir = _env_path("REWARDS_DATA_DIR", "/Users/hermes/Desktop/Rewards")
     db_path = _env_path(
         "REWARDS_DB_PATH",

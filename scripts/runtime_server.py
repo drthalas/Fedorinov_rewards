@@ -123,6 +123,12 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
         from backend.app.main import app
 
+        from backend.app.config import get_base_settings
+        from backend.app.services.workspace import initialize
+
+        reporter.stage("restoring-workspace")
+        initialize(get_base_settings())
+
         reporter.stage("binding-port")
         uvicorn.run(
             app,

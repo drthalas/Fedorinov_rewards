@@ -46,6 +46,10 @@ def static_url(path: str) -> str:
 def media_url(path: object, required: bool = False) -> str:
     value = path if isinstance(path, str) else ""
     url = URL(path="/media").include_query_params(path=value)
+    from ..services.workspace import current
+
+    if current is not None:
+        url = url.include_query_params(_workspace=current.generation)
     return str(url.include_query_params(required="true") if required else url)
 
 

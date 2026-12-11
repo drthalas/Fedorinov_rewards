@@ -98,7 +98,7 @@ class PreparationJobs:
             except bio.ValidationError:existing=None
             if existing:return self.status(settings,existing['target'] if existing.get('kind')=='prepare_alias' else key)
             if key in self.futures and not self.futures[key].done():return self.status(settings,key)
-            if (bio._state(settings)/(key+'.json')).exists():return self.status(settings,key)
+            if bio.preview_path(settings,key).exists():return self.status(settings,key)
             def coalesce(previous):
                 self._save(settings,key,{'created':time.time(),'kind':'prepare_alias','target':previous})
                 return self.status(settings,previous)

@@ -710,6 +710,11 @@ def legacy_index(
         "update_check": None,
     }
 
+    if active_tab == "about":
+        if context["check_updates"]:
+            context["update_check"] = check_for_updates(settings)
+        return templates.TemplateResponse(request, "legacy.html", context)
+
     if not settings.db_exists:
         return templates.TemplateResponse(request, "legacy.html", context)
 
@@ -979,9 +984,6 @@ def legacy_index(
         selected_mark = get_mark(settings.rewards_db_path, selected_mark_id)
         context["selected_mark"] = selected_mark
         context["selected_mark_photos"] = mark_photo_items(selected_mark) if selected_mark else []
-
-    if active_tab == "about" and context["check_updates"]:
-        context["update_check"] = check_for_updates(settings)
 
     return templates.TemplateResponse(request, "legacy.html", context)
 

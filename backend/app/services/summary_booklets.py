@@ -55,7 +55,7 @@ class SummaryBookletJobs:
 
     @staticmethod
     def database(settings):
-        return str(settings.rewards_db_path.resolve())
+        return f'{settings.rewards_db_path.resolve()}|{settings.workspace_revision}'
 
     def _cleanup(self):
         threshold = time.monotonic() - TTL

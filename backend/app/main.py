@@ -3,6 +3,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import PROJECT_ROOT
 from .routers import fio_corrections, biography_enrichment, dashboard, delete_preflight, guides, health, legacy, marks, media, person_import, persons, photos, rewards, search, updates
+from .routers import workspace
 from .version import APP_VERSION
 
 
@@ -24,3 +25,6 @@ app.include_router(health.router)
 app.include_router(media.router)
 app.include_router(photos.router)
 app.include_router(updates.router)
+
+app.include_router(workspace.router)
+app.add_middleware(workspace.WorkspaceMiddleware)
