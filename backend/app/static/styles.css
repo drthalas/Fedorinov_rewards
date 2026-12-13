@@ -4833,6 +4833,24 @@ body.legacy-rewards-theme::before {
   filter: brightness(.92) contrast(1.04) saturate(.92);
 }
 
+.legacy-active-database {
+  position: fixed;
+  z-index: 31;
+  top: 50%;
+  left: 49px;
+  max-inline-size: 60vh;
+  overflow: hidden;
+  color: #f0dfc0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  text-shadow: 0 1px 3px #100d09, 0 0 4px #100d09;
+  white-space: nowrap;
+  writing-mode: vertical-rl;
+  transform: translate(-50%, -50%) rotate(180deg);
+}
+
 body.legacy-rewards-theme::after {
   content: "";
   position: fixed;
@@ -6537,7 +6555,8 @@ body.legacy-rewards-theme::after {
     border-width: 0;
   }
 
-  body.legacy-rewards-theme::before {
+  body.legacy-rewards-theme::before,
+  .legacy-active-database {
     display: none;
   }
 

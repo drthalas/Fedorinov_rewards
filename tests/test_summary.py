@@ -297,10 +297,13 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(matrix["reward_total"], 2)
 
     def test_matrix_text_fields_support_legacy_database_without_columns(self) -> None:
-        matrix = summary_matrix(self.db_path, normalized_summary_filters(name_id=1))
-        self.assertEqual([row["id"] for row in matrix["rows"]], [1, 2])
-        self.assertTrue(all(row["biography_flag"] == 0 for row in matrix["rows"]))
-        self.assertTrue(all(row["comment"] is None for row in matrix["rows"]))
+        filters = normalized_summary_filters(name_id=1)
+        for column in ("biography_flag", "comment"):
+            with self.subTest(column=column):
+                rows = summary_matrix(self.db_path, filters, sort_by=column, sort_dir="desc")["rows"]
+                self.assertEqual([row["id"] for row in rows], [2, 1])
+                self.assertTrue(all(row["biography_flag"] == 0 for row in rows))
+                self.assertTrue(all(row["comment"] is None for row in rows))
 
     def test_matrix_biography_matches_population_rule_and_keeps_exports(self) -> None:
         from backend.app.services.biography_enrichment import blank

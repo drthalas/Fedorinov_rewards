@@ -303,6 +303,12 @@ def _sort_matrix_rows(rows: list[dict[str, object]], sort_by: str, sort_dir: str
             return text_key(row.get("rank_name"))
         if sort_key == "birthday":
             return str(row.get("birthday") or "")
+        if sort_key == "biography_flag":
+            return int(row.get("biography_flag") or 0)
+        if sort_key == "comment":
+            value = row.get("comment")
+            comment = "" if value is None else str(value)
+            return text_key(comment) if comment.strip() else ""
         if sort_key == "row_total":
             return int(row.get("row_total") or 0)
         if sort_key == "numbers":

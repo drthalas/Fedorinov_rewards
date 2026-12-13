@@ -249,6 +249,8 @@ def _matrix_sort_context(
         "fio": _summary_sort_url(filters, "fio", current_sort, current_dir, summary_applied),
         "rank_name": _summary_sort_url(filters, "rank_name", current_sort, current_dir, summary_applied),
         "birthday": _summary_sort_url(filters, "birthday", current_sort, current_dir, summary_applied),
+        "biography_flag": _summary_sort_url(filters, "biography_flag", current_sort, current_dir, summary_applied),
+        "comment": _summary_sort_url(filters, "comment", current_sort, current_dir, summary_applied),
         "numbers": _summary_sort_url(filters, "numbers", current_sort, current_dir, summary_applied),
         "row_total": _summary_sort_url(filters, "row_total", current_sort, current_dir, summary_applied),
     }
