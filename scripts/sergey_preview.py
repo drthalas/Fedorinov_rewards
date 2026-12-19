@@ -38,6 +38,13 @@ def row(s,draft_id):
 def job_id(r):return f"owner-preview:{r['draft_id']}:r{r['revision']}"
 
 
+def accepted_message(r,body):
+    if body.get('railway_only_acceptance'):
+        return (r['identifier']+' · Принято на Railway. Ваше нажатие сохранено. '
+                'Повторять его не нужно. Стенд остаётся доступен, выпуск отключён.')
+    return r['identifier']+' · Принято на Railway. Следующая задача может занять общий стенд. Релизные стадии выключены.'
+
+
 def enqueue_created(s,d,payload,result):
     if (not s.meta('owner_preview_mode') or d.get('owner_preview_mode')!=s.meta('owner_preview_mode') or d['role']!='owner'
             or d['user_id']!=int(s.meta('owner_preview_owner','0'))
@@ -263,6 +270,55 @@ class PreviewWorker:
         result=self.linear.call('mutation($id:String!,$b:String!){commentCreate(input:{issueId:$id,body:$b}){success comment{id}}}',{'id':r['issue_id'],'b':text+'\n\n'+marker})['commentCreate']
         if not result.get('success'):raise DeliveryBlocked('linear_preview_comment_unconfirmed')
         self.state.operation(key,kind,'done',{'id':result['comment']['id']})
+    def finish_mini_acceptance(self,r,body,issue,adapter):
+        # This pilot must stay open in Linear. The intake key can read comments
+        # and update issues, but cannot create comments. Reconcile legacy intent
+        # read-only, and persist the actual Owner action as the acceptance record.
+        req=body['acceptance_request']
+        if (issue['state']['id']!=self.config['linear_states']['review']
+                or req['preview_revision']!=r['revision'] or r['revision']!=body['verified_revision']
+                or req['head']!=body['deployed_head'] or req['head']!=body['source_head']
+                or req['deployment_id']!=body['deployment_id']):
+            raise DeliveryBlocked('preview_acceptance_binding_changed')
+        current=adapter.status()['latestDeployment']
+        status,raw=adapter.http('/preview/identity')
+        identity=json.loads(raw) if status==200 else {}
+        if (current['id']!=req['deployment_id'] or current['status']!='SUCCESS'
+                or identity.get('source_head')!=req['head'] or identity.get('delivery_issue')!=r['identifier']
+                or identity.get('contract_revision')!=r['revision']):
+            raise DeliveryBlocked('accepted_preview_no_longer_deployed')
+        key=job_id(r)
+        kind='preview-comment:accepted'
+        op=self.state.operation(key,kind)
+        if op and op['status']!='done':
+            marker='Owner preview receipt '+key+' accepted'
+            comments=self.linear.call('query($id:String!){issue(id:$id){comments(first:100){nodes{id body} pageInfo{hasNextPage}}}}',
+                                      {'id':r['issue_id']})['issue']['comments']
+            matches=[c for c in comments['nodes'] if marker in c['body'] and req['head'] in c['body']]
+            if len(matches)!=1 or comments['pageInfo']['hasNextPage']:
+                self.retry_after=time.time()+30
+                return
+            self.state.operation(key,kind,'done',{'id':matches[0]['id'],'reconciled':True})
+        body.pop('blocker',None)
+        body.pop('blocked_stage',None)
+        body.update(accepted_at=req['at'],railway_only_acceptance=True)
+        with self.intake.transaction():
+            saved=row(self.intake,r['draft_id'])
+            if (saved['owner']!=self.owner or saved['lease_until']<=time.time()
+                    or self.intake.meta('mini_pilot_id')!=r['draft_id']
+                    or self.intake.meta('mini_railway_only')!='1'
+                    or self.intake.meta('delivery_paused')=='1' or self.intake.meta('paused')=='1'):
+                return
+            base=json.loads(self.intake.meta('owner_preview_base'))
+            if base['current_deployment']!=req['deployment_id'] or base['current_head']!=req['head']:
+                raise DeliveryBlocked('accepted_preview_no_longer_deployed')
+            if not self.update(r,'accepted',body,active=0):return
+            base.update(head=req['head'],composition=body['composition'])
+            self.intake.set_meta('owner_preview_base',json.dumps(base))
+            self.intake.set_meta('owner_preview_status','Принято на Railway. Выпуск отключён.')
+            self.intake.event('mini_railway_accepted',key)
+            self.intake.enqueue('preview-accepted:'+key,'telegram',{'chat_id':r['user_id'],'text':accepted_message(r,body)})
+
     def adapter(self,r):
         key=job_id(r)
         if key not in self.adapters:
@@ -309,6 +365,11 @@ class PreviewWorker:
                     if not result:return
                     base=json.loads(self.intake.meta('owner_preview_base'));base.update(current_deployment=result['deployment_id'],current_head=body['source_head']);self.intake.set_meta('owner_preview_base',json.dumps(base))
                 self.update(r,'cancelled',active=0);return
+            if self.intake.meta('mini_railway_only')=='1' and (
+                    stage=='accept_requested' or (stage=='blocked' and body.get('blocked_stage')=='accept_requested'
+                    and body.get('blocker')=='linear_preview_comment_uncertain')):
+                self.finish_mini_acceptance(r,body,issue,self.adapter(r))
+                return
             if stage in {'feedback','review','needs_owner','revision_sync','blocked'}:return
             if issue['state']['type']=='completed' and stage=='queued':self.update(r,'cancelled',active=0);return
             if stage=='queued':
@@ -354,7 +415,7 @@ class PreviewWorker:
             elif stage=='review':
                 key='preview-ready:'+job_id(r);text=r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'
             elif stage=='accepted':
-                key='preview-accepted:'+job_id(r);text=r['identifier']+' · Принято на Railway. Следующая задача может занять общий стенд. Релизные стадии выключены.'
+                key='preview-accepted:'+job_id(r);text=accepted_message(r,body)
             elif stage in {'blocked','needs_owner'} and body.get('blocker'):
                 code=body['blocker'];key='preview-blocker:'+job_id(r)+':'+code;text=r['identifier']+' · '+('Требует решения Owner: ' if stage=='needs_owner' else 'Остановлено: ')+code+'. Подтверждённые стадии сохранены; детали и действия в «Мои задачи».'
             if key:self.intake.enqueue(key,'telegram',{'chat_id':r['user_id'],'text':text})

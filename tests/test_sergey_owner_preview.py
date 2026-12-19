@@ -173,6 +173,52 @@ class QueueTests(unittest.TestCase):
         with self.assertRaises(DeliveryBlocked):old.guard({'fence':first['fence']})
     def test_cancelled_linear_issue_is_skipped_without_implementation(self):
         a=self.new();self.w.linear.issues[a['id']]['state']['type']='canceled';self.w.tick();self.assertEqual(row(self.s,a['id'])['stage'],'cancelled');self.assertEqual(self.w.adapters,{})
+    def mini_acceptance(self):
+        d=self.new()
+        self.to_review(d)
+        self.action(d,'accept')
+        self.s.set_meta('mini_pilot_id',d['id'])
+        self.s.set_meta('mini_railway_only','1')
+        self.w.issue=lambda r:self.w.linear.issues[d['id']]
+        r=row(self.s,d['id'])
+        b=json.loads(r['body'])
+        a=self.w.adapter(r)
+        a.status=lambda:{'latestDeployment':{'id':b['deployment_id'],'status':'SUCCESS'}}
+        a.http=lambda path:(200,json.dumps(dict(source_head=b['deployed_head'],delivery_issue=r['identifier'],contract_revision=1)))
+        return r,b,a
+
+    def test_mini_acceptance_never_requires_comment_permission_or_closes_issue(self):
+        r,b,a=self.mini_acceptance()
+        self.w.tick()
+        self.w.tick()
+        self.assertEqual(row(self.s,r['draft_id'])['stage'],'accepted')
+        self.assertEqual(self.w.issue(r)['state']['id'],'review')
+        self.assertEqual(self.w.linear.comments,[])
+        self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM outbox WHERE key LIKE 'preview-accepted:%'").fetchone()[0],1)
+
+    def test_mini_recover_old_comment_only_after_exact_receipt(self):
+        r,b,a=self.mini_acceptance()
+        b.update(blocker='linear_preview_comment_uncertain',blocked_stage='accept_requested')
+        self.w.update(r,'blocked',b)
+        key=job_id(r)
+        self.w.state.operation(key,'preview-comment:accepted','intent',{})
+        nodes=[]
+        self.w.linear.call=lambda q,v:{'issue':{'comments':{'nodes':nodes,'pageInfo':{'hasNextPage':False}}}}
+        self.w.next_poll=0
+        self.w.tick()
+        self.assertEqual(row(self.s,r['draft_id'])['stage'],'blocked')
+        nodes.append({'id':'comment','body':b['deployed_head']+' Owner preview receipt '+key+' accepted'})
+        self.w.next_poll=self.w.retry_after=0
+        self.w.tick()
+        self.assertEqual(row(self.s,r['draft_id'])['stage'],'accepted')
+        self.assertEqual(self.w.state.operation(key,'preview-comment:accepted')['body']['id'],'comment')
+
+    def test_mini_acceptance_rejects_replaced_deployment(self):
+        r,b,a=self.mini_acceptance()
+        a.status=lambda:{'latestDeployment':{'id':'other','status':'SUCCESS'}}
+        self.w.tick()
+        self.assertEqual(row(self.s,r['draft_id'])['stage'],'blocked')
+        self.assertEqual(json.loads(self.s.meta('owner_preview_base'))['head'],'base')
     def test_restart_recovers_checkpoint_report_without_repeating_delivery_or_uncertain_send(self):
         a=self.new();self.to_review(a);key='preview-ready:'+job_id(row(self.s,a['id']))
         calls=list(self.w.adapters[job_id(row(self.s,a['id']))].calls)
