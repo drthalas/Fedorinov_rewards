@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#f3f6f7">
+  <title>Задачи</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <button id="back" class="nav-button" hidden>Назад</button>
+      <span id="page-title">Задачи</span>
+      <details id="draft-menu" class="draft-menu" hidden>
+        <summary aria-label="Действия черновика">⋯</summary>
+        <div id="draft-menu-content"></div>
+      </details>
+      <button id="home" class="nav-button" hidden>Меню</button>
+    </header>
+    <p id="published-release" class="muted published-release" role="status" hidden></p>
+    <main id="screen" aria-live="polite"><div class="loading">Открываем задачи…</div></main>
+    <div id="notice" role="status" hidden></div>
+    <footer>Кавалеры и награды · Проверка на Railway</footer>
+  </div>
+</body>
+</html>

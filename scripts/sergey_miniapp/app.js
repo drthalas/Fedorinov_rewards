@@ -1,0 +1,482 @@
+'use strict';
+const tg = window.Telegram?.WebApp;
+tg?.ready();
+tg?.expand();
+const qa = location.hostname === '127.0.0.1'
+  ? new URLSearchParams(location.hash.slice(1)).get('qa') || sessionStorage.getItem('mini-qa')
+  : null;
+const auth = qa && location.hostname === '127.0.0.1' ? 'QA ' + qa : 'Telegram ' + (tg?.initData || '');
+if (qa) {
+  sessionStorage.setItem('mini-qa', qa);
+  history.replaceState(null, '', location.pathname);
+}
+const screen = document.querySelector('#screen');
+const back = document.querySelector('#back');
+const home = document.querySelector('#home');
+const pageTitle = document.querySelector('#page-title');
+const draftMenu = document.querySelector('#draft-menu');
+const draftMenuContent = document.querySelector('#draft-menu-content');
+const notice = document.querySelector('#notice');
+const releaseIndicator = document.querySelector('#published-release');
+const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
+let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
+let noticeTimer, authorizationFailed = false;
+let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
+const titles = {root:'Задачи',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+function el(tag, text, className) {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+function tell(message, retry) {
+  clearTimeout(noticeTimer);
+  notice.replaceChildren(el('span', message));
+  if (retry) {
+    const button = el('button', 'Повторить');
+    button.onclick = retry;
+    notice.append(button);
+  } else noticeTimer = setTimeout(() => { notice.hidden = true; }, 5500);
+  notice.hidden = false;
+}
+async function request(path, data) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 16000);
+  try {
+    const response = await fetch(path, {
+      method:data ? 'POST' : 'GET',
+      headers:{Authorization:auth, ...(data ? {'Content-Type':'application/json'} : {})},
+      body:data ? JSON.stringify(data) : undefined, signal:controller.signal,
+    });
+    let result;
+    try {
+      result = await response.json();
+    } catch {
+      throw Object.assign(new Error('Сервер вернул неполный ответ. Повторите действие.'), {
+        status:response.ok ? 502 : response.status,
+      });
+    }
+    if (!response.ok) {
+      throw Object.assign(new Error(result.error || 'Не удалось открыть экран.'), {status:response.status, body:result});
+    }
+    return result;
+  } finally { clearTimeout(timeout); }
+}
+function showRelease() {
+  const name = state?.view[0];
+  releaseIndicator.hidden = name !== 'root' && !(name === 'draft' && state.phase === 'ready');
+  if (releaseStatus === 'checking') releaseIndicator.textContent = 'Проверяем текущий релиз…';
+  else if (releaseStatus === 'confirmed') releaseIndicator.textContent = 'Текущий релиз · ' + releaseVersion;
+  else releaseIndicator.textContent = releaseVersion
+    ? 'Последняя проверенная версия · ' + releaseVersion + '. Сейчас проверка недоступна.'
+    : 'Не удалось проверить текущий релиз.';
+}
+async function refreshRelease() {
+  const generation = ++releaseRequest;
+  releaseStatus = 'checking';
+  showRelease();
+  try {
+    const result = await request('/api/release');
+    if (generation !== releaseRequest) return;
+    releaseVersion = result.release_version;
+    releaseStatus = 'confirmed';
+  } catch {
+    if (generation !== releaseRequest) return;
+    releaseStatus = 'unavailable';
+  }
+  showRelease();
+}
+function remember() {
+  const field = document.querySelector('textarea');
+  if (field?.dataset.key) {
+    inputCache.set(field.dataset.key, field.value);
+    try {
+      localStorage.setItem('tasks-input:' + field.dataset.key, field.value);
+    } catch {
+      // WebViews may disable device storage. Keep memory input and the server draft usable.
+    }
+  }
+}
+async function saveScratch() {
+  clearTimeout(scratchTimer);
+  const field = document.querySelector('textarea');
+  const key = state?.input_key;
+  if (!field || !key) return;
+  remember();
+  await request('/api/action', {command:'scratch', input_key:key, version:state.version, text:field.value});
+  const label = document.querySelector('.saved');
+  if (label) label.textContent = field.value ? 'Черновик сохранён' : '';
+}
+async function upload(file, kind) {
+  if (!file || file.size > 15*1024*1024) return tell('Выберите файл до 15 МБ.');
+  const reader = new FileReader();
+  reader.onerror = () => tell('Не удалось прочитать файл.');
+  const version = state.version;
+  reader.onload = () => {
+    if (version !== state.version) return tell('Экран изменился. Выберите файл ещё раз.');
+    const text = document.querySelector('textarea')?.value || '';
+    act(kind==='photo'?'attach':state.view[0]==='feedback'?'dictate':'input',
+        {kind, text, data:reader.result.split(',')[1]});
+  };
+  reader.readAsDataURL(file);
+}
+function stopRecording(discard = false) {
+  if (!recorder || recorder.state==='inactive') return;
+  const active = recorder;
+  active.onstop = () => {
+    active.stream.getTracks().forEach(track=>track.stop());
+    recorder = null;
+    audioStream = null;
+    if (!discard) upload(new Blob(active.parts,{type:active.mimeType}), 'voice');
+    render();
+  };
+  active.stop();
+}
+async function act(command, extra = {}, retryPayload) {
+  if (busy || !state) return;
+  busy = true;
+  document.querySelectorAll('button').forEach(button => { button.disabled = true; });
+  remember();
+  if (recorder) stopRecording(true);
+  clearTimeout(scratchTimer);
+  const payload = retryPayload || {id:crypto.randomUUID(), version:state.version, command, ...extra,
+    ...(draftCommands.includes(command) ? {draft_key:state.draft_key} : {}),
+    ...(command === 'confirm' ? {release_version:releaseVersion} : {})};
+  const oldKey = draftCommands.includes(payload.command) ? payload.draft_key : state.input_key;
+  let submitted = false;
+  try {
+    if (payload.command === 'dictate') tell('Расшифровываю…');
+    if (payload.command === 'confirm') tell('Проверяем текущий релиз…');
+    if (!retryPayload && command !== 'input') await saveScratch();
+    submitted = true;
+    const result = await request('/api/action', payload);
+    if (payload.command === 'confirm') {
+      releaseRequest++;
+      releaseVersion = payload.release_version;
+      releaseStatus = 'confirmed';
+    }
+    if (payload.command === 'dictate' && oldKey) {
+      inputCache.set(oldKey, result.input);
+      try { localStorage.setItem('tasks-input:' + oldKey, result.input); } catch {}
+    }
+    if ((payload.command === 'input' || payload.command.startsWith('clarify:')
+        || draftCommands.includes(payload.command)) && oldKey) {
+      try { localStorage.removeItem('tasks-input:' + oldKey); } catch {}
+      inputCache.delete(oldKey);
+    }
+    notice.hidden = true;
+    showState(result);
+    if (payload.command === 'dictate') tell('Расшифровываю…');
+  } catch (error) {
+    if (error.body?.release_version) {
+      releaseRequest++;
+      releaseVersion = error.body.release_version;
+      releaseStatus = 'confirmed';
+      showRelease();
+      tell(error.message);
+    } else if ([400,401,403,409].includes(error.status)) {
+      if (error.status === 409) await refresh(true);
+      tell(error.message);
+    } else {
+      if (error.body?.release_unavailable) {
+        releaseRequest++;
+        releaseStatus = 'unavailable';
+        showRelease();
+      }
+      const message = error.status ? error.message : 'Не удалось связаться с сервером. Повторите действие.';
+      tell(message, () => act(command, extra, submitted ? payload : undefined));
+    }
+  } finally {
+    busy = false;
+    document.querySelectorAll('button').forEach(button => { button.disabled = button.getAttribute('aria-disabled')==='true'; });
+  }
+}
+function actionButton(label, command, variant = 'primary') {
+  const button = el('button', label, 'action ' + variant);
+  button.onclick = () => {
+    draftMenu.open = false;
+    if(command==='stand'){
+      if(!state.task?.preview)return;
+      if(tg?.isVersionAtLeast('6.1'))tg.openLink(state.task.preview);
+      else window.open(state.task.preview,'_blank','noopener');
+    }else act(command);
+  };
+  return button;
+}
+function status(task) {
+  const label = task.label.replace(/^[^А-ЯA-Z]+/u, '');
+  return el('span', label, 'status ' + task.stage);
+}
+function field(parent, label, value) {
+  const section = el('div', undefined, 'field');
+  section.append(el('span', label, 'field-label'), el('p', value));
+  parent.append(section);
+}
+function taskPanel(task) {
+  const fixture = task;
+  const panel = el('section', undefined, 'panel');
+  const head = el('div', undefined, 'task-header');
+  head.append(el('span', task.number, 'task-number'), el('span', fixture.tier, 'tier'));
+  panel.append(head, el('h1', fixture.title), status(task));
+  if (task.base_release) field(panel, 'Релиз при создании', task.base_release);
+  if (task.stage === 'review') {
+    const actions = el('div', undefined, 'actions');
+    state.actions.forEach(entry => actions.append(actionButton(
+      entry.label, entry.command, entry.command === 'accept' ? 'primary' : 'secondary',
+    )));
+    panel.append(actions);
+  } else field(panel, 'Следующее действие', task.next);
+  if (['review','accepted'].includes(task.stage)) field(panel, 'Версия для проверки', 'Ревизия ' + task.revision);
+  if (task.version) field(panel, 'Версия', task.version);
+  if (task.feedback.length) field(panel, 'Последнее замечание', task.feedback.at(-1));
+  if (task.problem) field(panel, 'Проблема после релиза', task.problem);
+  field(panel, 'Где меняется', fixture.path);
+  field(panel, 'Что меняется', fixture.change);
+  field(panel, 'Как проверить', fixture.check);
+  if (task.details.length) field(panel, 'Дополнительные детали', task.details.join('\n'));
+  if (task.frozen) field(panel,'Сохранить',task.frozen);
+  if (task.head) field(panel,'Сборка',task.head);
+  if (task.linear) field(panel,'Linear',task.linear);
+  const link=el('a', 'Открыть в Linear · '+task.number,'action secondary');
+  link.href=task.url; link.target='_blank'; link.rel='noopener noreferrer'; panel.append(link);
+  if (state.locked) {
+    const locked=el('button',state.locked,'action secondary');
+    locked.setAttribute('aria-disabled','true');locked.disabled=true;
+    panel.append(locked,el('p','Выпуск отключён. Приёмка относится только к стенду.','hint'));
+  }
+  return panel;
+}
+function inputForm() {
+  const wrapper = el('section', undefined, 'input-form');
+  const field = el('textarea');
+  field.maxLength = 4000;
+  field.dataset.key = state.input_key;
+  field.setAttribute('aria-label', 'Описание');
+  const question = state.phase === 'question';
+  field.placeholder = ['feedback','problem'].includes(state.view[0]) ? 'Напишите замечание…'
+    : question ? 'Ваш ответ…' : 'Что нужно изменить?';
+  let deviceInput;
+  try { deviceInput = localStorage.getItem('tasks-input:' + state.input_key); } catch {}
+  field.value = inputCache.get(state.input_key) ?? deviceInput ?? state.input ?? '';
+  field.oninput = () => {
+    remember();
+    const label = document.querySelector('.saved');
+    if (label) label.textContent = field.value ? 'Сохраняем…' : '';
+    clearTimeout(scratchTimer);
+    scratchTimer = setTimeout(() => saveScratch().catch(() => {}), 500);
+  };
+  wrapper.append(field);
+  {
+    const tools = el('div', undefined, 'input-tools');
+    const voice = el('button', recorder ? 'Остановить запись' : 'Записать голосом', 'tool');
+    if (recorder) voice.classList.add('recording');
+    voice.onclick = async () => {
+      if (recorder) { stopRecording(); return; }
+      try {
+        audioStream = await navigator.mediaDevices.getUserMedia({audio:true});
+        recorder = new MediaRecorder(audioStream);
+        recorder.parts=[];
+        const active=recorder;
+        recorder.ondataavailable=e=>{if(e.data.size)active.parts.push(e.data);};
+        recorder.start();
+        voice.textContent = 'Остановить запись';
+        voice.classList.add('recording');
+        tell('Запись идёт. Остановите запись для расшифровки.');
+      } catch {
+        audioStream?.getTracks().forEach(track => track.stop());
+        tell('Запись недоступна. Прикрепите голосовой файл или напишите текст.');
+      }
+    };
+    tools.append(voice);
+    for(const [label,kind,accept] of [['Скриншот','photo','image/png,image/jpeg,image/webp'],['Аудиофайл','voice','audio/*,.ogg,.m4a,.webm']]){
+      const button=el('button',label,'tool');
+      const file=el('input'); file.type='file';file.accept=accept;file.hidden=true;
+      file.onchange=()=>{if(file.files.length)upload(file.files[0],kind);};
+      button.onclick=()=>file.click();
+      tools.append(button,file);
+    }
+    for(const [i,file] of state.files.entries()){
+      const remove=el('button','Убрать скриншот '+(i+1),'action secondary');
+      remove.onclick=()=>act('remove',{file});wrapper.append(remove);
+    }
+    wrapper.append(tools);
+  }
+  const send = el('button', question ? 'Отправить ответ' : 'Отправить', 'action primary');
+  send.onclick = () => {
+    if (!field.value.trim() && !state.files.length) { field.focus(); return; }
+    act('input', {kind:'text', text:field.value});
+  };
+  wrapper.append(send, el('div', field.value ? 'Черновик сохранён' : '', 'saved'));
+
+  return wrapper;
+}
+function renderDraftMenu() {
+  draftMenu.hidden = !state.draft_options.length;
+  if (draftMenu.hidden) draftMenu.open = false;
+  draftMenuContent.replaceChildren();
+  for (const entry of state.draft_options) {
+    draftMenuContent.append(actionButton(entry.label, entry.command, 'secondary'));
+  }
+
+}
+function showState(next) {
+  const enteredMenu = state && state.view[0] !== 'root' && next.view[0] === 'root';
+  if (next.speech_status && next.speech_status!==state?.speech_status) {
+    inputCache.set(next.input_key,next.input);tell(next.speech_status);
+  }
+  state = next;
+  try {
+    render();
+    showRelease();
+    if (enteredMenu) refreshRelease();
+  } catch (error) {
+    console.warn('Mini App screen rendering failed:', error.name);
+    const panel = el('section', undefined, 'panel');
+    panel.append(el('p', 'Не удалось отобразить экран. Данные задачи сохранены.'));
+    const retry = el('button', 'Открыть экран снова', 'action primary');
+    retry.onclick = () => refresh(true);
+    panel.append(retry);
+    screen.replaceChildren(panel);
+  }
+}
+function render() {
+  const name = state.view[0];
+  const selection = document.querySelector('textarea');
+  const focus = selection === document.activeElement && selection?.dataset.key === state.input_key;
+  const caret = selection?.selectionStart;
+  pageTitle.textContent = name === 'draft' && state.phase === 'ready' ? 'Проверьте описание'
+    : name === 'draft' && state.phase === 'question' ? 'Уточнение' : titles[name] || 'Задачи';
+  renderDraftMenu();
+  back.hidden = !state.back || ['feedback','problem','reset_draft'].includes(name);
+  back.textContent = name === 'leave_draft' ? 'Продолжить' : 'Назад';
+  home.hidden = ['root','leave_draft'].includes(name);
+  if (tg?.isVersionAtLeast('6.1')) {
+    if (state.back && !['feedback','problem','reset_draft'].includes(name)) tg.BackButton.show(); else tg.BackButton.hide();
+  }
+  screen.replaceChildren();
+  if (name === 'root') {
+    const root = el('section', undefined, 'home');
+    for (const [title, subtitle, symbol, command, variant] of [
+      ['Создать задачу', 'Расскажите голосом или текстом', '+', 'new', 'primary'],
+      ['Мои задачи', 'Статусы, проверка и выпуск', '≡', 'list', ''],
+    ]) {
+      const button = el('button', undefined, 'home-action ' + variant);
+      const copy = el('div');
+      copy.append(el('strong', title), el('span', subtitle));
+      button.append(el('div', symbol, 'symbol'), copy);
+      button.onclick = () => {
+    draftMenu.open = false;
+    if(command==='stand'){
+      if(!state.task?.preview)return;
+      if(tg?.isVersionAtLeast('6.1'))tg.openLink(state.task.preview);
+      else window.open(state.task.preview,'_blank','noopener');
+    }else act(command);
+  };
+      root.append(button);
+    }
+    screen.append(root);
+  } else if (name === 'list') {
+    screen.append(el('h1', 'Мои задачи'));
+    if (!state.tasks.length && !state.drafts.length) screen.append(el('p', 'Здесь появятся задачи и сохранённые черновики.', 'muted'));
+    const actions = el('div');
+    for (const entry of state.actions) {
+      if (entry.command.startsWith('resume_saved:')) {
+        const draft = state.drafts.find(draft => draft.id === entry.command.slice(13));
+        const button = el('button', undefined, 'task-row draft-row');
+        button.append(el('span', 'Черновик', 'task-number'), el('strong', draft.title),
+                      el('span', 'Продолжить описание', 'status'));
+        button.onclick = () => act(entry.command);
+        actions.append(button);
+      } else if (entry.command.startsWith('task:')) {
+        const task = state.tasks.find(task => task.number === entry.command.slice(5));
+        const button = el('button', undefined, 'task-row');
+        button.append(el('span', task.number, 'task-number'), el('strong', task.title), status(task));
+        button.onclick = () => act(entry.command);
+        actions.append(button);
+      } else actions.append(actionButton(entry.label, entry.command, 'secondary'));
+    }
+    screen.append(actions);
+  } else if (name === 'card') {
+    screen.append(taskPanel(state.task));
+  } else if (['draft','details'].includes(name) && ['transcribing','analyzing','creating'].includes(state.phase) && name === 'draft') {
+    const panel = el('section', undefined, 'panel progress');
+    panel.append(el('div', undefined, 'spinner'), el('h2', state.text));
+    screen.append(panel);
+  } else {
+    const panel = el('section', undefined, 'panel');
+    if (name === 'draft' && state.phase === 'empty') {
+      panel.append(el('h1', 'Расскажите о задаче'), el('p', 'Что нужно изменить? Можно голосом или текстом.', 'muted'));
+    } else if (name === 'draft' && state.phase === 'ready') {
+      const description = state.draft_summary;
+      panel.append(el('h1', description.title));
+      field(panel, 'Где меняется', description.path);
+      field(panel, 'Сейчас', description.actual);
+      field(panel, 'Что меняется', description.change);
+      field(panel, 'Ожидается', description.expected);
+      field(panel, 'Сохранить', description.frozen);
+      field(panel, 'Как проверить', description.check);
+      field(panel, 'Сложность', description.tier);
+      if (description.details.length) field(panel, 'Ваши детали', description.details.join('\n'));
+    } else if (name === 'draft' && state.phase === 'question') {
+      const turn = state.clarification;
+      panel.append(el('h2', 'Нужно уточнение'), el('p', turn.question, 'muted'));
+      if (turn.answer) field(panel, 'Ваш ответ', turn.answer);
+      for(const choice of turn.choices){
+        const option=el('button',choice,'action secondary');
+        option.onclick=()=>{
+          const input=document.querySelector('textarea');
+          input.value=choice; input.dispatchEvent(new Event('input'));
+          panel.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b===option)));
+        };
+        panel.append(option);
+      }
+    } else if (name === 'created') {
+      panel.append(el('p', state.task.number, 'eyebrow'), el('h1', 'Задача создана'),
+                   el('p', state.task.title), status(state.task));
+    } else panel.append(el('div', state.text, 'body-copy'));
+    if(state.transcript)field(panel,'Расшифровка',state.transcript);
+    screen.append(panel);
+  }
+  const canInput = ['details','feedback','problem'].includes(name) ||
+    (name === 'draft' && ['empty','question'].includes(state.phase));
+  if (canInput) screen.append(inputForm());
+  if (!['root','list'].includes(name) && !(name === 'card' && state.task.stage === 'review') && state.actions.length) {
+    const actions = el('div', undefined, 'actions');
+    state.actions.forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
+      ['details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
+    screen.append(actions);
+  }
+  if (focus && canInput) {
+    const field = document.querySelector('textarea');
+    field.focus({preventScroll:true});
+    field.setSelectionRange(caret,caret);
+  }
+  if (busy) document.querySelectorAll('button').forEach(button => {button.disabled=true;});
+}
+async function refresh(force = false) {
+  if (authorizationFailed || (busy && !force)) return;
+  try {
+    const next = await request('/api/state');
+    if ((busy || recorder) && !force) return;
+    if (!state || next.version !== state.version || force) { remember(); showState(next); }
+  } catch (error) {
+    if ([401,403].includes(error.status)) authorizationFailed = true;
+    if (!state) {
+      screen.replaceChildren(el('section', error.message || 'Сервер недоступен. Откройте меню снова.', 'panel'));
+    }
+  }
+}
+back.onclick = () => act('back');
+home.onclick = () => act('home');
+if (tg?.isVersionAtLeast('6.1')) tg.BackButton.onClick(() => act('back'));
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && recorder) stopRecording(true);
+  if (!document.hidden) {
+    refresh();
+    if (state?.view[0] === 'root') refreshRelease();
+  }
+});
+window.addEventListener('pagehide', () => { if(recorder) stopRecording(true); });
+refresh();
+refreshRelease();
+setInterval(refresh, 1000);

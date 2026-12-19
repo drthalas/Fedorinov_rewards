@@ -1,0 +1,462 @@
+"""Authenticated Mini App workflow. Only the intake outbox writes issues."""
+import base64
+import hashlib
+import json
+import re
+import time
+import uuid
+from pathlib import Path
+
+try:
+    from .sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS
+    from .sergey_delivery import contract_hash, DeliveryBlocked
+    from .sergey_preview import row, STAGES
+    from .sergey_ui import local_stage
+except ImportError:
+    from sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS
+    from sergey_delivery import contract_hash, DeliveryBlocked
+    from sergey_preview import row, STAGES
+    from sergey_ui import local_stage
+
+
+class Invalid(Exception):
+    def __init__(self, status, message, **details):
+        self.status = status
+        self.body = {'error': message, **details}
+
+
+def require(ok, message='Экран изменился. Проверьте актуальные данные.'):
+    if not ok:
+        raise Invalid(409, message)
+
+
+def load(s, user):
+    require(s.meta('owner_preview_only')=='1' and s.meta('owner_preview_owner')==str(user)
+            and s.meta('mini_railway_only')=='1' and s.meta('owner_preview_mode'))
+    return json.loads(s.meta('mini:'+str(user),'null')) or {
+        'view':['root'], 'drafts':{}, 'current':None, 'seq':0, 'scratch':{}, 'stack':[]}
+
+
+def save(s, user, state):
+    state['seq'] += 1
+    s.set_meta('mini:'+str(user),json.dumps(state,ensure_ascii=False))
+
+
+def draft(state):
+    return state['drafts'].get(state['current'])
+
+
+def fresh(state):
+    key=uuid.uuid4().hex
+    state['current']=key
+    state['drafts'][key]={'id':key,'phase':'empty','revision':0,'sources':[],'files':[]}
+    state['view']=['draft']
+
+
+def summary(d):
+    a=d['analysis']
+    return dict(title=a['title'], tier=d['tier'], path=a['screen'], change='\n'.join(a['scope']),
+                actual=a['actual'], expected=a['expected'], check='\n'.join(a['acceptance']),
+                frozen='\n'.join(a['frozen']), details=a['image_observations'])
+
+
+def contract(d):
+    a=summary(d)
+    desc='\n\n'.join([
+        '## Подтверждённая постановка', a['title'], 'Где меняется — '+a['path'],
+        'Сейчас — '+a['actual'], 'Ожидается — '+a['expected'], 'Объём — '+a['change'],
+        'Сохранить — '+a['frozen'], 'Как проверить — '+a['check'],
+        '## Происхождение', 'Telegram ALE-528 · @dev_rewards_bot · Mini App · Александр (Owner)',
+        f"Диалог `{d['id']}` · ревизия {d['revision']} · {d['tier']} · релиз {d['base_release']}",
+        'Подтверждение в Telegram Mini App `'+d['confirmation_update']+'`',
+        'Разрешена только проверка на закрытом Railway. Выпуск запрещён.'])
+    return dict(id=str(uuid.UUID(d['id'])),draft_id=d['id'],tier=d['tier'],title=a['title'],
+                description=desc,test_only=d.get('test_only',False),mini=True)
+
+
+def task_info(s,user):
+    tasks=[]
+    for rec in s.db.execute('SELECT body FROM drafts WHERE user_id=? AND json_extract(body,\'$.issue_id\') IS NOT NULL ORDER BY rowid DESC',(user,)):
+        d=json.loads(rec[0])
+        r=row(s,d['id'])
+        b=json.loads(r['body']) if r else {}
+        cache=s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],user)).fetchone()
+        remote=json.loads(cache[0]) if cache else None
+        number=r['identifier'] if r else (remote or {}).get('identifier') or re.search(r'ALE-\d+',d['issue_url'])[0]
+        label,action,_,_=local_stage(s,d,remote)
+        stage=r['stage'] if r else 'history'
+        if stage=='review':label='Готово к проверке'
+        if stage=='queued' and d.get('mini'):
+            action=b.get('validation_error') or ('Сверяем задачу с Linear' if not b.get('validated') else 'Ожидает исполнителя')
+        a=d.get('analysis') or {}
+        tasks.append(dict(id=d['id'],number=number,stage=stage,label=label,next=action,
+            title=a.get('title') or (remote or {}).get('title') or d['request'][:110],
+            tier=d.get('tier','—'),path=a.get('screen',''),change='\n'.join(a.get('scope',[])),
+            check='\n'.join(a.get('acceptance',[])),frozen='\n'.join(a.get('frozen',[])),
+            base_release=d.get('base_release'),revision=r['revision'] if r else d['revision'],
+            feedback=d.get('feedback',[]),details=a.get('image_observations',[]),
+            head=b.get('deployed_head'),url=d['issue_url'],linear=(remote or {}).get('state',{}).get('name'),
+            preview=b.get('preview_url') if stage=='review' else None,token=b.get('review_token') if stage=='review' else None))
+    return tasks
+
+
+def snapshot(s,user):
+    st=load(s,user)
+    v=st['view']
+    name=v[0]
+    d=draft(st)
+    phase=d['phase'] if d else None
+    tasks=task_info(s,user) if name in ('card','created','list','feedback') or phase=='creating' else []
+    t=next((x for x in tasks if x['id']==(v[1] if len(v)>1 else st['current'])),None)
+    if name=='draft' and phase=='creating' and t:
+        name='created'
+        v=[name,t['id']]
+    key=None
+    actions=[]
+    text=''
+    out={}
+    saved=[dict(id=k,title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
+           for k,x in reversed(st['drafts'].items()) if x.get('saved') and x['phase']!='creating']
+    if name=='root':
+        actions=[('Создать задачу','new'),('Мои задачи','list')]
+    elif name=='list':
+        items=[(x['title'],'resume_saved:'+x['id']) for x in saved]+[(x['title'],'task:'+x['number']) for x in tasks]
+        page=v[1]
+        actions=items[page*5:page*5+5]
+        if page:actions.append(('Предыдущая страница','prev'))
+        if (page+1)*5<len(items):actions.append(('Следующая страница','next'))
+    elif name=='draft_choice':
+        text='Есть незавершённый черновик. Продолжите его или начните новую задачу.'
+        actions=[('Новая задача','reset_draft'),('Продолжить черновик','resume_draft')]
+    elif name=='leave_draft':
+        text='Сохранить описание как черновик перед выходом?'
+        actions=[('Сохранить черновик и выйти','keep_draft'),('Выйти без сохранения','discard_draft')]
+    elif name=='reset_draft':
+        text='Начать заново? Текущее описание и подготовленная постановка будут удалены.'
+        actions=[('Удалить черновик и начать заново','reset_draft'),('Продолжить черновик','cancel_reset')]
+    elif name in ('draft','details'):
+        key=d['id']+':'+str(d['revision'])+':'+name
+        if name=='details':text='Что нужно изменить или добавить?'
+        elif phase=='ready':
+            out['draft_summary']=summary(d)
+            actions=[('Принять и создать задачу','confirm'),('Внести изменения','details')]
+        elif phase=='question':
+            out['clarification']=dict(question='\n'.join(d['analysis']['questions']),choices=d.get('choices',[]))
+        elif phase=='error':
+            text=d['error']
+            actions=[('Повторить','retry'),('Добавить детали','details')]
+        elif phase in ('transcribing','analyzing','creating'):
+            text={'transcribing':'Расшифровываю голос…','analyzing':'Анализирую описание…','creating':'Создаю задачу в Linear…'}[phase]
+            if phase=='creating' and s.db.execute("SELECT 1 FROM outbox WHERE key=? AND status='uncertain'",('linear:'+d['id'],)).fetchone():
+                text='Linear не подтвердил создание. Сверяем запись по сохранённому ID.'
+        if phase not in ('empty','question') and name=='draft':key=None
+    elif name=='created' and t:
+        actions=[('Открыть задачу','open'),('Мои задачи','list')]
+    elif name=='card' and t:
+        if t['stage']=='review' and t['token']:
+            actions=[('Посмотреть результат','stand'),('Принять результат','accept'),('Есть замечания','changes')]
+        elif t['stage']=='accepted':
+            out['locked']='Разрешить выпуск'
+    elif name=='feedback' and t:
+        key='feedback:'+t['id']+':'+str(t['revision'])
+        text='Опишите замечания. Проверьте текст перед отправкой.'
+        actions=[('Отменить','cancel')]
+    version=hashlib.sha256(json.dumps([st['seq'],v,t,tasks if name=='list' else None],sort_keys=True).encode()).hexdigest()[:24]
+    return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
+                drafts=saved,input_key=key,input=st['scratch'].get(key,''),draft_key=st['current'],
+                actions=[dict(label=l,command=c) for l,c in actions],
+                files=(st.get('feedback_files',[]) if name=='feedback' else d['files'] if d and name in ('draft','details') else []),
+                transcript=d.get('transcript') if d and name in ('draft','details') else None,
+                draft_options=[dict(label='Начать заново',command='restart')] if name in ('draft','details') and phase!='creating' else [],**out)
+
+
+def material(s,user,p):
+    kind=p['kind']
+    try:raw=base64.b64decode(p['data'],validate=True)
+    except Exception:raise Invalid(400,'Не удалось прочитать файл.')
+    require(0<len(raw)<=15*1024*1024,'Проверьте размер файла.')
+    if kind=='photo':
+        ext='png' if raw.startswith(b'\x89PNG\r\n\x1a\n') else 'jpg' if raw.startswith(b'\xff\xd8') else 'webp' if raw[:4]==b'RIFF' and raw[8:12]==b'WEBP' else None
+    else:
+        ext='ogg' if raw.startswith(b'OggS') else 'webm' if raw.startswith(b'\x1aE\xdf\xa3') else 'mp4' if raw[4:8]==b'ftyp' else 'wav' if raw[:4]==b'RIFF' and raw[8:12]==b'WAVE' else 'mp3' if raw.startswith(b'ID3') or raw[:1]==b'\xff' else None
+    require(ext,'Формат файла не поддерживается.')
+    sha=hashlib.sha256(raw).hexdigest()
+    folder=Path(s.db.execute('PRAGMA database_list').fetchone()[2]).parent/'mini-media'/'uploads'/str(user)
+    folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    path=folder/(sha+'.'+ext)
+    if not path.exists():
+        path.write_bytes(raw)
+        path.chmod(0o600)
+    return path.name
+
+
+def add_source(d,p,text,files):
+    d['revision']+=1
+    d['sources'].append(dict(text=text,action=p['id'],files=files.copy(),kind=p.get('kind','text')))
+    d['phase']='transcribing' if p.get('kind')=='voice' else 'analyzing'
+    d.setdefault('request',text)
+    d.pop('error',None)
+    if 'TEST/ALE-528' in text:d['test_only']=True
+
+
+def mutate(s,user,p,*,release_reader):
+    cmd=p.get('command')
+    require(isinstance(cmd,str))
+    request_id=p.get('id','')
+    if cmd!='scratch':
+        require(isinstance(request_id,str) and re.fullmatch('[a-f0-9-]{36}',request_id))
+    receipt=f'mini-action:{user}:{request_id}'
+    if request_id and s.meta(receipt):return snapshot(s,user)
+    if cmd=='confirm':
+        require(snapshot(s,user)['version']==p.get('version'))
+        latest=release_reader()
+        if latest!=p.get('release_version'):
+            raise Invalid(409,'Релиз изменился. Проверьте версию и подтвердите ещё раз.',release_version=latest)
+    with s.transaction():
+        if request_id and s.meta(receipt):return snapshot(s,user)
+        st=load(s,user)
+        screen=snapshot(s,user)
+        require(p.get('version')==screen['version'])
+        name=screen['view'][0]
+        d=draft(st)
+        key=screen['input_key']
+        text=safe_text(str(p.get('text','')).strip())
+        require(len(text)<=4000)
+        if cmd=='scratch':
+            require(key and key==p.get('input_key'))
+            st['scratch'][key]=text
+            s.set_meta('mini:'+str(user),json.dumps(st,ensure_ascii=False))
+            return {'ok':True}
+        choices={a['command'] for a in screen['actions']+screen['draft_options']}
+        if cmd in ('home','back'):
+            require(name!='root')
+            if name in ('draft','details') and d['phase']!='creating' and (cmd=='home' or name=='draft') and (d['sources'] or d['files'] or st['scratch'].get(key)):
+                st['leave_from']=st['view']
+                st['leave_to']=['root'] if cmd=='home' else (st['stack'] or [['root']])[-1]
+                st['view']=['leave_draft']
+            elif name=='leave_draft':st['view']=st['leave_from']
+            elif cmd=='home':st.update(view=['root'],stack=[])
+            elif name=='details':st['view']=['draft']
+            elif name=='reset_draft':st['view']=st['reset_from']
+            elif name=='feedback':st['view']=['card',screen['task']['id']]
+            else:st['view']=st['stack'].pop() if st['stack'] else ['root']
+        elif cmd in ('input','attach','remove','dictate'):
+            require(key and name in ('draft','details','feedback'))
+            kind=p.get('kind')
+            files=st.setdefault('feedback_files',[]) if name=='feedback' else d['files']
+            if cmd=='attach':
+                require(kind=='photo' and len(files)<4)
+                filename=material(s,user,p)
+                if filename not in files:files.append(filename)
+            elif cmd=='remove':
+                require(p.get('file') in files)
+                files.remove(p['file'])
+            elif cmd=='dictate':
+                require(kind=='voice' and name=='feedback')
+                st.pop('speech_status',None)
+                st['dictation']={'file':material(s,user,p),'key':key}
+            elif name=='feedback':
+                t=screen['task']
+                require(text and kind=='text' and t['stage']=='review' and t['token']==st.get('feedback_token'))
+                old=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(t['id'],user)).fetchone()[0])
+                require(old.get('mini') and not old.get('test_only'))
+                old.update(feedback_for=t['id'],files=files.copy(),feedback_context=summary(old))
+                old.setdefault('feedback',[]).append(text)
+                add_source(old,p,text,files)
+                old['feedback_submit']=request_id
+                st['drafts'][t['id']]=old
+                st['current']=t['id']
+                st['view']=['draft']
+                st.pop('feedback_files',None)
+                s.db.execute("UPDATE preview_queue SET stage='feedback' WHERE draft_id=? AND stage='review'",(t['id'],))
+            else:
+                require(kind in ('voice','text','photo') and (text or kind=='voice' or files))
+                require(len(d['sources'])<30)
+                add_source(d,p,text,files)
+                if kind=='voice':d['sources'][-1]['audio']=material(s,user,p)
+                st['view']=['draft']
+                st['scratch'].pop(key,None)
+        else:
+            require(cmd in choices,'Это действие недоступно для текущего экрана или сборки.')
+            if cmd in ('keep_draft','discard_draft','reset_draft'):require(p.get('draft_key')==st['current'])
+            if cmd=='new':
+                st['stack']=[['root']]
+                if d and d['phase']!='creating' and not d.get('saved') and (d['sources'] or d['files'] or any(k.startswith(d['id']) and v for k,v in st['scratch'].items())):st['view']=['draft_choice']
+                else:fresh(st)
+            elif cmd=='list':
+                st.update(view=['list',0],stack=[['root']])
+            elif cmd in ('prev','next'):st['view'][1]+=1 if cmd=='next' else -1
+            elif cmd.startswith('resume_saved:'):
+                st['stack'].append(st['view'])
+                st.update(current=cmd.split(':')[1],view=['draft'])
+                draft(st)['saved']=False
+            elif cmd.startswith('task:') or cmd=='open':
+                t=screen['task'] if cmd=='open' else next(x for x in screen['tasks'] if x['number']==cmd[5:])
+                st['stack']=[['root'],st['view'] if name=='list' else ['list',0]]
+                st['view']=['card',t['id']]
+                if name=='list' and s.meta('mini_pilot_id')==t['id']:s.set_meta('mini_reopened:'+t['id'],request_id)
+            elif cmd in ('keep_draft','discard_draft'):
+                require(not d.get('feedback_submit'))
+                if cmd=='keep_draft':d['saved']=True
+                else:del st['drafts'][d['id']]
+                st.update(current=None,view=st['leave_to'],stack=[['root']] if st['leave_to'][0]=='list' else [])
+            elif cmd=='restart':
+                st.update(reset_from=st['view'],view=['reset_draft'])
+            elif cmd=='reset_draft':
+                require(not d.get('feedback_submit'))
+                del st['drafts'][d['id']]
+                fresh(st)
+            elif cmd in ('cancel_reset','resume_draft'):st['view']=st['reset_from'] if cmd=='cancel_reset' else ['draft']
+            elif cmd=='details':st['view']=['details']
+            elif cmd=='retry':
+                d['phase']='analyzing'
+                d.pop('error',None)
+            elif cmd=='confirm':
+                require(not s.meta('mini_pilot_id'),'Пилот уже создан. Откройте его в «Моих задачах».')
+                require(not d.get('test_only') and not d.get('feedback_submit') and d['phase']=='ready')
+                require(s.meta('paused')!='1','Приём задач приостановлен.')
+                d.update(phase='creating',state='confirmed',user_id=user,role='owner',mini=True,
+                         confirmation_update=request_id,ui_version=2,owner_preview_mode=s.meta('owner_preview_mode'),
+                         analyst_transfer_update=d['sources'][-1]['action'],base_release=latest)
+                s.set_meta('mini_pilot_id',d['id'])
+                s.save(d)
+                s.enqueue('linear:'+d['id'],'linear',contract(d))
+            elif cmd=='changes':
+                st.update(view=['feedback',screen['task']['id']],feedback_token=screen['task']['token'],feedback_files=[])
+            elif cmd=='cancel':
+                st.pop('feedback_files',None)
+                st['scratch'].pop(key,None)
+                st['view']=['card',screen['task']['id']]
+            elif cmd=='accept':
+                t=screen['task']
+                r=row(s,t['id'])
+                b=json.loads(r['body'])
+                require(r['user_id']==user and r['stage']=='review' and t['token'] and b['review_token']==t['token'] and r['revision']==t['revision'])
+                b['acceptance_request']=dict(update_id=request_id,head=b['deployed_head'],deployment_id=b['deployment_id'],preview_revision=r['revision'],at=time.time())
+                s.db.execute("UPDATE preview_queue SET stage='accept_requested',body=? WHERE draft_id=?",(json.dumps(b),t['id']))
+            else:raise Invalid(403,'Выпуск отключён.')
+        save(s,user,st)
+        s.set_meta(receipt,cmd)
+        s.event('mini_action',json.dumps([request_id,cmd,st.get('current'),st['view']]))
+        return snapshot(s,user)
+
+
+def analyze_next(s,user,engine):
+    st=load(s,user)
+    speech=st.get('dictation')
+    folder=engine.private_dir/'uploads'/str(user)
+    if speech:
+        try:words=engine.transcribe(folder/speech['file'])['text']
+        except Exception:words=''
+        with s.transaction():
+            st=load(s,user)
+            if st.get('dictation')==speech:
+                k=speech['key']
+                if words:st['scratch'][k]=(st['scratch'].get(k,'')+' '+words).strip()
+                st['speech_status']='Расшифровка готова' if words else 'Не удалось распознать речь. Повторите запись.'
+                del st['dictation']
+                save(s,user,st)
+        return True
+    d=next((x for x in st['drafts'].values() if x['phase'] in ('analyzing','transcribing')),None)
+    if not d:return False
+    try:
+        for src in d['sources']:
+            if src.get('audio') and not src.get('transcription'):
+                tr=engine.transcribe(folder/src['audio'])
+                src['transcription']=tr
+                src['text']=(src['text']+' '+tr['text']).strip()
+                d['transcript']=tr['text']
+                if 'TEST/ALE-528' in src['text']:d['test_only']=True
+        d['mini']=True
+        d['user_id']=user
+        _,a=engine.analyze(d)
+        d['analysis']=a
+        d['phase']='ready' if a['ready'] else 'question'
+        d['choices']=a.pop('choices',[])
+        d['answers']={k:a[k] for k in ('screen','actual','expected','surface')}
+        d['answers'].update(acceptance=' '.join(a['acceptance']),frozen=' '.join(a['frozen']))
+        d['tier']=max(a['tier'],classify({'request':' '.join(a['scope']),'answers':d['answers'],'mini':True})[0])
+        d['tier_reason']=a['tier_reason']
+        if d.get('feedback_submit') and a['ready']:
+            d['phase']='creating'
+    except Exception as e:
+        code=str(e) if re.fullmatch('[a-z_]+',str(e)) else type(e).__name__
+        d.update(phase='error',error='Обработка не завершена. '+code)
+    with s.transaction():
+        st=load(s,user)
+        current=st['drafts'].get(d['id'])
+        if not current or current['revision']!=d['revision'] or current['phase'] not in ('analyzing','transcribing'):return True
+        d['saved']=current.get('saved',False)
+        if d.get('feedback_submit') and d['phase']=='creating':
+            r=row(s,d['id'])
+            require(r['stage']=='feedback')
+            d['confirmation_update']=d['feedback_submit']
+            d.pop('feedback_submit')
+            d['state']='confirmed'
+            s.save(d)
+            payload=contract(d)
+            payload.update(contract_revision=d['revision'],preview_revision=r['revision']+1)
+            s.enqueue(f"preview-revision:{d['id']}:{d['revision']}",'linear_revision',payload)
+            s.db.execute("UPDATE preview_queue SET stage='revision_sync' WHERE draft_id=?",(d['id'],))
+        st['drafts'][d['id']]=d
+        save(s,user,st)
+        s.event('mini_analysis',json.dumps([d['id'],d['revision'],d['phase'],d.get('tier')]))
+    return True
+
+
+def process_jobs(path,user,engine,linear,stop):
+    s=Store(path)
+    try:
+        while not stop.is_set():
+            try:
+                if s.meta('paused')!='1' and analyze_next(s,user,engine):continue
+            except Exception as e:s.event('mini_processing_error',type(e).__name__)
+            stop.wait(0.6)
+    finally:s.db.close()
+
+
+def verify_binding(issue,r,d,expected_state):
+    expected=contract(d)
+    if not issue or issue['id']!=r['issue_id'] or issue['id']!=expected['id'] or issue['identifier']!=r['identifier']:
+        raise DeliveryBlocked('mini_issue_identity_mismatch')
+    if ((issue.get('parent') or {}).get('id')!=PARENT_ID or (issue.get('team') or {}).get('id')!=TEAM_ID
+        or (issue.get('project') or {}).get('id')!=PROJECT_ID or (issue.get('creator') or {}).get('id')!=OWNER_LINEAR_ID):
+        raise DeliveryBlocked('mini_provenance_mismatch')
+    labels=issue['labels']['nodes']
+    tiers=[x['name'] for x in labels if re.fullmatch('T[1-4]',x['name'])]
+    if (tiers!=['T1'] or not {('T1',LABEL_IDS['T1']),('Telegram ALE-528',LABEL_IDS['origin'])}
+            <= {(x['name'],x['id']) for x in labels}):
+        raise DeliveryBlocked('mini_labels_mismatch')
+    if issue['state']['id']!=expected_state:raise DeliveryBlocked('mini_status_mismatch')
+    if (issue['url']!=d['issue_url'] or issue['title']!=expected['title'] or d['revision']!=r['contract_revision']
+            or contract_hash(issue['description'])!=r['contract_hash'] or r['contract_hash']!=contract_hash(expected['description'])
+            or d['tier']!='T1' or d.get('test_only') or d['role']!='owner' or d['user_id']!=r['user_id']):
+        raise DeliveryBlocked('mini_confirmed_contract_mismatch')
+    a=summary(d)
+    if (d['base_release']!='2.0.40' or '/legacy?tab=about' not in a['path'] or 'О программе' not in a['path']
+            or 'Режим' not in a['actual'] or 'Режим работы' not in a['expected'] or 'Режим работы' not in a['change']):
+        raise DeliveryBlocked('mini_pilot_scope_mismatch')
+
+
+def preflight(worker,r):
+    s=worker.intake
+    d=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(r['draft_id'],r['user_id'])).fetchone()[0])
+    body=json.loads(r['body'])
+    try:
+        if not s.meta('mini_reopened:'+d['id']):return False
+        issue=worker.linear.call('''query($id:String!){issue(id:$id){id identifier url title description updatedAt
+          team{id} project{id} parent{id} creator{id} state{id name type} labels{nodes{id name}}}}''',{'id':r['issue_id']})['issue']
+        verify_binding(issue,r,d,worker.config['linear_states']['queue' if r['revision']==1 else 'review'])
+        children=worker.linear.call('''query($id:String!){issue(id:$id){children(first:100){nodes{id description title} pageInfo{hasNextPage}}}}''',{'id':PARENT_ID})['issue']['children']
+        if children['pageInfo']['hasNextPage'] or [c['id'] for c in children['nodes'] if d['id'] in (c['description'] or '') or c['title']==issue['title']]!=[issue['id']]:
+            raise DeliveryBlocked('mini_duplicate_or_incomplete_listing')
+        body['validated']={'at':time.time(),'issue':issue['identifier'],'labels':[x['name'] for x in issue['labels']['nodes']],
+                           'status':issue['state']['name'],'hash':r['contract_hash'],'revision':d['revision']}
+        body.pop('validation_error',None)
+        s.db.execute('INSERT OR REPLACE INTO task_cache VALUES(?,?,?,?)',(d['id'],d['user_id'],json.dumps(issue),time.time()))
+    except Exception as error:
+        body['validation_error']='Запуск заблокирован. '+(str(error) if isinstance(error,DeliveryBlocked) else 'Не удалось сверить Linear')
+        worker.retry_after=time.time()+12
+        worker.update(r,'queued',body)
+        return False
+    return worker.update(r,'queued',body)

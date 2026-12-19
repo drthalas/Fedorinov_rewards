@@ -43,6 +43,7 @@ def enqueue_created(s,d,payload,result):
             or d['user_id']!=int(s.meta('owner_preview_owner','0'))
             or d.get('state')!='created' or not d.get('ui_version') or not d.get('confirmation_update') or not d.get('analyst_transfer_update')
             or payload.get('test_only') or d.get('test_only') or any('TEST/ALE-528' in x['text'] for x in d['sources'])):return
+    if s.meta('mini_railway_only')=='1' and (not payload.get('mini') or s.meta('mini_pilot_id')!=d['id']):return
     stage='queued' if d['tier'] in {'T1','T2'} else 'needs_owner'
     body={'mode':s.meta('owner_preview_mode'),'tier':d['tier'],'contract':payload['description'],'confirmation_update':d['confirmation_update'],
           'branch':'preview/'+d['id'],'url':result['url'],'history':[],'owner_decisions':[]}
@@ -240,6 +241,10 @@ class PreviewWorker:
     def sync(self,r,name):
         issue=self.issue(r);target=self.config['linear_states'][name]
         if issue['state']['id']!=target:self.linear.call('mutation($id:String!,$s:String!){issueUpdate(id:$id,input:{stateId:$s}){success}}',{'id':r['issue_id'],'s':target})
+        if self.intake.meta('mini_railway_only')=='1':
+            saved=self.linear.call('query($id:String!){issue(id:$id){id identifier title url updatedAt state{id name type}}}',{'id':r['issue_id']})['issue']
+            if saved['state']['id']!=target:raise DeliveryBlocked('mini_linear_status_not_confirmed')
+            self.intake.db.execute('INSERT OR REPLACE INTO task_cache VALUES(?,?,?,?)',(r['draft_id'],r['user_id'],json.dumps(saved),time.time()))
     def comment(self,r,label,text):
         kind='preview-comment:'+label;key=job_id(r);op=self.state.operation(key,kind);marker='Owner preview receipt '+key+' '+label
         if op and op['status']=='done':return
@@ -275,6 +280,14 @@ class PreviewWorker:
         r=self.claim()
         if not r:return
         body=json.loads(r['body']);stage=r['stage']
+        if self.intake.meta('mini_railway_only')=='1':
+            if r['draft_id']!=self.intake.meta('mini_pilot_id'):return
+            if stage=='queued':
+                try:from .sergey_mini_flow import preflight
+                except ImportError:from sergey_mini_flow import preflight
+                if not preflight(self,r):return
+                r=row(self.intake,r['draft_id'])
+                body=json.loads(r['body'])
         if stage=='revision_sync':return
         try:
             if stage in {'feedback','review','needs_owner','revision_sync','blocked'} and time.time()<self.next_poll:return
@@ -307,7 +320,7 @@ class PreviewWorker:
                 body.update(a.verify(job));body['verified_revision']=r['revision'];body['preview_url']=self.config['origin']+body.get('preview_path','/legacy?tab=about');body['review_token']=uuid.uuid4().hex
                 base=json.loads(self.intake.meta('owner_preview_base'));base.update(current_deployment=body['deployment_id'],current_head=body['deployed_head']);self.intake.set_meta('owner_preview_base',json.dumps(base))
                 self.sync(r,'review');self.update(r,'review',body)
-                self.intake.enqueue('preview-ready:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять на стенде» / «Нужны исправления». Candidate/Windows/main/production отключены.'})
+                self.intake.enqueue('preview-ready:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'})
             elif stage=='accept_requested':
                 request=body['acceptance_request'];current=a.status();status,raw=a.http('/preview/identity')
                 if status!=200 or json.loads(raw).get('source_head')!=request['head'] or current['latestDeployment']['id']!=request['deployment_id']:raise DeliveryBlocked('accepted_preview_no_longer_deployed')
@@ -332,7 +345,7 @@ class PreviewWorker:
             if stage=='planning':
                 key='preview-start:'+job_id(r);text=r['identifier']+' · Начинаю реализацию и focused-проверки. Затем Railway; candidate/Windows/main/production выключены.'
             elif stage=='review':
-                key='preview-ready:'+job_id(r);text=r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять на стенде» / «Нужны исправления». Candidate/Windows/main/production отключены.'
+                key='preview-ready:'+job_id(r);text=r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'
             elif stage=='accepted':
                 key='preview-accepted:'+job_id(r);text=r['identifier']+' · Принято на Railway. Следующая задача может занять общий стенд. Релизные стадии выключены.'
             elif stage in {'blocked','needs_owner'} and body.get('blocker'):

@@ -6,7 +6,7 @@ Only stdlib dependencies. Runtime data must live outside the product DB/media.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 import fcntl
 import getpass
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -64,6 +64,11 @@ def safe_text(value: str) -> str:
 def classify(draft: dict) -> tuple[str, str]:
     """Conservative proposal, never an execution authorization."""
     text = " ".join([draft["request"], *draft["answers"].values()]).lower()
+    if draft.get("mini"):
+        text = " ".join([draft["request"],draft["answers"]["expected"]]).lower()
+        text = re.sub(r"подпис[ьиуе](?=\s|[.,]|$)", "текст", text)
+        if re.search(r"цифров|электронн|криптограф",text):
+            return "T4", "Защищённая область"
     if re.search(r"updat|recover|packag|migrat|schema|signing|auth|secret|windows|"
                  r"обновлен|обновить|восстанов|упаков|миграц|схем|удален|удалить|"
                  r"удалён|подпис|авторизац|секрет|парол|токен|sqlite|баз[ауые]|медиа", text):
@@ -72,6 +77,8 @@ def classify(draft: dict) -> tuple[str, str]:
     if surface == "только документация":
         return "T1", "Заявлена только документация; исполнитель проверяет фактический diff."
     if surface == "локальный интерфейс":
+        if draft.get('mini') and re.search(r'текст|назван|заголов|переимен|надпис',text):
+            return "T1", "Локальная текстовая правка, требуется сверка diff."
         return "T2", "Заявлен узкий локальный интерфейс; зависимости и diff требуют перепроверки."
     return "T3", "Сложность или границы неоднозначны: требуется Александр."
 
@@ -83,7 +90,7 @@ class Store:
             raise ApiError("State must not be a symlink")
         if path.exists() and path.stat().st_size:
             # Inspect without writes before journal mode, permissions or migrations.
-            with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as probe:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as probe:
                 if probe.execute("PRAGMA application_id").fetchone()[0] != application_id:
                     raise ApiError("Refusing non-intake database; select a dedicated new state path")
         if read_only:
@@ -331,6 +338,13 @@ class Intake:
                 "role": self.roles[user_id], "kind": "callback" if callback else "message"}))
             if s.meta('owner_preview_only')=='1' and self.roles[user_id]!='owner':
                 s.event('owner_preview_input_held','non_owner');return
+            if s.meta('mini_railway_only')=='1':
+                if callback:
+                    s.enqueue(f"ack:{update_id}", "telegram_ack", {"callback_query_id": callback["id"], "text":"Откройте «Меню» рядом с полем ввода."})
+                    return
+                if message.get('text','').strip() in ('/start','/menu','Меню','/new','/mytasks','Создать задачу','Мои задачи'):
+                    s.enqueue(f"mini-launch:{update_id}",'telegram',{'chat_id':user_id,'text':'Откройте «Меню» рядом с полем ввода. Ваши материалы сохранены.','reply_markup':{'remove_keyboard':True}})
+                    return
             if callback:
                 s.enqueue(f"ack:{update_id}", "telegram_ack", {"callback_query_id": callback["id"]})
 
@@ -761,6 +775,9 @@ def complete_linear(store: Store, item: dict, result: dict):
         try:from .sergey_preview import enqueue_created
         except ImportError:from sergey_preview import enqueue_created
         enqueue_created(store,draft,payload,result)
+    if payload.get('mini'):
+        store.event("linear_created", draft["id"])
+        return
     text=f"Задача создана: {result['url']}\n{draft['tier']}. "+('Owner preview-пилот: T1/T2 — очередь до Railway; T3/T4 — решение Owner. Релизные стадии выключены.' if draft.get('owner_preview_mode') else 'Исполнение ожидает разрешения. Откройте «Мои задачи».')
     if store.meta('navigation_enabled')=='1':
         try:from .sergey_navigation import emit

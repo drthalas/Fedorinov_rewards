@@ -218,6 +218,12 @@ class CodexAnalyst:
     def prepare(self, draft: dict) -> tuple[dict, list[Path]]:
         draft = json.loads(json.dumps(draft))
         images = []
+        if draft.get('mini'):
+            folder = self.private_dir / 'uploads' / str(draft['user_id'])
+            for name in draft.get('files', []):
+                if not re.fullmatch(r'[0-9a-f]{64}\.(png|jpg|webp)', name):
+                    raise AnalysisError('invalid_image')
+                images.append(folder / name)
         for source in draft["sources"]:
             if "media" not in source:
                 continue
@@ -261,12 +267,20 @@ class CodexAnalyst:
             "READ-ONLY PRODUCT CONTEXT:\n" + self.context + "\n"
             + json.dumps({"conversation": conversation, "previous_draft": draft.get("analysis"),"preview_corrections_context":draft.get('feedback_context')}, ensure_ascii=False)
         )
+        schema = SCHEMA
+        if draft.get('mini'):
+            schema = json.loads(json.dumps(SCHEMA))
+            schema['properties']['choices'] = {'type':'array','maxItems':4,'items':{'type':'string','maxLength':120}}
+            schema['required'].append('choices')
+            prompt += """
+Для Mini App учти уточнения в порядке ввода. Весь итог, включая заголовок, проверку и frozen, содержит только актуальные требования, без старых вариантов, отменённых пожеланий и истории. Если экран не указан, спроси о нём, даже если можно догадаться. Когда у вопроса есть несколько разумных вариантов ответа, верни их в choices, иначе пустой массив. Без вопроса choices пуст. Если экран и конкретное изменение указаны однозначно, не задавай формальных вопросов. Для изменения одной текстовой подписи без изменения поведения достаточно сохранить всё остальное, в проверке открыть экран и перезагрузить. Укажи точный путь, если он известен. Одна замена текста интерфейса — T1, это не цифровая подпись. Оцени уровень заново по итоговому объёму. Не включай вспомогательное описание пилота в задачу.
+"""
         destination = self.private_dir / "analysis" / draft["id"] / str(draft["revision"])
         destination.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.TemporaryDirectory(prefix="ale528-analyst-") as working:
             output = Path(working) / "result.json"
             schema_path = Path(working) / "schema.json"
-            schema_path.write_text(json.dumps(SCHEMA))
+            schema_path.write_text(json.dumps(schema))
             args = ["codex", "exec", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check",
                     "--disable", "shell_tool", "--disable", "apps", "--disable", "multi_agent",
                     "-c", 'web_search="disabled"', "--output-schema", str(schema_path),
@@ -286,7 +300,11 @@ class CodexAnalyst:
                 raise AnalysisError("codex_failed")
             raw_output = output.read_text()
         try:
-            result = validate_result(json.loads(raw_output))
+            parsed = json.loads(raw_output)
+            choices = parsed.pop('choices', []) if draft.get('mini') else []
+            result = validate_result(parsed)
+            if draft.get('mini'):
+                result['choices'] = [x for x in choices if isinstance(x,str) and 0<len(x)<=120][:4]
             result = {k: self.redact(v) if isinstance(v, str) else [self.redact(x) for x in v] if isinstance(v, list) else v
                       for k, v in result.items()}
         except (ValueError, OSError):
