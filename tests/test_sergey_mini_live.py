@@ -182,6 +182,7 @@ class MiniTests(unittest.TestCase):
         flow.mutate(self.s,22,self.submission,release_reader=None)
         flow.analyze_next(self.s,22,Engine())
         self.assertEqual(flow.snapshot(self.s,22)['phase'],'question')
+        self.assertEqual(flow.snapshot(self.s,22)['correction'],'ALE-549')
         self.send('input',kind='text',text='Режим приложения')
         flow.analyze_next(self.s,22,Engine())
         self.restart()
@@ -252,3 +253,18 @@ class MiniTests(unittest.TestCase):
         self.assertEqual(reconcile_linear(self.s,self),0)
         self.assertEqual(self.writes,0)
         self.assertEqual(flow.row(self.s,self.key)['stage'],'revision_sync')
+
+    def test_linear_read_failure_then_restart_before_first_write(self):
+        from scripts.sergey_intake import dispatch_one,reconcile_linear,ApiError
+        from unittest.mock import Mock
+        self.revision()
+        offline=Mock()
+        offline.call.side_effect=ApiError('offline')
+        dispatch_one(self.s,None,offline)
+        self.restart()
+        self.assertEqual(self.writes,0)
+        self.assertIn('сохранено',flow.snapshot(self.s,22)['task']['next'])
+        reconcile_linear(self.s,self)
+        self.assertEqual(reconcile_linear(self.s,self),1)
+        self.assertEqual(self.writes,1)
+        self.assertEqual(flow.row(self.s,self.key)['revision'],2)

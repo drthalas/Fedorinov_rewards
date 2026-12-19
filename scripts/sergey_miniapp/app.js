@@ -235,7 +235,7 @@ function taskPanel(task) {
   field(panel, 'Где меняется', task.path);
   field(panel, 'Что меняется', task.change);
   field(panel, 'Как проверить', task.check);
-  if (task.details.length) field(panel, 'Дополнительные детали', task.details.join('\n'));
+  if (task.details.length) field(panel, task.feedback.length ? 'На приложенном снимке' : 'Дополнительные детали', task.details.join('\n'));
   if (task.frozen) field(panel,'Сохранить',task.frozen);
   if (task.head) field(panel,'Сборка',task.head);
   if (task.linear) field(panel,'Linear',task.linear);
@@ -351,7 +351,8 @@ function render() {
   const focus = selection === document.activeElement && selection?.dataset.key === state.input_key;
   const caret = selection?.selectionStart;
   pageTitle.textContent = name === 'draft' && state.phase === 'ready' ? 'Проверьте описание'
-    : name === 'draft' && state.phase === 'question' ? 'Уточнение' : titles[name] || 'Задачи';
+    : name === 'draft' && state.phase === 'question' ? 'Уточнение'
+    : state.correction ? 'Замечание · '+state.correction : titles[name] || 'Задачи';
   renderDraftMenu();
   back.hidden = !state.back || ['problem','reset_draft'].includes(name);
   back.textContent = name === 'leave_draft' ? 'Продолжить' : 'Назад';

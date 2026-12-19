@@ -150,6 +150,8 @@ def snapshot(s,user):
     actions=[]
     text=''
     out={}
+    if name in ('draft','details') and d and d.get('feedback_submit'):
+        out['correction']=d['feedback_binding']['number']
     saved=[dict(id=k,title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
            for k,x in reversed(st['drafts'].items()) if x.get('saved') and x['phase']!='creating']
     if name=='root':
@@ -182,6 +184,7 @@ def snapshot(s,user):
             actions=[('Повторить','retry'),('Добавить детали','details')]
         elif phase in ('transcribing','analyzing','creating'):
             text={'transcribing':'Расшифровываю голос…','analyzing':'Анализирую описание…','creating':'Создаю задачу в Linear…'}[phase]
+            if d.get('feedback_submit') and phase=='analyzing':text='Анализирую замечание…'
             if phase=='creating' and s.db.execute("SELECT 1 FROM outbox WHERE key=? AND status='uncertain'",('linear:'+d['id'],)).fetchone():
                 text='Linear не подтвердил создание. Сверяем запись по сохранённому ID.'
         if phase not in ('empty','question') and name=='draft':key=None
