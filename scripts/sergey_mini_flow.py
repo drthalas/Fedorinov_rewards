@@ -11,11 +11,13 @@ try:
     from .sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS
     from .sergey_delivery import contract_hash, DeliveryBlocked
     from .sergey_preview import row, STAGES
+    from .sergey_recheck import binding, live_build
     from .sergey_ui import local_stage
 except ImportError:
     from sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS
     from sergey_delivery import contract_hash, DeliveryBlocked
     from sergey_preview import row, STAGES
+    from sergey_recheck import binding, live_build
     from sergey_ui import local_stage
 
 
@@ -70,6 +72,10 @@ def contract(d):
         f"Диалог `{d['id']}` · ревизия {d['revision']} · {d['tier']} · релиз {d['base_release']}",
         'Подтверждение в Telegram Mini App `'+d['confirmation_update']+'`',
         'Разрешена только проверка на закрытом Railway. Выпуск запрещён.'])
+    if d.get('feedback_binding'):
+        prior=d['feedback_binding']
+        desc+='\n\n## Замечание к сборке r'+str(prior['revision'])+'\n\n'+d['feedback'][-1]
+        desc+=f"\n\nПредыдущая редакция {d['previous_revision']}, HEAD `{prior['head']}`. Новая сборка r{prior['revision']+1} требует отдельной приёмки."
     return dict(id=str(uuid.UUID(d['id'])),draft_id=d['id'],tier=d['tier'],title=a['title'],
                 description=desc,test_only=d.get('test_only',False),mini=True)
 
@@ -101,6 +107,18 @@ def task_info(s,user):
         if stage=='review':label='Готово к проверке'
         if stage=='queued' and d.get('mini'):
             action=b.get('validation_error') or ('Сверяем задачу с Linear' if not b.get('validated') else 'Ожидает исполнителя')
+        bound=binding(s,user,d['id']) if d.get('mini') else None
+        if stage in ('feedback','revision_sync') and d.get('mini'):
+            pending=load(s,user)['drafts'].get(d['id'])
+            if pending:
+                d={**d,'feedback':pending.get('feedback',[])}
+                if stage=='feedback':
+                    label='Замечание на уточнении' if pending['phase']=='question' else 'Обработка замечания'
+                    action=pending.get('error') or ('Ответьте аналитику.' if pending['phase']=='question' else 'Аналитик проверяет замечание.')
+                else:
+                    err=s.db.execute("SELECT result FROM outbox WHERE kind='linear_revision' AND status='uncertain' AND json_extract(payload,'$.draft_id')=?",(d['id'],)).fetchone()
+                    action='Замечание сохранено. Сверяем запись Linear, повторно отправлять не нужно.' if err else 'Сверяем новую редакцию с Linear.'
+                    if err and 'mismatch' in (err[0] or ''):action='Обнаружено расхождение в Linear. Запуск остановлен до сверки постановки.'
         a=d.get('analysis') or {}
         tasks.append(dict(id=d['id'],number=number,stage=stage,label=label,next=action,
             title=a.get('title') or (remote or {}).get('title') or d['request'][:110],
@@ -108,8 +126,9 @@ def task_info(s,user):
             check='\n'.join(a.get('acceptance',[])),frozen='\n'.join(a.get('frozen',[])),
             base_release=d.get('base_release'),revision=r['revision'] if r else d['revision'],
             feedback=d.get('feedback',[]),details=a.get('image_observations',[]),
-            head=b.get('deployed_head'),url=d['issue_url'],linear=(remote or {}).get('state',{}).get('name'),
-            preview=b.get('preview_url') if stage=='review' else None,token=b.get('review_token') if stage=='review' else None))
+            contract_revision=r['contract_revision'] if r else None, history=[h['revision'] for h in b.get('history',[]) if h.get('accepted_at')],
+            head=b.get('deployed_head') if stage in ('accepted','review') else None,url=d['issue_url'],linear=(remote or {}).get('state',{}).get('name'),
+            preview=b.get('preview_url') if stage=='review' else None,token=bound['token'] if bound else None))
     return tasks
 
 
@@ -175,6 +194,7 @@ def snapshot(s,user):
         elif t['stage']=='feedback' and st['drafts'].get(t['id'],{}).get('feedback_submit'):
             actions=[('Продолжить замечание','resume_feedback')]
         elif t['stage'] in LATE_ACTIONS:
+            if t['stage']=='accepted' and t['token']:actions=[('Есть замечания','changes')]
             out['locked']=LATE_ACTIONS[t['stage']]
     elif name=='feedback' and t:
         key='feedback:'+t['id']+':'+str(t['revision'])+':'+st.get('feedback_form','')
@@ -227,6 +247,15 @@ def mutate(s,user,p,*,release_reader):
         require(isinstance(request_id,str) and re.fullmatch('[a-f0-9-]{36}',request_id))
     receipt=f'mini-action:{user}:{request_id}'
     if request_id and s.meta(receipt):return snapshot(s,user)
+    if cmd in ('changes','input','accept'):
+        initial=snapshot(s,user)
+        if cmd in ('changes','accept') or initial['view'][0]=='feedback':
+            require(initial['version']==p.get('version') and initial['task'])
+            checked=binding(s,user,initial['task']['id'])
+            require(checked and (cmd!='accept' or checked['stage']=='review'))
+            try:valid=live_build(checked)
+            except Exception:raise Invalid(503,'Стенд не отвечает. Ввод сохранён, повторите проверку.') from None
+            require(valid,'Сборка стенда изменилась. Откройте актуальную карточку.')
     if cmd=='confirm':
         require(snapshot(s,user)['version']==p.get('version'))
         latest=release_reader()
@@ -250,7 +279,14 @@ def mutate(s,user,p,*,release_reader):
         choices={a['command'] for a in screen['actions']+screen['draft_options']}
         if cmd in ('home','back'):
             require(name!='root')
-            if name in ('draft','details') and d.get('feedback_submit'):
+            if name=='feedback':
+                st.pop('feedback_files',None)
+                st.pop('dictation',None)
+                st.pop('speech_status',None)
+                st['scratch'].pop(key,None)
+                if cmd=='home':st.update(view=['root'],stack=[])
+                else:st['view']=['card',screen['task']['id']]
+            elif name in ('draft','details') and d.get('feedback_submit'):
                 st['view']=['root'] if cmd=='home' else ['card',d['id']]
             elif name in ('draft','details') and d['phase']!='creating' and (cmd=='home' or name=='draft') and (d['sources'] or d['files'] or st['scratch'].get(key)):
                 st['leave_from']=st['view']
@@ -261,7 +297,6 @@ def mutate(s,user,p,*,release_reader):
             elif cmd=='home':st.update(view=['root'],stack=[])
             elif name=='details':st['view']=['draft']
             elif name=='reset_draft':st['view']=st['reset_from']
-            elif name=='feedback':st['view']=['card',screen['task']['id']]
             else:st['view']=st['stack'].pop() if st['stack'] else ['root']
         elif cmd in ('input','attach','remove','dictate'):
             require(key and name in ('draft','details','feedback'))
@@ -280,10 +315,15 @@ def mutate(s,user,p,*,release_reader):
                 st['dictation']={'file':material(s,user,p),'key':key}
             elif name=='feedback':
                 t=screen['task']
-                require(not st.get('dictation') and text and kind=='text' and t['stage']=='review' and t['token']==st.get('feedback_token'))
+                require(not st.get('dictation') and text and kind=='text' and checked==st.get('feedback_binding')==binding(s,user,t['id']))
                 old=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(t['id'],user)).fetchone()[0])
                 require(old.get('mini') and not old.get('test_only'))
-                old.update(feedback_for=t['id'],files=files.copy(),feedback_context=summary(old))
+                require(not s.db.execute('SELECT 1 FROM preview_queue WHERE active=1 AND draft_id!=?',(t['id'],)).fetchone())
+                old.update(feedback_for=t['id'],files=files.copy(),feedback_context=summary(old),
+                           feedback_binding=checked,previous_revision=old['revision'])
+                old.pop('transcript',None)
+                old['feedback_context']['instruction']='Новая правка от текущей сборки. Сейчас отображается прежнее ожидаемое значение. В итог включи только последнее замечание и его уточнения.'
+                old['feedback_start']=len(old['sources'])
                 old.setdefault('feedback',[]).append(text)
                 add_source(old,p,text,files)
                 old['feedback_submit']=request_id
@@ -292,7 +332,8 @@ def mutate(s,user,p,*,release_reader):
                 st['view']=['draft']
                 st.pop('feedback_files',None)
                 st['scratch'].pop(key,None)
-                s.db.execute("UPDATE preview_queue SET stage='feedback' WHERE draft_id=? AND stage='review'",(t['id'],))
+                require(s.db.execute("UPDATE preview_queue SET stage='feedback',active=1,owner=NULL,lease_until=0,updated=? WHERE draft_id=? AND stage=? AND revision=?",
+                        (time.time(),t['id'],checked['stage'],checked['revision'])).rowcount==1)
             else:
                 require(kind in ('voice','text','photo') and (text or kind=='voice' or files))
                 require(len(d['sources'])<30)
@@ -350,7 +391,9 @@ def mutate(s,user,p,*,release_reader):
                 st['current']=screen['task']['id']
                 st['view']=['draft']
             elif cmd=='changes':
-                st.update(view=['feedback',screen['task']['id']],feedback_token=screen['task']['token'],feedback_files=[],feedback_form=request_id)
+                require(checked==binding(s,user,screen['task']['id']))
+                st.update(view=['feedback',screen['task']['id']],feedback_binding=checked,feedback_files=[],feedback_form=request_id)
+                st.pop('speech_status',None)
             elif cmd=='cancel':
                 st.pop('feedback_files',None)
                 st.pop('dictation',None)
@@ -417,7 +460,11 @@ def analyze_next(s,user,engine):
         d['tier']=max(a['tier'],classify({'request':' '.join(a['scope']),'answers':d['answers'],'mini':True})[0])
         d['tier_reason']=a['tier_reason']
         if d.get('feedback_submit') and a['ready']:
-            d['phase']='creating'
+            if d['tier']!='T1' or d.get('test_only'):
+                d.update(phase='question',choices=[])
+                a['questions']=['Нужно решение Owner. В пилоте разрешена одна текстовая правка T1. Уточните границы изменения.']
+            else:
+                d['phase']='creating'
     except Exception as e:
         code=str(e) if re.fullmatch('[a-z_]+',str(e)) else type(e).__name__
         s.event('mini_error',code)
@@ -436,9 +483,9 @@ def analyze_next(s,user,engine):
             d['confirmation_update']=d['feedback_submit']
             d.pop('feedback_submit')
             d['state']='confirmed'
-            s.save(d)
             payload=contract(d)
-            payload.update(contract_revision=d['revision'],preview_revision=r['revision']+1)
+            remote=json.loads(s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],user)).fetchone()[0])
+            payload.update(updated_draft=d,previous_hash=r['contract_hash'],review_state=remote['state']['id'],contract_revision=d['revision'],preview_revision=r['revision']+1)
             s.enqueue(f"preview-revision:{d['id']}:{d['revision']}",'linear_revision',payload)
             s.db.execute("UPDATE preview_queue SET stage='revision_sync' WHERE draft_id=?",(d['id'],))
         st['drafts'][d['id']]=d
@@ -476,8 +523,12 @@ def verify_binding(issue,r,d,expected_state):
             or d['tier']!='T1' or d.get('test_only') or d['role']!='owner' or d['user_id']!=r['user_id']):
         raise DeliveryBlocked('mini_confirmed_contract_mismatch')
     a=summary(d)
+    source,target=('Режим','Режим работы') if r['revision']==1 else ('Режим работы','Режим приложения')
+    if r['revision']>1 and (d.get('previous_revision',0)>=d['revision'] or d['feedback_binding']['revision']+1!=r['revision']
+            or not all(word in a['frozen'].lower().replace('ё','е') for word in ('значен','настро','сосед','верст','данн','обновл','запис'))):
+        raise DeliveryBlocked('feedback_scope_mismatch')
     if (d['base_release']!='2.0.40' or '/legacy?tab=about' not in a['path'] or 'О программе' not in a['path']
-            or 'Режим' not in a['actual'] or 'Режим работы' not in a['expected'] or 'Режим работы' not in a['change']):
+            or source not in a['actual'] or target not in a['expected'] or target not in a['change']):
         raise DeliveryBlocked('mini_pilot_scope_mismatch')
 
 

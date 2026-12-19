@@ -178,8 +178,19 @@ def confirm_revision(s,d,update_id):
 
 def complete_revision(s,payload):
     d=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=?',(payload['draft_id'],)).fetchone()[0]);r=row(s,d['id']);b=json.loads(r['body'])
-    b['history'].append({'revision':r['revision'],'contract_hash':r['contract_hash'],'head':b.get('deployed_head'),'deployment_id':b.get('deployment_id')})
+    if r['stage']!='revision_sync' or payload['preview_revision']!=r['revision']+1:
+        raise DeliveryBlocked('stale_preview_revision')
+    history={'revision':r['revision'],'contract_revision':r['contract_revision'],'contract_hash':r['contract_hash'],
+             'contract':b['contract'],'head':b.get('deployed_head'),'deployment_id':b.get('deployment_id')}
+    if payload.get('mini'):
+        for field in ('acceptance_request','accepted_at','railway_only_acceptance','validated','confirmation_update'):
+            history[field]=b.pop(field,None)
+        b.update(confirmation_update=d['confirmation_update'],original_base=b['deployed_head'],url=d['issue_url'])
+        for field in ('deployment_id','verified_revision','source_head','preview_url','data_preserved'):
+            b.pop(field,None)
+    b['history'].append(history)
     b.update(contract=payload['description'],tier=payload['tier'],base_head=b.get('deployed_head') or b.get('base_head'));b.pop('review_token',None)
+    if payload.get('mini'):b.pop('deployed_head',None)
     stage='queued' if payload['tier'] in {'T1','T2'} else 'needs_owner'
     s.db.execute('UPDATE preview_queue SET revision=?,contract_revision=?,contract_hash=?,stage=?,owner=NULL,lease_until=0,body=?,updated=? WHERE draft_id=?',
         (payload['preview_revision'],payload['contract_revision'],contract_hash(payload['description']),stage,json.dumps(b),time.time(),d['id']))
@@ -351,7 +362,7 @@ class PreviewWorker:
                 if not preflight(self,r):return
                 r=row(self.intake,r['draft_id'])
                 body=json.loads(r['body'])
-        if stage=='revision_sync':return
+        if stage=='revision_sync' or (self.intake.meta('mini_railway_only')=='1' and stage=='feedback'):return
         try:
             if stage in {'feedback','review','needs_owner','revision_sync','blocked'} and time.time()<self.next_poll:return
             if stage in {'feedback','review','needs_owner','revision_sync','blocked'}:self.next_poll=time.time()+10
@@ -374,8 +385,8 @@ class PreviewWorker:
             if issue['state']['type']=='completed' and stage=='queued':self.update(r,'cancelled',active=0);return
             if stage=='queued':
                 base=json.loads(self.intake.meta('owner_preview_base'))
-                if not body.get('deployed_head'):body['base_head']=base['head'];body['original_base']=base['head']
-                body['composition']=base['composition']+[r['identifier']]
+                if not body.get('deployed_head') and not body.get('history'):body['base_head']=base['head'];body['original_base']=base['head']
+                body['composition']=list(dict.fromkeys(base['composition']+[r['identifier']]))
                 self.update(r,'planning',body);self.sync(r,'working');return
             a=self.adapter(r);job={'id':job_id(r),'owner':r['owner'],'fence':r['fence'],'body':json.dumps(body)}
             if stage in {'planning','implementing'}:

@@ -124,3 +124,131 @@ class MiniTests(unittest.TestCase):
         flow.analyze_next(self.s,22,Engine())
         self.assertEqual(flow.snapshot(self.s,22)['phase'],'question')
         self.assertIn('ignored_audio',flow.draft(flow.load(self.s,22))['sources'][0])
+
+    def accepted(self):
+        from unittest.mock import patch
+        self.ready()
+        self.send('confirm')
+        item=self.s.db.execute("SELECT * FROM outbox WHERE kind='linear'").fetchone()
+        p=json.loads(item['payload'])
+        result=dict(id=p['id'],identifier='ALE-549',url='https://linear.app/drthalas/issue/ALE-549/old')
+        complete_linear(self.s,item,result)
+        self.s.db.execute("UPDATE outbox SET status='sent'")
+        self.key=p['draft_id']
+        r=flow.row(self.s,self.key)
+        b=json.loads(r['body'])
+        b.update(composition=['ALE-549'],accepted_at=42,railway_only_acceptance=True,source_head='one',deployed_head='one',deployment_id='dep1',
+                 review_token='initial',verified_revision=1,acceptance_request=dict(head='one',deployment_id='dep1',preview_revision=1,update_id='owner'))
+        self.s.db.execute("UPDATE preview_queue SET stage='accepted',body=?",(json.dumps(b),))
+        self.s.set_meta('owner_preview_base',json.dumps(dict(current_head='one',head='one',current_deployment='dep1',composition=['ALE-549'])))
+        self.remote=dict(result,title=p['title'],description=p['description'],team=dict(id=flow.TEAM_ID),parent=dict(id=flow.PARENT_ID),
+                         project=dict(id=flow.PROJECT_ID),creator=dict(id=flow.OWNER_LINEAR_ID),state=dict(id='review',name='Needs Test',type='started'),
+                         labels=dict(nodes=[dict(id=flow.LABEL_IDS['origin'],name='Telegram ALE-528'),dict(id=flow.LABEL_IDS['T1'],name='T1')]))
+        self.s.db.execute('INSERT INTO task_cache VALUES(?,?,?,?)',(self.key,22,json.dumps(self.remote),time.time()))
+        self.send('open')
+        check=patch.object(flow,'live_build',return_value=True)
+        self.live=check.start()
+        self.addCleanup(check.stop)
+        self.writes=0
+
+    def restart(self):
+        self.s.db.close()
+        self.s=Store(self.path)
+        self.s.recover()
+
+    def call(self,q,v):
+        if 'issueUpdate' in q:
+            self.writes+=1
+            self.remote.update(title=v['t'],description=v['d'],url='https://linear.app/drthalas/issue/ALE-549/new')
+            raise flow.DeliveryBlocked('lost_response')
+        self.assertIn('query',q)
+        self.assertNotIn('commentCreate',q)
+        return {'issue':self.remote}
+
+    def revision(self):
+        class Engine:
+            private_dir=self.path.parent
+            def analyze(self,d):
+                ready=d['revision']>2
+                return d,dict(ready=ready,questions=[] if ready else ['Как назвать?'],screen='О программе /legacy?tab=about',
+                  actual='Режим работы',expected='Режим приложения',surface='локальный интерфейс',scope=['Заменить подпись на «Режим приложения»'],
+                  acceptance=['Открыть и перезагрузить'],frozen=['Значения, настройки, соседние строки, вёрстка, данные, обновления, запись'],
+                  tier='T1',tier_reason='локально',title='Новая подпись',image_observations=[])
+        self.accepted()
+        self.send('changes')
+        self.send('input',kind='text',text='Изменить подпись')
+        self.submission=self.last
+        self.restart()
+        flow.mutate(self.s,22,self.submission,release_reader=None)
+        flow.analyze_next(self.s,22,Engine())
+        self.assertEqual(flow.snapshot(self.s,22)['phase'],'question')
+        self.send('input',kind='text',text='Режим приложения')
+        flow.analyze_next(self.s,22,Engine())
+        self.restart()
+        self.assertEqual(flow.row(self.s,self.key)['stage'],'revision_sync')
+
+    def test_return_cancel_and_wrong_binding(self):
+        self.accepted()
+        before=flow.row(self.s,self.key)
+        for action in ('cancel','back'):
+            form=self.send('changes')
+            self.send('scratch',input_key=form['input_key'],text='Замечание')
+            self.send(action)
+            self.assertEqual(flow.row(self.s,self.key),before)
+        self.live.return_value=False
+        with self.assertRaises(flow.Invalid):self.send('changes')
+        self.assertIsNone(flow.binding(self.s,11,self.key))
+        self.assertIsNone(flow.binding(self.s,22,'another'))
+        self.s.db.execute("UPDATE preview_queue SET stage='accepted',body=json_set(body,'$.candidate',1)")
+        with self.assertRaises(flow.Invalid):self.send('changes')
+
+    def test_linear_lost_response_restart_no_replay_and_r2_approval(self):
+        from scripts.sergey_intake import dispatch_one,reconcile_linear
+        from scripts.sergey_preview import PreviewWorker
+        from scripts.sergey_delivery import DeliveryStore
+        self.revision()
+        dispatch_one(self.s,None,self)
+        self.restart()
+        self.assertEqual(reconcile_linear(self.s,self),1)
+        self.assertEqual(reconcile_linear(self.s,self),0)
+        self.assertEqual(self.writes,1)
+        r=flow.row(self.s,self.key)
+        self.assertEqual((r['revision'],r['contract_revision'],r['stage']),(2,3,'queued'))
+        b=json.loads(r['body'])
+        self.assertEqual(b['history'][0]['acceptance_request']['update_id'],'owner')
+        self.assertNotIn('accepted_at',b)
+        self.assertNotIn('review_token',b)
+        b.update(deployed_head='two',source_head='two',deployment_id='dep2',verified_revision=2,review_token='second')
+        self.s.db.execute("UPDATE preview_queue SET stage='review',active=1,body=?",(json.dumps(b),))
+        self.s.set_meta('owner_preview_base',json.dumps(dict(current_head='two',current_deployment='dep2',head='one',composition=['ALE-549'])))
+        with self.assertRaises(flow.Invalid):self.send('accept',version=self.submission['version'])
+        self.send('accept')
+        self.restart()
+        worker=PreviewWorker.__new__(PreviewWorker)
+        worker.intake=self.s
+        worker.owner='worker'
+        worker.config=dict(owner_id=22,mode_id='demo',linear_states=dict(review='review'))
+        worker.state=DeliveryStore(self.path.parent/'delivery.sqlite3')
+        self.addCleanup(worker.state.db.close)
+        worker.issue=lambda r:self.remote
+        worker.linear=self
+        class Adapter:
+            def status(self):return dict(latestDeployment=dict(id='dep2',status='SUCCESS'))
+            def http(self,path):return 200,json.dumps(dict(source_head='two',delivery_issue='ALE-549',contract_revision=2))
+        worker.adapter=lambda r:Adapter()
+        worker.tick()
+        worker.tick()
+        self.assertEqual(flow.row(self.s,self.key)['stage'],'accepted')
+        self.assertEqual(self.writes,1)
+        for command in ('release','publish','candidate','windows'):
+            with self.assertRaises(flow.Invalid):self.send(command)
+
+    def test_linear_conflict_or_offline_no_overwrite(self):
+        from scripts.sergey_intake import dispatch_one,reconcile_linear
+        self.revision()
+        self.remote['description']+=' Посторонняя правка'
+        dispatch_one(self.s,None,self)
+        self.restart()
+        self.assertEqual(reconcile_linear(self.s,self),0)
+        self.assertEqual(self.writes,0)
+        self.assertEqual(flow.row(self.s,self.key)['stage'],'revision_sync')

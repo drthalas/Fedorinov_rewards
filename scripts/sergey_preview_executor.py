@@ -88,6 +88,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
 
     def implement(self,job):
         self.guard(job);p=self.pilot;work=self.source_folder;revision=p['revision'];base=p['base_head']
+        old_label,new_label=('<dt>Режим</dt>','<dt>Режим работы</dt>') if revision==1 else ('<dt>Режим работы</dt>','<dt>Режим приложения</dt>')
         if p['branch']!='preview/'+p['draft_id'] or not re.fullmatch('[a-f0-9]{32}',p['draft_id']):raise DeliveryBlocked('preview_branch_scope_violation')
         if not work.exists():self.command(['git','worktree','add','-b',p['branch'],str(work),base],cwd=ROOT)
         if self.git(work,'branch','--show-current')!=p['branch']:raise DeliveryBlocked('preview_branch_changed')
@@ -107,7 +108,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
                 catalog=[entry for entry in catalog if entry['path']=='backend/app/templates/legacy.html']
                 for entry in catalog:
                     lines=(work/entry['path']).read_text().splitlines()
-                    entry['symbols']=[f'{i}: {line[:100]}' for i,line in enumerate(lines,1) if '<dt>Режим</dt>' in line]
+                    entry['symbols']=[f'{i}: {line[:100]}' for i,line in enumerate(lines,1) if old_label in line]
             obj=lambda props,req=None:{'type':'object','additionalProperties':False,'properties':props,'required':req or list(props)}
             selection_schema=obj({'ranges':{'type':'array','minItems':1,'maxItems':10,'items':obj({'path':{'type':'string'},'start':{'type':'integer'},'end':{'type':'integer'}})}})
             selected=self.model('Read-only product planner, no tools. Select up to ten relevant code ranges (max 250 lines each), based only on the confirmed task. No secrets/process/updater/data/schema/auth files.\n'+json.dumps({'task':p['description'],'catalog':catalog},ensure_ascii=False),selection_schema,self.folder/f'select-r{revision}.json')
@@ -136,9 +137,10 @@ class DynamicPreviewAdapter(PreviewAdapter):
             if self.intake.meta('mini_pilot_id')!=p['draft_id'] or p['tier']!='T1':
                 raise DeliveryBlocked('mini_pilot_only')
             path='backend/app/templates/legacy.html'
-            if (set(expected)!={path} or not base_texts[path] or base_texts[path].count('<dt>Режим</dt>')!=1
-                    or expected[path]!=base_texts[path].replace('<dt>Режим</dt>', '<dt>Режим работы</dt>')
-                    or plan['browser_path']!='/legacy?tab=about'):
+            if (set(expected)!={path} or not base_texts[path] or base_texts[path].count(old_label)!=1
+                    or expected[path]!=base_texts[path].replace(old_label,new_label)
+                    or plan['browser_path']!='/legacy?tab=about' or plan['expect_text']!=new_label[4:-5]
+                    or revision not in (1,2) or (revision==2 and base!='a75551a9bd6009f3b68a61ab6a693a4735b76290')):
                 raise DeliveryBlocked('mini_pilot_diff_outside_confirmed_label')
         if head==base:
             prior=self.git(work,'diff',self.config['accepted_base_head'],base)

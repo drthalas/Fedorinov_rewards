@@ -41,7 +41,7 @@ function tell(message, retry) {
 }
 async function request(path, data) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 16000);
+  const timeout = setTimeout(() => controller.abort(), 50000);
   try {
     const response = await fetch(path, {
       method:data ? 'POST' : 'GET',
@@ -219,7 +219,7 @@ function taskPanel(task) {
   head.append(el('span', task.number, 'task-number'), el('span', task.tier, 'tier'));
   panel.append(head, el('h1', task.title), status(task));
   if (task.base_release) field(panel, 'Релиз при создании', task.base_release);
-  if (task.stage === 'review') {
+  if (['review','accepted'].includes(task.stage) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
     state.actions.forEach(entry => actions.append(actionButton(
       entry.label, entry.command, entry.command === 'accept' ? 'primary' : 'secondary',
@@ -227,6 +227,8 @@ function taskPanel(task) {
     panel.append(actions);
   } else field(panel, 'Следующее действие', task.next);
   if (['review','accepted'].includes(task.stage)) field(panel, 'Версия для проверки', 'Ревизия ' + task.revision);
+  if (task.contract_revision) field(panel,'Редакция постановки',String(task.contract_revision));
+  if (task.history?.length) field(panel,'Принято ранее',task.history.map(n=>'r'+n).join(', '));
   if (task.version) field(panel, 'Версия', task.version);
   if (task.feedback.length) field(panel, 'Последнее замечание', task.feedback.at(-1));
   if (task.problem) field(panel, 'Проблема после релиза', task.problem);
@@ -351,11 +353,11 @@ function render() {
   pageTitle.textContent = name === 'draft' && state.phase === 'ready' ? 'Проверьте описание'
     : name === 'draft' && state.phase === 'question' ? 'Уточнение' : titles[name] || 'Задачи';
   renderDraftMenu();
-  back.hidden = !state.back || ['feedback','problem','reset_draft'].includes(name);
+  back.hidden = !state.back || ['problem','reset_draft'].includes(name);
   back.textContent = name === 'leave_draft' ? 'Продолжить' : 'Назад';
   home.hidden = ['root','leave_draft'].includes(name);
   if (tg?.isVersionAtLeast('6.1')) {
-    if (state.back && !['feedback','problem','reset_draft'].includes(name)) tg.BackButton.show(); else tg.BackButton.hide();
+    if (state.back && !['problem','reset_draft'].includes(name)) tg.BackButton.show(); else tg.BackButton.hide();
   }
   screen.replaceChildren();
   if (name === 'root') {
@@ -444,7 +446,7 @@ function render() {
   const canInput = ['details','feedback','problem'].includes(name) ||
     (name === 'draft' && ['empty','question'].includes(state.phase));
   if (canInput) screen.append(inputForm());
-  if (!['root','list'].includes(name) && !(name === 'card' && state.task.stage === 'review') && state.actions.length) {
+  if (!['root','list'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
     state.actions.forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
       ['details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));

@@ -813,6 +813,11 @@ def dispatch_one(store: Store, telegram: Telegram, linear: Linear | None) -> boo
         if item["kind"] == "linear":
             result = linear.create(payload)
         elif item['kind']=='linear_revision':
+            if payload.get('mini'):
+                try:from .sergey_recheck import dispatch
+                except ImportError:from sergey_recheck import dispatch
+                dispatch(store,linear,item,payload)
+                return True
             data=linear.call('mutation($id:String!,$t:String!,$d:String!){issueUpdate(id:$id,input:{title:$t,description:$d}){success}}',{'id':payload['id'],'t':payload['title'],'d':payload['description']})
             if not data['issueUpdate']['success']:raise ApiError('Linear revision unconfirmed')
             actual=linear.find(payload['id'])
@@ -869,6 +874,12 @@ def reconcile_linear(store: Store, linear: Linear) -> int:
     for row in store.db.execute("SELECT * FROM outbox WHERE status='uncertain' AND kind IN ('linear','linear_revision')").fetchall():
         payload = json.loads(row["payload"])
         try:
+            if row['kind']=='linear_revision' and payload.get('mini'):
+                if store.meta('paused')!='1':
+                    try:from .sergey_recheck import dispatch
+                    except ImportError:from sergey_recheck import dispatch
+                    count+=int(dispatch(store,linear,row,payload))
+                continue
             result = linear.find(payload["id"])
             if not result or not equivalent_linear_description(result.get("description", ""), payload["description"]):
                 continue
