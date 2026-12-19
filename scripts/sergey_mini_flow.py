@@ -74,6 +74,18 @@ def contract(d):
                 description=desc,test_only=d.get('test_only',False),mini=True)
 
 
+# Late actions are display-only in the Railway pilot. Never add them to the action allowlist.
+LATE_ACTIONS={
+    'accepted':['Разрешить выпуск'],
+    'candidate':['Готовим выпуск · Сборка кандидата'],
+    'updater':['Проверка через штатное обновление'],
+    'publishing':['Публикация'],
+    'published':['Всё работает','Сообщить о проблеме'],
+    'problem':['Повторить проверку'],
+    'verified':['Проверено после релиза'],
+}
+
+
 def task_info(s,user):
     tasks=[]
     for rec in s.db.execute('SELECT body FROM drafts WHERE user_id=? AND json_extract(body,\'$.issue_id\') IS NOT NULL ORDER BY rowid DESC',(user,)):
@@ -85,6 +97,7 @@ def task_info(s,user):
         number=r['identifier'] if r else (remote or {}).get('identifier') or re.search(r'ALE-\d+',d['issue_url'])[0]
         label,action,_,_=local_stage(s,d,remote)
         stage=r['stage'] if r else 'history'
+        if stage=='history' and label.startswith('Выпущено '):stage='published'
         if stage=='review':label='Готово к проверке'
         if stage=='queued' and d.get('mini'):
             action=b.get('validation_error') or ('Сверяем задачу с Linear' if not b.get('validated') else 'Ожидает исполнителя')
@@ -108,7 +121,10 @@ def snapshot(s,user):
     phase=d['phase'] if d else None
     tasks=task_info(s,user) if name in ('card','created','list','feedback') or phase=='creating' else []
     t=next((x for x in tasks if x['id']==(v[1] if len(v)>1 else st['current'])),None)
-    if name=='draft' and phase=='creating' and t:
+    if name=='draft' and phase=='creating' and t and d.get('feedback_for'):
+        name='card'
+        v=[name,t['id']]
+    elif name=='draft' and phase=='creating' and t:
         name='created'
         v=[name,t['id']]
     key=None
@@ -156,10 +172,12 @@ def snapshot(s,user):
     elif name=='card' and t:
         if t['stage']=='review' and t['token']:
             actions=[('Посмотреть результат','stand'),('Принять результат','accept'),('Есть замечания','changes')]
-        elif t['stage']=='accepted':
-            out['locked']='Разрешить выпуск'
+        elif t['stage']=='feedback' and st['drafts'].get(t['id'],{}).get('feedback_submit'):
+            actions=[('Продолжить замечание','resume_feedback')]
+        elif t['stage'] in LATE_ACTIONS:
+            out['locked']=LATE_ACTIONS[t['stage']]
     elif name=='feedback' and t:
-        key='feedback:'+t['id']+':'+str(t['revision'])
+        key='feedback:'+t['id']+':'+str(t['revision'])+':'+st.get('feedback_form','')
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
     version=hashlib.sha256(json.dumps([st['seq'],v,t,tasks if name=='list' else None],sort_keys=True).encode()).hexdigest()[:24]
@@ -169,7 +187,7 @@ def snapshot(s,user):
                 actions=[dict(label=l,command=c) for l,c in actions],
                 files=(st.get('feedback_files',[]) if name=='feedback' else d['files'] if d and name in ('draft','details') else []),
                 transcript=d.get('transcript') if d and name in ('draft','details') else None,
-                draft_options=[dict(label='Начать заново',command='restart')] if name in ('draft','details') and phase!='creating' else [],**out)
+                draft_options=[dict(label='Начать заново',command='restart')] if name in ('draft','details') and phase!='creating' and not d.get('feedback_submit') else [],**out)
 
 
 def material(s,user,p):
@@ -232,7 +250,9 @@ def mutate(s,user,p,*,release_reader):
         choices={a['command'] for a in screen['actions']+screen['draft_options']}
         if cmd in ('home','back'):
             require(name!='root')
-            if name in ('draft','details') and d['phase']!='creating' and (cmd=='home' or name=='draft') and (d['sources'] or d['files'] or st['scratch'].get(key)):
+            if name in ('draft','details') and d.get('feedback_submit'):
+                st['view']=['root'] if cmd=='home' else ['card',d['id']]
+            elif name in ('draft','details') and d['phase']!='creating' and (cmd=='home' or name=='draft') and (d['sources'] or d['files'] or st['scratch'].get(key)):
                 st['leave_from']=st['view']
                 d['saved_view']=name
                 st['leave_to']=['root'] if cmd=='home' else (st['stack'] or [['root']])[-1]
@@ -260,7 +280,7 @@ def mutate(s,user,p,*,release_reader):
                 st['dictation']={'file':material(s,user,p),'key':key}
             elif name=='feedback':
                 t=screen['task']
-                require(text and kind=='text' and t['stage']=='review' and t['token']==st.get('feedback_token'))
+                require(not st.get('dictation') and text and kind=='text' and t['stage']=='review' and t['token']==st.get('feedback_token'))
                 old=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(t['id'],user)).fetchone()[0])
                 require(old.get('mini') and not old.get('test_only'))
                 old.update(feedback_for=t['id'],files=files.copy(),feedback_context=summary(old))
@@ -271,6 +291,7 @@ def mutate(s,user,p,*,release_reader):
                 st['current']=t['id']
                 st['view']=['draft']
                 st.pop('feedback_files',None)
+                st['scratch'].pop(key,None)
                 s.db.execute("UPDATE preview_queue SET stage='feedback' WHERE draft_id=? AND stage='review'",(t['id'],))
             else:
                 require(kind in ('voice','text','photo') and (text or kind=='voice' or files))
@@ -284,7 +305,7 @@ def mutate(s,user,p,*,release_reader):
             if cmd in ('keep_draft','discard_draft','reset_draft'):require(p.get('draft_key')==st['current'])
             if cmd=='new':
                 st['stack']=[['root']]
-                if d and d['phase']!='creating' and not d.get('saved') and (d['sources'] or d['files'] or any(k.startswith(d['id']) and v for k,v in st['scratch'].items())):st['view']=['draft_choice']
+                if d and not d.get('feedback_submit') and d['phase']!='creating' and not d.get('saved') and (d['sources'] or d['files'] or any(k.startswith(d['id']) and v for k,v in st['scratch'].items())):st['view']=['draft_choice']
                 else:fresh(st)
             elif cmd=='list':
                 st.update(view=['list',0],stack=[['root']])
@@ -325,10 +346,15 @@ def mutate(s,user,p,*,release_reader):
                 s.set_meta('mini_pilot_id',d['id'])
                 s.save(d)
                 s.enqueue('linear:'+d['id'],'linear',contract(d))
+            elif cmd=='resume_feedback':
+                st['current']=screen['task']['id']
+                st['view']=['draft']
             elif cmd=='changes':
-                st.update(view=['feedback',screen['task']['id']],feedback_token=screen['task']['token'],feedback_files=[])
+                st.update(view=['feedback',screen['task']['id']],feedback_token=screen['task']['token'],feedback_files=[],feedback_form=request_id)
             elif cmd=='cancel':
                 st.pop('feedback_files',None)
+                st.pop('dictation',None)
+                st.pop('speech_status',None)
                 st['scratch'].pop(key,None)
                 st['view']=['card',screen['task']['id']]
             elif cmd=='accept':

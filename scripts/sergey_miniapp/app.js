@@ -159,7 +159,7 @@ async function act(command, extra = {}, retryPayload) {
       inputCache.set(oldKey, result.input);
       try { localStorage.setItem('tasks-input:' + oldKey, result.input); } catch {}
     }
-    if ((payload.command === 'input' || payload.command.startsWith('clarify:')
+    if ((payload.command === 'input' || payload.command === 'cancel' || payload.command.startsWith('clarify:')
         || draftCommands.includes(payload.command)) && oldKey) {
       try { localStorage.removeItem('tasks-input:' + oldKey); } catch {}
       inputCache.delete(oldKey);
@@ -240,9 +240,12 @@ function taskPanel(task) {
   const link=el('a', 'Открыть в Linear · '+task.number,'action secondary');
   link.href=task.url; link.target='_blank'; link.rel='noopener noreferrer'; panel.append(link);
   if (state.locked) {
-    const locked=el('button',state.locked,'action secondary');
-    locked.setAttribute('aria-disabled','true');locked.disabled=true;
-    panel.append(locked,el('p','Выпуск отключён. Приёмка относится только к стенду.','hint'));
+    for (const label of state.locked) {
+      const locked=el('button',label,'action secondary');
+      locked.setAttribute('aria-disabled','true');locked.disabled=true;
+      panel.append(locked);
+    }
+    panel.append(el('p','Выпуск отключён. Приёмка относится только к стенду.','hint'));
   }
   return panel;
 }
