@@ -233,8 +233,15 @@ class PreviewWorker:
         return self.intake.db.execute('UPDATE preview_queue SET stage=?,body=?,active=?,updated=? WHERE draft_id=? AND revision=? AND fence=? AND stage=?',
             (stage,json.dumps(body if body is not None else json.loads(r['body'])),r['active'] if active is None else active,time.time(),r['draft_id'],r['revision'],r['fence'],r['stage'])).rowcount==1
     def issue(self,r):
-        i=self.linear.call('query($id:String!){issue(id:$id){id identifier description title state{id type name} creator{id} team{id} project{id}}}',{'id':r['issue_id']})['issue']
+        i=self.linear.call('query($id:String!){issue(id:$id){id identifier description title url parent{id} labels{nodes{id name}} state{id type name} creator{id} team{id} project{id}}}',{'id':r['issue_id']})['issue']
         if not i or i['id']!=r['issue_id'] or i['identifier']!=r['identifier']:raise DeliveryBlocked('preview_linear_identity_changed')
+        if self.intake.meta('mini_railway_only')=='1' and i['state']['type']!='canceled':
+            try:from .sergey_mini_flow import verify_binding
+            except ImportError:from sergey_mini_flow import verify_binding
+            d=json.loads(self.intake.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(r['draft_id'],r['user_id'])).fetchone()[0])
+            verify_binding(i,r,d,i['state']['id'])
+            if r['draft_id']!=self.intake.meta('mini_pilot_id') or not json.loads(r['body']).get('validated'):
+                raise DeliveryBlocked('mini_readback_required')
         if contract_hash(i['description'])!=r['contract_hash']:raise DeliveryBlocked('preview_linear_contract_changed')
         if (i.get('creator',{}).get('id')!='0b34be60-67c7-46a0-925c-607afdc3180d' or i.get('team',{}).get('id')!='cc0f1982-1457-48af-967b-d56a672ee8ae' or i.get('project',{}).get('id')!='d7ae5979-8aa5-4bc9-a6ee-479c898e15c2'):raise DeliveryBlocked('preview_linear_provenance_changed')
         return i

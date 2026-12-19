@@ -213,11 +213,11 @@ function field(parent, label, value) {
   parent.append(section);
 }
 function taskPanel(task) {
-  const fixture = task;
+
   const panel = el('section', undefined, 'panel');
   const head = el('div', undefined, 'task-header');
-  head.append(el('span', task.number, 'task-number'), el('span', fixture.tier, 'tier'));
-  panel.append(head, el('h1', fixture.title), status(task));
+  head.append(el('span', task.number, 'task-number'), el('span', task.tier, 'tier'));
+  panel.append(head, el('h1', task.title), status(task));
   if (task.base_release) field(panel, 'Релиз при создании', task.base_release);
   if (task.stage === 'review') {
     const actions = el('div', undefined, 'actions');
@@ -230,9 +230,9 @@ function taskPanel(task) {
   if (task.version) field(panel, 'Версия', task.version);
   if (task.feedback.length) field(panel, 'Последнее замечание', task.feedback.at(-1));
   if (task.problem) field(panel, 'Проблема после релиза', task.problem);
-  field(panel, 'Где меняется', fixture.path);
-  field(panel, 'Что меняется', fixture.change);
-  field(panel, 'Как проверить', fixture.check);
+  field(panel, 'Где меняется', task.path);
+  field(panel, 'Что меняется', task.change);
+  field(panel, 'Как проверить', task.check);
   if (task.details.length) field(panel, 'Дополнительные детали', task.details.join('\n'));
   if (task.frozen) field(panel,'Сохранить',task.frozen);
   if (task.head) field(panel,'Сборка',task.head);
@@ -259,6 +259,7 @@ function inputForm() {
   try { deviceInput = localStorage.getItem('tasks-input:' + state.input_key); } catch {}
   field.value = inputCache.get(state.input_key) ?? deviceInput ?? state.input ?? '';
   field.oninput = () => {
+    for(const choice of screen.querySelectorAll('[aria-pressed]'))choice.setAttribute('aria-pressed',String(choice.textContent===field.value));
     remember();
     const label = document.querySelector('.saved');
     if (label) label.textContent = field.value ? 'Сохраняем…' : '';
@@ -434,7 +435,7 @@ function render() {
       panel.append(el('p', state.task.number, 'eyebrow'), el('h1', 'Задача создана'),
                    el('p', state.task.title), status(state.task));
     } else panel.append(el('div', state.text, 'body-copy'));
-    if(state.transcript)field(panel,'Расшифровка',state.transcript);
+    if(state.transcript && state.phase!=='ready')field(panel,'Расшифровка',state.transcript);
     screen.append(panel);
   }
   const canInput = ['details','feedback','problem'].includes(name) ||

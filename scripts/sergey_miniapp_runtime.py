@@ -73,7 +73,7 @@ def publish(url, config, bot, stopped):
     # Prove HTTPS reaches this service before changing the bot's launch controls.
     print(f'HTTPS address allocated {url}', flush=True)
     failure = 'not_ready'
-    for attempt in range(20):
+    for attempt in range(48):
         if stopped.is_set():
             return
         try:
@@ -84,18 +84,23 @@ def publish(url, config, bot, stopped):
                 break
         except Exception as error:
             failure = type(error).__name__ + ':' + str(getattr(error, 'code', 'transport'))
-            if attempt == 19:
+            if attempt == 47:
                 raise RuntimeError('HTTPS tunnel readiness failed ' + failure) from None
-            time.sleep(2)
+            stopped.wait(3)
     else:
         raise RuntimeError('HTTPS tunnel serves an unexpected build')
     print('HTTPS health verified.', flush=True)
-    verify_bot(bot, config)
-    owner = config['owner_id']
+    owner = config["owner_id"]
     setting = {'type': 'web_app', 'text': 'Меню', 'web_app': {'url': url}}
-    bot.call('setChatMenuButton', {'chat_id': owner, 'menu_button': setting})
-    current = bot.call('getChatMenuButton', {'chat_id': owner})
-    if current.get('web_app', {}).get('url', '').rstrip('/') != url.rstrip('/'):
+    for attempt in range(10):
+        if stopped.is_set():return
+        try:
+            current=bot.call('getChatMenuButton', {'chat_id':owner})
+            if current.get('web_app',{}).get('url','').rstrip('/')==url.rstrip('/'):break
+            bot.call('setChatMenuButton', {'chat_id':owner,'menu_button':setting})
+        except Exception:
+            stopped.wait(2)
+    else:
         raise RuntimeError('Telegram Mini App menu configuration did not match')
     with closing(Store(PRIVATE / 'intake.sqlite3').db) as db:
         db.execute('BEGIN IMMEDIATE')

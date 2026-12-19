@@ -150,6 +150,7 @@ def snapshot(s,user):
             if phase=='creating' and s.db.execute("SELECT 1 FROM outbox WHERE key=? AND status='uncertain'",('linear:'+d['id'],)).fetchone():
                 text='Linear не подтвердил создание. Сверяем запись по сохранённому ID.'
         if phase not in ('empty','question') and name=='draft':key=None
+
     elif name=='created' and t:
         actions=[('Открыть задачу','open'),('Мои задачи','list')]
     elif name=='card' and t:
@@ -162,6 +163,7 @@ def snapshot(s,user):
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
     version=hashlib.sha256(json.dumps([st['seq'],v,t,tasks if name=='list' else None],sort_keys=True).encode()).hexdigest()[:24]
+    if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
                 drafts=saved,input_key=key,input=st['scratch'].get(key,''),draft_key=st['current'],
                 actions=[dict(label=l,command=c) for l,c in actions],
@@ -232,6 +234,7 @@ def mutate(s,user,p,*,release_reader):
             require(name!='root')
             if name in ('draft','details') and d['phase']!='creating' and (cmd=='home' or name=='draft') and (d['sources'] or d['files'] or st['scratch'].get(key)):
                 st['leave_from']=st['view']
+                d['saved_view']=name
                 st['leave_to']=['root'] if cmd=='home' else (st['stack'] or [['root']])[-1]
                 st['view']=['leave_draft']
             elif name=='leave_draft':st['view']=st['leave_from']
@@ -290,6 +293,7 @@ def mutate(s,user,p,*,release_reader):
                 st['stack'].append(st['view'])
                 st.update(current=cmd.split(':')[1],view=['draft'])
                 draft(st)['saved']=False
+                st['view']=[draft(st).get('saved_view','draft')]
             elif cmd.startswith('task:') or cmd=='open':
                 t=screen['task'] if cmd=='open' else next(x for x in screen['tasks'] if x['number']==cmd[5:])
                 st['stack']=[['root'],st['view'] if name=='list' else ['list',0]]
@@ -362,7 +366,13 @@ def analyze_next(s,user,engine):
     try:
         for src in d['sources']:
             if src.get('audio') and not src.get('transcription'):
-                tr=engine.transcribe(folder/src['audio'])
+                try:
+                    tr=engine.transcribe(folder/src['audio'])
+                except Exception as error:
+                    if str(error) in ('audio_unintelligible','audio_duration_invalid') and (src.get('text') or src is not d['sources'][-1]):
+                        src['ignored_audio']=src.pop('audio')
+                        continue
+                    raise
                 src['transcription']=tr
                 src['text']=(src['text']+' '+tr['text']).strip()
                 d['transcript']=tr['text']
@@ -373,6 +383,9 @@ def analyze_next(s,user,engine):
         d['analysis']=a
         d['phase']='ready' if a['ready'] else 'question'
         d['choices']=a.pop('choices',[])
+        if not a['ready'] and re.search(r'экран|вкладк|раздел', ' '.join(a['questions']),re.I):
+            d['choices']=list(dict.fromkeys(d['choices']+['О программе','Кавалеры']))
+
         d['answers']={k:a[k] for k in ('screen','actual','expected','surface')}
         d['answers'].update(acceptance=' '.join(a['acceptance']),frozen=' '.join(a['frozen']))
         d['tier']=max(a['tier'],classify({'request':' '.join(a['scope']),'answers':d['answers'],'mini':True})[0])
@@ -381,7 +394,11 @@ def analyze_next(s,user,engine):
             d['phase']='creating'
     except Exception as e:
         code=str(e) if re.fullmatch('[a-z_]+',str(e)) else type(e).__name__
-        d.update(phase='error',error='Обработка не завершена. '+code)
+        s.event('mini_error',code)
+        hint={'audio_unintelligible':'Речь не распознана. Добавьте текст или другую запись.',
+              'audio_duration_invalid':'Нужна запись до трёх минут. Добавьте текст или другую запись.',
+              'processing_timeout':'Истекло время ожидания. Повторите анализ.'}
+        d.update(phase='error',error=hint.get(code,'Обработка не завершена. Данные сохранены, попробуйте ещё раз.'))
     with s.transaction():
         st=load(s,user)
         current=st['drafts'].get(d['id'])

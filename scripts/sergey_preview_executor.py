@@ -127,6 +127,14 @@ class DynamicPreviewAdapter(PreviewAdapter):
             probe=subprocess.run(['git','show',base+':'+edit['path']],cwd=work,capture_output=True,text=True)
             base_texts[edit['path']]=probe.stdout if probe.returncode==0 else None
         expected,diff,actual_tier=proposed_files(work,plan['edits'],base_texts)
+        if self.intake.meta('mini_railway_only')=='1':
+            if self.intake.meta('mini_pilot_id')!=p['draft_id'] or p['tier']!='T1':
+                raise DeliveryBlocked('mini_pilot_only')
+            path='backend/app/templates/legacy.html'
+            if (set(expected)!={path} or not base_texts[path] or base_texts[path].count('<dt>Режим</dt>')!=1
+                    or expected[path]!=base_texts[path].replace('<dt>Режим</dt>', '<dt>Режим работы</dt>')
+                    or plan['browser_path']!='/legacy?tab=about'):
+                raise DeliveryBlocked('mini_pilot_diff_outside_confirmed_label')
         if head==base:
             prior=self.git(work,'diff',self.config['accepted_base_head'],base)
             schema={'type':'object','additionalProperties':False,'properties':{'tier':{'type':'string','enum':['T1','T2','T3','T4']},'within_task':{'type':'boolean'},'protected':{'type':'boolean'},'reason':{'type':'string'}},'required':['tier','within_task','protected','reason']}
@@ -148,6 +156,8 @@ class DynamicPreviewAdapter(PreviewAdapter):
         for path,text in expected.items():
             if (work/path).read_text()!=text:raise DeliveryBlocked('recovered_product_diff_conflict')
         if self.git(work,'status','--porcelain'):raise DeliveryBlocked('preview_tree_not_clean')
+        if set(self.git(work,'diff','--name-only',base,head).splitlines())!=set(expected):
+            raise DeliveryBlocked('recovered_product_paths_changed')
         self.guard(job)
         remote=self.git(work,'ls-remote','origin','refs/heads/'+p['branch'])
         if not remote or remote.split()[0]!=head:self.git(work,'push','origin','HEAD:refs/heads/'+p['branch'])
@@ -172,6 +182,12 @@ class DynamicPreviewAdapter(PreviewAdapter):
     def package(self,job,body):
         staging=super().package(job,body)
         work=Path(body['worktree'])
+        if self.intake.meta('mini_railway_only')=='1':
+            # Use the product's maintained font/package configuration, not old preview defaults.
+            docker=self.command(['git','show',body['source_head']+':docker/railway-preview.Dockerfile'],cwd=work)
+            if 'COPY delivery_identity.json' not in docker:raise DeliveryBlocked('preview_docker_identity_required')
+            (staging/'Dockerfile').write_text(docker)
+            return staging
         for name in self.git(work,'ls-tree','-r','--name-only',body['source_head']).splitlines():
             if name.endswith('.md') and allowed(name):
                 target=staging/'backend/app/static/owner-preview-docs'/(name+'.txt');target.parent.mkdir(parents=True,exist_ok=True)
