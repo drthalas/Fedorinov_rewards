@@ -107,3 +107,20 @@ class MiniTests(unittest.TestCase):
     def test_tier(self):
         for text,tier in [('Заменить подпись «Режим»','T1'),('Менять цифровую подпись','T4'),('Удалить базу','T4')]:
             self.assertEqual(classify(dict(request=text,mini=True,answers=dict(expected=text,surface='локальный интерфейс')))[0],tier)
+
+    def test_silence_then_text_preserves_source_and_recovers(self):
+        class Engine:
+            private_dir=self.path.parent
+            def transcribe(self,path):raise ValueError('audio_unintelligible')
+            def analyze(self,d):
+                assert d['sources'][1]['text']=='Текст вместо тишины'
+                return d,dict(ready=False,questions=['Какой экран?'],screen='',actual='',expected='',surface='локальный интерфейс',scope=[],acceptance=[],frozen=[],tier='T1',tier_reason='локально')
+        self.send('new')
+        self.send('input',kind='voice',data=flow.base64.b64encode(b'OggS-silence').decode())
+        flow.analyze_next(self.s,22,Engine())
+        self.assertEqual(flow.snapshot(self.s,22)['phase'],'error')
+        self.send('details')
+        self.send('input',kind='text',text='Текст вместо тишины')
+        flow.analyze_next(self.s,22,Engine())
+        self.assertEqual(flow.snapshot(self.s,22)['phase'],'question')
+        self.assertIn('ignored_audio',flow.draft(flow.load(self.s,22))['sources'][0])

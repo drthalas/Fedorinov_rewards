@@ -103,6 +103,11 @@ class DynamicPreviewAdapter(PreviewAdapter):
                 if allowed(path):
                     text=(work/path).read_text();symbols=[f'{i}: {line[:100]}' for i,line in enumerate(text.splitlines(),1) if re.match(r'^(def |class |async def |@router)|<h[1-3]|id="',line.strip())][:35]
                     catalog.append({'path':path,'lines':len(text.splitlines()),'symbols':symbols})
+            if self.intake.meta('mini_railway_only')=='1':
+                catalog=[entry for entry in catalog if entry['path']=='backend/app/templates/legacy.html']
+                for entry in catalog:
+                    lines=(work/entry['path']).read_text().splitlines()
+                    entry['symbols']=[f'{i}: {line[:100]}' for i,line in enumerate(lines,1) if '<dt>Режим</dt>' in line]
             obj=lambda props,req=None:{'type':'object','additionalProperties':False,'properties':props,'required':req or list(props)}
             selection_schema=obj({'ranges':{'type':'array','minItems':1,'maxItems':10,'items':obj({'path':{'type':'string'},'start':{'type':'integer'},'end':{'type':'integer'}})}})
             selected=self.model('Read-only product planner, no tools. Select up to ten relevant code ranges (max 250 lines each), based only on the confirmed task. No secrets/process/updater/data/schema/auth files.\n'+json.dumps({'task':p['description'],'catalog':catalog},ensure_ascii=False),selection_schema,self.folder/f'select-r{revision}.json')
@@ -115,7 +120,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
             edit=obj({'path':{'type':'string'},'old':{'type':'string'},'new':{'type':'string'}})
             action=obj({'role':{'type':'string','enum':['link','button','textbox','searchbox']},'name':{'type':'string'},'action':{'type':'string','enum':['click','fill']},'value':{'type':'string'}})
             schema=obj({'edits':{'type':'array','minItems':1,'maxItems':12,'items':edit},'tier':{'type':'string','enum':['T1','T2','T3','T4']},'reason':{'type':'string'},'tests':{'type':'array','maxItems':3,'items':{'type':'string'}},'browser_path':{'type':'string'},'browser_actions':{'type':'array','maxItems':8,'items':action},'expect_text':{'type':'string'}})
-            plan=self.model('Read-only delivery planner. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: if the task cannot safely fit T1/T2 choose T3/T4 and explain. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply browser route, concrete normal role actions and observable expected text. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets},ensure_ascii=False),schema,plan_file)
+            plan=self.model('Read-only delivery planner. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: if the task cannot safely fit T1/T2 choose T3/T4 and explain. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply the exact final browser route, concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets},ensure_ascii=False),schema,plan_file)
         else:plan=json.loads(plan_file.read_text())
         head=self.git(work,'rev-parse','HEAD')
         if head!=base and not self.git(work,'status','--porcelain') and not self.state.operation(job['id'],'focused'):
