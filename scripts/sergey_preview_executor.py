@@ -58,6 +58,29 @@ def proposed_files(work,edits,base_texts=None):
     return result,diff,tier
 
 
+def check_plan(plan,files,originals,tier):
+    # Compare markup, template expressions and attributes independently of planner claims.
+    if tier=='T1':
+        tokens=r'<[^>]*>|{[%{#].*?[}%#]}|[<>{}]'
+        for path,after in files.items():
+            if path.endswith('.md'):continue
+            before=originals[path]
+            if (not before or not path.endswith('.html')
+                    or re.findall(tokens,before,re.S)!=re.findall(tokens,after,re.S)
+                    or re.findall(r'<(?:script|style)\b.*?</(?:script|style)>',before,re.I|re.S)
+                    !=re.findall(r'<(?:script|style)\b.*?</(?:script|style)>',after,re.I|re.S)):
+                raise DeliveryBlocked('actual_diff_requires_owner_decision')
+    route=plan['browser_path']
+    web=any(not path.endswith('.md') for path in files)
+    if web and (not route or not plan['expect_text'].strip()):
+        raise DeliveryBlocked('browser_check_required')
+    if route:
+        parsed=urllib.parse.urlsplit(route)
+        if (not route.startswith('/') or parsed.netloc or parsed.scheme or route.startswith('//')
+                or chr(92) in route or any(ord(c)<32 for c in route)):
+            raise DeliveryBlocked('unsafe_browser_route')
+
+
 class DynamicPreviewAdapter(PreviewAdapter):
     def __init__(self,state,config,credentials):
         super().__init__(state,config,credentials)
@@ -88,7 +111,14 @@ class DynamicPreviewAdapter(PreviewAdapter):
 
     def implement(self,job):
         self.guard(job);p=self.pilot;work=self.source_folder;revision=p['revision'];base=p['base_head']
-        old_label,new_label=('<dt>Режим</dt>','<dt>Режим работы</dt>') if revision==1 else ('<dt>Режим работы</dt>','<dt>Режим приложения</dt>')
+        if self.intake.meta('mini_railway_only')=='1':
+            try:from .sergey_preview import confirmed_mini,row,job_id
+            except ImportError:from sergey_preview import confirmed_mini,row,job_id
+            current_job=row(self.intake,p['draft_id'])
+            if (not confirmed_mini(self.intake,current_job) or job_id(current_job)!=job['id']
+                    or p['tier'] not in ('T1','T2') or current_job['contract_hash']!=p['contract_hash']
+                    or current_job['issue_id']!=p['issue_uuid'] or not current_job['active']):
+                raise DeliveryBlocked('mini_job_binding_mismatch')
         if p['branch']!='preview/'+p['draft_id'] or not re.fullmatch('[a-f0-9]{32}',p['draft_id']):raise DeliveryBlocked('preview_branch_scope_violation')
         if not work.exists():self.command(['git','worktree','add','-b',p['branch'],str(work),base],cwd=ROOT)
         if self.git(work,'branch','--show-current')!=p['branch']:raise DeliveryBlocked('preview_branch_changed')
@@ -100,28 +130,28 @@ class DynamicPreviewAdapter(PreviewAdapter):
         plan_file=self.folder/f'plan-r{revision}.json'
         if not plan_file.exists():
             catalog=[]
+            quotes=re.findall('«([^»]{2,100})»',p['description'])
             for path in self.git(work,'ls-files').splitlines():
-                if allowed(path):
-                    text=(work/path).read_text();symbols=[f'{i}: {line[:100]}' for i,line in enumerate(text.splitlines(),1) if re.match(r'^(def |class |async def |@router)|<h[1-3]|id="',line.strip())][:35]
-                    catalog.append({'path':path,'lines':len(text.splitlines()),'symbols':symbols})
-            if self.intake.meta('mini_railway_only')=='1':
-                catalog=[entry for entry in catalog if entry['path']=='backend/app/templates/legacy.html']
-                for entry in catalog:
-                    lines=(work/entry['path']).read_text().splitlines()
-                    entry['symbols']=[f'{i}: {line[:100]}' for i,line in enumerate(lines,1) if old_label in line]
+                target=work/path
+                if not allowed(path) or target.is_symlink() or not target.resolve().is_relative_to(work.resolve()):continue
+                lines=target.read_text().splitlines()
+                hits=[f'{i}: {line[:160]}' for i,line in enumerate(lines,1) if any(q in line for q in quotes)][:12]
+                symbols=[f'{i}: {line[:100]}' for i,line in enumerate(lines,1) if re.match(r'^(def |class |async def |@router)|<h[1-3]|id="',line.strip())][:12]
+                catalog.append({'path':path,'lines':len(lines),'hits':hits,'symbols':symbols})
+            catalog.sort(key=lambda x:-len(x['hits']))
             obj=lambda props,req=None:{'type':'object','additionalProperties':False,'properties':props,'required':req or list(props)}
             selection_schema=obj({'ranges':{'type':'array','minItems':1,'maxItems':10,'items':obj({'path':{'type':'string'},'start':{'type':'integer'},'end':{'type':'integer'}})}})
             selected=self.model('Read-only product planner, no tools. Select up to ten relevant code ranges (max 250 lines each), based only on the confirmed task. No secrets/process/updater/data/schema/auth files.\n'+json.dumps({'task':p['description'],'catalog':catalog},ensure_ascii=False),selection_schema,self.folder/f'select-r{revision}.json')
             snippets=[]
             for part in selected['ranges']:
-                if not allowed(part['path']):raise DeliveryBlocked('selection_outside_scope')
+                if part['path'] not in {entry['path'] for entry in catalog}:raise DeliveryBlocked('selection_outside_scope')
                 lines=(work/part['path']).read_text().splitlines();start=max(1,part['start']);end=min(len(lines),part['end'])
                 if not start<=end or end-start>250:raise DeliveryBlocked('selection_range_invalid')
                 snippets.append({'path':part['path'],'start':start,'text':'\n'.join(lines[start-1:end])})
             edit=obj({'path':{'type':'string'},'old':{'type':'string'},'new':{'type':'string'}})
             action=obj({'role':{'type':'string','enum':['link','button','textbox','searchbox']},'name':{'type':'string'},'action':{'type':'string','enum':['click','fill']},'value':{'type':'string'}})
             schema=obj({'edits':{'type':'array','minItems':1,'maxItems':12,'items':edit},'tier':{'type':'string','enum':['T1','T2','T3','T4']},'reason':{'type':'string'},'tests':{'type':'array','maxItems':3,'items':{'type':'string'}},'browser_path':{'type':'string'},'browser_actions':{'type':'array','maxItems':8,'items':action},'expect_text':{'type':'string'}})
-            plan=self.model('Read-only delivery planner. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: if the task cannot safely fit T1/T2 choose T3/T4 and explain. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply the exact final browser route, concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets},ensure_ascii=False),schema,plan_file)
+            plan=self.model('Read-only delivery planner. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: if the task cannot safely fit T1/T2 choose T3/T4 and explain. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply the exact final browser route (О программе is /legacy?tab=about), concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets},ensure_ascii=False),schema,plan_file)
         else:plan=json.loads(plan_file.read_text())
         head=self.git(work,'rev-parse','HEAD')
         if head!=base and not self.git(work,'status','--porcelain') and not self.state.operation(job['id'],'focused'):
@@ -134,14 +164,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
             base_texts[edit['path']]=probe.stdout if probe.returncode==0 else None
         expected,diff,actual_tier=proposed_files(work,plan['edits'],base_texts)
         if self.intake.meta('mini_railway_only')=='1':
-            if self.intake.meta('mini_pilot_id')!=p['draft_id'] or p['tier']!='T1':
-                raise DeliveryBlocked('mini_pilot_only')
-            path='backend/app/templates/legacy.html'
-            if (set(expected)!={path} or not base_texts[path] or base_texts[path].count(old_label)!=1
-                    or expected[path]!=base_texts[path].replace(old_label,new_label)
-                    or plan['browser_path']!='/legacy?tab=about' or plan['expect_text']!=new_label[4:-5]
-                    or revision not in (1,2) or (revision==2 and base!='a75551a9bd6009f3b68a61ab6a693a4735b76290')):
-                raise DeliveryBlocked('mini_pilot_diff_outside_confirmed_label')
+            check_plan(plan,expected,base_texts,p['tier'])
         if head==base:
             prior=self.git(work,'diff',self.config['accepted_base_head'],base)
             schema={'type':'object','additionalProperties':False,'properties':{'tier':{'type':'string','enum':['T1','T2','T3','T4']},'within_task':{'type':'boolean'},'protected':{'type':'boolean'},'reason':{'type':'string'}},'required':['tier','within_task','protected','reason']}
@@ -194,8 +217,8 @@ class DynamicPreviewAdapter(PreviewAdapter):
             docker=self.command(['git','show',body['source_head']+':docker/railway-preview.Dockerfile'],cwd=work)
             if 'COPY delivery_identity.json' not in docker:raise DeliveryBlocked('preview_docker_identity_required')
             (staging/'Dockerfile').write_text(docker)
-            return staging
-        for name in self.git(work,'ls-tree','-r','--name-only',body['source_head']).splitlines():
+            if not body['preview_path'].startswith('/static/owner-preview-docs/'):return staging
+        for name in self.git(work,'diff','--name-only',self.pilot['base_head'],body['source_head']).splitlines():
             if name.endswith('.md') and allowed(name):
                 target=staging/'backend/app/static/owner-preview-docs'/(name+'.txt');target.parent.mkdir(parents=True,exist_ok=True)
                 target.write_text(self.command(['git','show',body['source_head']+':'+name],cwd=work))

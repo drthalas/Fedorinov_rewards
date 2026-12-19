@@ -7,24 +7,24 @@ import time
 try:
     from .sergey_delivery import contract_hash, private_json, DeliveryBlocked
     from .sergey_delivery_railway import PreviewAdapter
-    from .sergey_preview import row, complete_revision
+    from .sergey_preview import row, complete_revision, confirmed_mini
     from .sergey_intake import ApiError
 except ImportError:
     from sergey_delivery import contract_hash, private_json, DeliveryBlocked
     from sergey_delivery_railway import PreviewAdapter
-    from sergey_preview import row, complete_revision
+    from sergey_preview import row, complete_revision, confirmed_mini
     from sergey_intake import ApiError
 
 
 def binding(s,user,key):
     r=row(s,key)
-    if (not r or r['user_id']!=user or key!=s.meta('mini_pilot_id')
+    if (not r or r['user_id']!=user or not confirmed_mini(s,r)
             or s.meta('mini_railway_only')!='1' or s.meta('owner_preview_only')!='1'
             or str(user)!=s.meta('owner_preview_owner') or r['stage'] not in ('accepted','review')):
         return None
     b=json.loads(r['body'])
     base=json.loads(s.meta('owner_preview_base','{}'))
-    if (b['mode']!=s.meta('owner_preview_mode') or b.get('tier')!='T1'
+    if (b['mode']!=s.meta('owner_preview_mode') or b.get('tier') not in ('T1','T2')
             or not b.get('review_token') or b.get('verified_revision')!=r['revision']
             or not b.get('deployed_head') or b['deployed_head']!=b.get('source_head')
             or b['deployed_head']!=base.get('current_head') or not b.get('deployment_id')
@@ -32,8 +32,9 @@ def binding(s,user,key):
             or any(b.get(k) for k in ('candidate','production','published','release_requested'))):
         return None
     if r['stage']=='accepted':
+        if s.db.execute('SELECT 1 FROM preview_queue WHERE active=1 AND draft_id!=?',(key,)).fetchone():return None
         req=b.get('acceptance_request',{})
-        if (r['revision']!=1 or not b.get('railway_only_acceptance') or not b.get('accepted_at')
+        if (not b.get('railway_only_acceptance') or not b.get('accepted_at')
                 or req.get('head')!=b['deployed_head'] or req.get('deployment_id')!=b['deployment_id']
                 or req.get('preview_revision')!=r['revision'] or base.get('head')!=b['deployed_head']):
             return None
@@ -69,7 +70,7 @@ def sync(s,linear,item,p,allow_write):
     except ImportError:from sergey_mini_flow import verify_binding, contract
     key=p['draft_id']
     r=row(s,key)
-    if (not r or r['stage']!='revision_sync' or key!=s.meta('mini_pilot_id')
+    if (not r or r['stage']!='revision_sync' or not confirmed_mini(s,r)
             or s.meta('mini_railway_only')!='1' or s.meta('owner_preview_only')!='1'
             or r['user_id']!=int(s.meta('owner_preview_owner')) or r['issue_id']!=p['id']
             or r['revision']+1!=p['preview_revision'] or p['previous_hash']!=r['contract_hash']):
@@ -77,7 +78,7 @@ def sync(s,linear,item,p,allow_write):
     old=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(key,r['user_id'])).fetchone()[0])
     new=p['updated_draft']
     target=dict(r,revision=p['preview_revision'],contract_revision=p['contract_revision'],contract_hash=contract_hash(p['description']))
-    if contract(new)['description']!=p['description'] or new['tier']!='T1' or new.get('test_only'):
+    if contract(new)['description']!=p['description'] or new['tier'] not in ('T1','T2') or new.get('test_only'):
         raise DeliveryBlocked('feedback_content_changed')
     review=p['review_state']
     if (new['feedback_binding']['head']!=json.loads(r['body'])['deployed_head']
@@ -86,13 +87,23 @@ def sync(s,linear,item,p,allow_write):
     issue=linear.call(QUERY,{'id':p['id']})['issue']
     if contract_hash(issue['description'])!=target['contract_hash'] or issue['title']!=p['title']:
         verify_binding(issue,r,old,review)
-        verify_binding(dict(issue,title=p['title'],description=p['description']),target,new,review)
+        previous_tier=old['tier']
+        desired=dict(issue,title=p['title'],description=p['description'])
+        variables={'id':p['id'],'t':p['title'],'d':p['description']}
+        mutation='mutation($id:String!,$t:String!,$d:String!){issueUpdate(id:$id,input:{title:$t,description:$d}){success}}'
+        if new['tier']!=previous_tier:
+            try:from .sergey_intake import LABEL_IDS
+            except ImportError:from sergey_intake import LABEL_IDS
+            variables.update(add=LABEL_IDS[new['tier']],remove=LABEL_IDS[previous_tier])
+            desired['labels']={'nodes':[x for x in issue['labels']['nodes'] if x['id']!=variables['remove']]
+                               +[dict(id=variables['add'],name=new['tier'])]}
+            mutation='mutation($id:String!,$t:String!,$d:String!,$add:String!,$remove:String!){issueUpdate(id:$id,input:{title:$t,description:$d,addedLabelIds:[$add],removedLabelIds:[$remove]}){success}}'
+        verify_binding(desired,target,new,review)
         if not allow_write or s.meta('write-intent:'+item['key']):
             raise DeliveryBlocked('feedback_write_uncertain')
         # Persist intent before the only mutation. Unknown responses are read back by exact UUID.
         s.set_meta('write-intent:'+item['key'],str(time.time()))
-        data=linear.call('mutation($id:String!,$t:String!,$d:String!){issueUpdate(id:$id,input:{title:$t,description:$d}){success}}',
-                         {'id':p['id'],'t':p['title'],'d':p['description']})
+        data=linear.call(mutation,variables)
         if not data['issueUpdate']['success']:raise ApiError('revision_not_confirmed')
         issue=linear.call(QUERY,{'id':p['id']})['issue']
     # Linear may regenerate only the title slug, never the workspace or issue identifier.

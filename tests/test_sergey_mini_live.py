@@ -133,7 +133,7 @@ class MiniTests(unittest.TestCase):
         p=json.loads(item['payload'])
         result=dict(id=p['id'],identifier='ALE-549',url='https://linear.app/drthalas/issue/ALE-549/old')
         complete_linear(self.s,item,result)
-        self.s.db.execute("UPDATE outbox SET status='sent'")
+        self.s.db.execute("UPDATE outbox SET status='sent',result=? WHERE key=?",(json.dumps(result),item["key"]))
         self.key=p['draft_id']
         r=flow.row(self.s,self.key)
         b=json.loads(r['body'])
@@ -268,3 +268,103 @@ class MiniTests(unittest.TestCase):
         self.assertEqual(reconcile_linear(self.s,self),1)
         self.assertEqual(self.writes,1)
         self.assertEqual(flow.row(self.s,self.key)['revision'],2)
+
+    def test_owner_queue_after_old_pilot_without_reopening_cards(self):
+        from unittest.mock import patch
+        from scripts.sergey_delivery import DeliveryStore
+        from scripts.sergey_intake import dispatch_one
+        from scripts.sergey_preview import PreviewWorker,job_id
+        from tests.test_sergey_owner_preview import Adapter, Bot
+        self.s.set_meta('mini_pilot_id',uuid.uuid4().hex)
+        self.s.set_meta('owner_preview_base',json.dumps(dict(current_head='accepted',head='accepted',
+                        current_deployment='prior',composition=['ALE-549'])))
+        issues={}
+        def create(payload):
+            number='ALE-'+str(900+len(issues))
+            result=dict(id=payload['id'],identifier=number,url='https://linear.app/drthalas/issue/'+number+'/test')
+            issues[result['id']]=dict(result,description=payload['description'],title=payload['title'],
+                parent=dict(id=flow.PARENT_ID),team=dict(id=flow.TEAM_ID),project=dict(id=flow.PROJECT_ID),
+                creator=dict(id=flow.OWNER_LINEAR_ID),state=dict(id='queue',name='Backlog',type='backlog'),
+                labels=dict(nodes=[dict(id=flow.LABEL_IDS['origin'],name='Telegram ALE-528'),
+                    dict(id=flow.LABEL_IDS[payload['tier']],name=payload['tier'])]))
+            return result
+        def call(q,v):
+            if 'children(' in q:
+                return dict(issue=dict(children=dict(nodes=list(issues.values()),pageInfo=dict(hasNextPage=False))))
+            issue=issues[v['id']]
+            if 'issueUpdate' in q:
+                issue['state']=dict(id=v['s'],name=v['s'],type='started')
+                return dict(issueUpdate=dict(success=True))
+            return dict(issue=issue)
+        self.create=create
+        self.call=call
+        keys=[]
+        for tier in ['T1','T2','T3','T4']:
+            self.ready()
+            st=flow.load(self.s,22)
+            d=flow.draft(st)
+            keys.append(d['id'])
+            d['tier']=tier
+            d['analysis'].update(title='Текст на экране',screen='Поиск',actual='Старое',expected='Новое',scope=['Изменить строку'])
+            flow.save(self.s,22,st)
+            self.send('confirm')
+            flow.mutate(self.s,22,self.last,release_reader=None)
+            self.send('home')
+        self.restart()
+        while dispatch_one(self.s,Bot(),self):pass
+        self.assertEqual(len(issues),4)
+        self.assertEqual([flow.row(self.s,k)['stage'] for k in keys],['queued','queued','needs_owner','needs_owner'])
+        w=PreviewWorker.__new__(PreviewWorker)
+        w.owner='worker'
+        w.next_poll=0
+        w.intake=self.s
+        w.state=DeliveryStore(self.path.parent/'delivery.sqlite3')
+        self.addCleanup(w.state.db.close)
+        w.config=dict(owner_id=22,mode_id='demo',origin='https://preview.invalid',
+                      linear_states=dict(queue='queue',working='working',review='review'))
+        w.linear=self
+        adapters={}
+        def adapter(r):
+            key=job_id(r)
+            if key not in adapters:
+                a=Adapter(w,r)
+                a.status=lambda:dict(latestDeployment=dict(id=json.loads(flow.row(w.intake,r['draft_id'])['body'])['deployment_id'],status='SUCCESS'))
+                a.http=lambda path:(200,json.dumps(dict(source_head=json.loads(flow.row(w.intake,r['draft_id'])['body'])['deployed_head'],
+                                                          delivery_issue=r['identifier'],contract_revision=1)))
+                adapters[key]=a
+            return adapters[key]
+        w.adapter=adapter
+        for _ in range(6):w.tick()
+        first=flow.row(self.s,keys[0])
+        self.assertEqual(first['stage'],'review')
+        self.assertEqual(json.loads(first['body'])['base_head'],'accepted')
+        self.assertEqual(flow.row(self.s,keys[1])['stage'],'queued')
+        self.restart()
+        w.intake=self.s
+        w.tick()
+        self.assertEqual(len(adapters),1)
+        self.send('list')
+        self.send('task:ALE-900')
+        with patch.object(flow,'live_build',return_value=True):self.send('accept')
+        w.tick()
+        self.assertEqual(flow.row(self.s,keys[0])['stage'],'accepted')
+        for _ in range(5):w.tick()
+        second=flow.row(self.s,keys[1])
+        self.assertEqual(second['stage'],'review')
+        self.assertEqual(json.loads(second['body'])['base_head'],json.loads(first['body'])['deployed_head'])
+        self.assertEqual(len(adapters),2)
+        for a in adapters.values():self.assertEqual(a.calls,['implement','deploy','verify'])
+        self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM preview_queue WHERE active=1").fetchone()[0],1)
+        self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='linear'").fetchone()[0],4)
+
+    def test_text_changes_keep_template_logic_and_route_guards(self):
+        from scripts.sergey_preview_executor import check_plan
+        path='backend/app/templates/view.html'
+        before='<dd>{% if active %}Прежний текст{% else %}Другой{% endif %}</dd>'
+        plan=dict(browser_path='/legacy?tab=about',expect_text='Новый текст')
+        after=before.replace('Прежний текст','Новый текст')
+        check_plan(plan,{path:after},{path:before},'T1')
+        with self.assertRaises(DeliveryBlocked):
+            check_plan(plan,{path:after.replace('if active','if other')},{path:before},'T1')
+        with self.assertRaises(DeliveryBlocked):
+            check_plan(dict(plan,browser_path='//example.org'),{path:after},{path:before},'T2')

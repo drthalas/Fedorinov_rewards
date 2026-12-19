@@ -106,7 +106,8 @@ def task_info(s,user):
         if stage=='history' and label.startswith('Выпущено '):stage='published'
         if stage=='review':label='Готово к проверке'
         if stage=='queued' and d.get('mini'):
-            action=b.get('validation_error') or ('Сверяем задачу с Linear' if not b.get('validated') else 'Ожидает исполнителя')
+            active=s.db.execute('SELECT identifier FROM preview_queue WHERE active=1 AND draft_id!=?',(d['id'],)).fetchone()
+            action=b.get('validation_error') or ('Ждёт завершения '+active[0]+'.' if active else 'Сверяем задачу с Linear')
         bound=binding(s,user,d['id']) if d.get('mini') else None
         if stage in ('feedback','revision_sync') and d.get('mini'):
             pending=load(s,user)['drafts'].get(d['id'])
@@ -363,7 +364,6 @@ def mutate(s,user,p,*,release_reader):
                 t=screen['task'] if cmd=='open' else next(x for x in screen['tasks'] if x['number']==cmd[5:])
                 st['stack']=[['root'],st['view'] if name=='list' else ['list',0]]
                 st['view']=['card',t['id']]
-                if name=='list' and s.meta('mini_pilot_id')==t['id']:s.set_meta('mini_reopened:'+t['id'],request_id)
             elif cmd in ('keep_draft','discard_draft'):
                 require(not d.get('feedback_submit'))
                 if cmd=='keep_draft':d['saved']=True
@@ -381,13 +381,13 @@ def mutate(s,user,p,*,release_reader):
                 d['phase']='analyzing'
                 d.pop('error',None)
             elif cmd=='confirm':
-                require(not s.meta('mini_pilot_id'),'Пилот уже создан. Откройте его в «Моих задачах».')
+                require(not s.db.execute("SELECT 1 FROM outbox WHERE key=?",('linear:'+d['id'],)).fetchone(),
+                        'Эта заявка уже подтверждена. Проверьте её в «Моих задачах».')
                 require(not d.get('test_only') and not d.get('feedback_submit') and d['phase']=='ready')
                 require(s.meta('paused')!='1','Приём задач приостановлен.')
                 d.update(phase='creating',state='confirmed',user_id=user,role='owner',mini=True,
                          confirmation_update=request_id,ui_version=2,owner_preview_mode=s.meta('owner_preview_mode'),
                          analyst_transfer_update=d['sources'][-1]['action'],base_release=latest)
-                s.set_meta('mini_pilot_id',d['id'])
                 s.save(d)
                 s.enqueue('linear:'+d['id'],'linear',contract(d))
             elif cmd=='resume_feedback':
@@ -463,9 +463,9 @@ def analyze_next(s,user,engine):
         d['tier']=max(a['tier'],classify({'request':' '.join(a['scope']),'answers':d['answers'],'mini':True})[0])
         d['tier_reason']=a['tier_reason']
         if d.get('feedback_submit') and a['ready']:
-            if d['tier']!='T1' or d.get('test_only'):
+            if d['tier'] not in ('T1','T2') or d.get('test_only'):
                 d.update(phase='question',choices=[])
-                a['questions']=['Нужно решение Owner. В пилоте разрешена одна текстовая правка T1. Уточните границы изменения.']
+                a['questions']=['Нужно решение Owner. Автоматически выполняются только T1 и T2. Уточните границы изменения.']
             else:
                 d['phase']='creating'
     except Exception as e:
@@ -517,22 +517,21 @@ def verify_binding(issue,r,d,expected_state):
         raise DeliveryBlocked('mini_provenance_mismatch')
     labels=issue['labels']['nodes']
     tiers=[x['name'] for x in labels if re.fullmatch('T[1-4]',x['name'])]
-    if (tiers!=['T1'] or not {('T1',LABEL_IDS['T1']),('Telegram ALE-528',LABEL_IDS['origin'])}
+    tier=d['tier']
+    if (tier not in ('T1','T2') or tiers!=[tier] or not {(tier,LABEL_IDS[tier]),('Telegram ALE-528',LABEL_IDS['origin'])}
             <= {(x['name'],x['id']) for x in labels}):
         raise DeliveryBlocked('mini_labels_mismatch')
     if issue['state']['id']!=expected_state:raise DeliveryBlocked('mini_status_mismatch')
     if (issue['url']!=d['issue_url'] or issue['title']!=expected['title'] or d['revision']!=r['contract_revision']
             or contract_hash(issue['description'])!=r['contract_hash'] or r['contract_hash']!=contract_hash(expected['description'])
-            or d['tier']!='T1' or d.get('test_only') or d['role']!='owner' or d['user_id']!=r['user_id']):
+            or d.get('test_only') or d['role']!='owner' or d['user_id']!=r['user_id']):
         raise DeliveryBlocked('mini_confirmed_contract_mismatch')
     a=summary(d)
-    source,target=('Режим','Режим работы') if r['revision']==1 else ('Режим работы','Режим приложения')
-    if r['revision']>1 and (d.get('previous_revision',0)>=d['revision'] or d['feedback_binding']['revision']+1!=r['revision']
-            or not all(word in a['frozen'].lower().replace('ё','е') for word in ('значен','настро','сосед','верст','данн','обновл','запис'))):
+    if not all(a.get(k) for k in ('title','path','actual','expected','change','check','frozen')) or not re.fullmatch(r'\d+\.\d+\.\d+',d.get('base_release','')):
+        raise DeliveryBlocked('mini_incomplete_contract')
+    if r['revision']>1 and (not 0<d.get('previous_revision',0)<d['revision']
+            or d['feedback_binding']['revision']+1!=r['revision'] or d['feedback_binding']['id']!=d['id']):
         raise DeliveryBlocked('feedback_scope_mismatch')
-    if (d['base_release']!='2.0.40' or '/legacy?tab=about' not in a['path'] or 'О программе' not in a['path']
-            or source not in a['actual'] or target not in a['expected'] or target not in a['change']):
-        raise DeliveryBlocked('mini_pilot_scope_mismatch')
 
 
 def preflight(worker,r):
@@ -540,13 +539,28 @@ def preflight(worker,r):
     d=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(r['draft_id'],r['user_id'])).fetchone()[0])
     body=json.loads(r['body'])
     try:
-        if not s.meta('mini_reopened:'+d['id']):return False
-        issue=worker.linear.call('''query($id:String!){issue(id:$id){id identifier url title description updatedAt
-          team{id} project{id} parent{id} creator{id} state{id name type} labels{nodes{id name}}}}''',{'id':r['issue_id']})['issue']
+        try:from .sergey_recheck import QUERY
+        except ImportError:from sergey_recheck import QUERY
+        issue=worker.linear.call(QUERY,{'id':r['issue_id']})['issue']
+        if issue['state']['type'] in ('completed','canceled'):
+            worker.update(r,'cancelled',active=0)
+            return False
         verify_binding(issue,r,d,worker.config['linear_states']['queue' if r['revision']==1 else 'review'])
-        children=worker.linear.call('''query($id:String!){issue(id:$id){children(first:100){nodes{id description title} pageInfo{hasNextPage}}}}''',{'id':PARENT_ID})['issue']['children']
-        if children['pageInfo']['hasNextPage'] or [c['id'] for c in children['nodes'] if d['id'] in (c['description'] or '') or c['title']==issue['title']]!=[issue['id']]:
-            raise DeliveryBlocked('mini_duplicate_or_incomplete_listing')
+        if (d.get('owner_preview_mode')!=worker.config['mode_id'] or body['confirmation_update']!=d['confirmation_update']
+                or body['tier']!=d['tier'] or body['contract']!=contract(d)['description']):
+            raise DeliveryBlocked('mini_queue_binding_mismatch')
+        # Titles may legitimately repeat. The persisted dialogue UUID is unique.
+        matches=[]
+        cursor=None
+        while True:
+            children=worker.linear.call('query($id:String!,$after:String){issue(id:$id){children(first:100,after:$after){nodes{id description} pageInfo{hasNextPage endCursor}}}}',
+                                        {'id':PARENT_ID,'after':cursor})['issue']['children']
+            matches.extend(c['id'] for c in children['nodes'] if d['id'] in (c['description'] or ''))
+            if not children['pageInfo']['hasNextPage']:break
+            next_cursor=children['pageInfo']['endCursor']
+            if not next_cursor or next_cursor==cursor:raise DeliveryBlocked('mini_incomplete_listing')
+            cursor=next_cursor
+        if matches!=[issue['id']]:raise DeliveryBlocked('mini_duplicate_or_incomplete_listing')
         body['validated']={'at':time.time(),'issue':issue['identifier'],'labels':[x['name'] for x in issue['labels']['nodes']],
                            'status':issue['state']['name'],'hash':r['contract_hash'],'revision':d['revision']}
         body.pop('validation_error',None)

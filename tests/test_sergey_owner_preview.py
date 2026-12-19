@@ -177,7 +177,11 @@ class QueueTests(unittest.TestCase):
         d=self.new()
         self.to_review(d)
         self.action(d,'accept')
-        self.s.set_meta('mini_pilot_id',d['id'])
+        key='linear:'+d['id']
+        r=row(self.s,d['id'])
+        self.s.enqueue(key,'linear',dict(mini=True,draft_id=d['id'],id=r['issue_id']))
+        self.s.db.execute("UPDATE outbox SET status='sent',result=? WHERE key=?",
+                          (json.dumps(dict(id=r['issue_id'],identifier=r['identifier'])),key))
         self.s.set_meta('mini_railway_only','1')
         self.w.issue=lambda r:self.w.linear.issues[d['id']]
         r=row(self.s,d['id'])

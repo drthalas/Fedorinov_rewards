@@ -35,6 +35,22 @@ def row(s,draft_id):
     return dict(r) if r else None
 
 
+def confirmed_mini(s,r):
+    """Bind the queue entry to its own confirmed Mini App create receipt."""
+    if not r or r['user_id']!=int(s.meta('owner_preview_owner','0')):
+        return False
+    saved=s.db.execute("""SELECT payload,result FROM outbox
+        WHERE key=? AND kind='linear' AND status='sent'""",('linear:'+r['draft_id'],)).fetchone()
+    if not saved:return False
+    payload=json.loads(saved['payload'])
+    result=json.loads(saved['result'] or '{}')
+    b=json.loads(r['body'])
+    return (payload.get('mini') is True and not payload.get('test_only')
+            and payload.get('draft_id')==r['draft_id'] and payload.get('id')==r['issue_id']
+            and result.get('id')==r['issue_id'] and result.get('identifier')==r['identifier']
+            and b.get('mode')==s.meta('owner_preview_mode') and bool(b.get('confirmation_update')))
+
+
 def job_id(r):return f"owner-preview:{r['draft_id']}:r{r['revision']}"
 
 
@@ -50,7 +66,8 @@ def enqueue_created(s,d,payload,result):
             or d['user_id']!=int(s.meta('owner_preview_owner','0'))
             or d.get('state')!='created' or not d.get('ui_version') or not d.get('confirmation_update') or not d.get('analyst_transfer_update')
             or payload.get('test_only') or d.get('test_only') or any('TEST/ALE-528' in x['text'] for x in d['sources'])):return
-    if s.meta('mini_railway_only')=='1' and (not payload.get('mini') or s.meta('mini_pilot_id')!=d['id']):return
+    if s.meta('mini_railway_only')=='1' and (not payload.get('mini') or not d.get('mini')
+            or payload['id']!=str(uuid.UUID(d['id'])) or payload['draft_id']!=d['id']):return
     stage='queued' if d['tier'] in {'T1','T2'} else 'needs_owner'
     body={'mode':s.meta('owner_preview_mode'),'tier':d['tier'],'contract':payload['description'],'confirmation_update':d['confirmation_update'],
           'branch':'preview/'+d['id'],'url':result['url'],'history':[],'owner_decisions':[]}
@@ -185,7 +202,8 @@ def complete_revision(s,payload):
     if payload.get('mini'):
         for field in ('acceptance_request','accepted_at','railway_only_acceptance','validated','confirmation_update'):
             history[field]=b.pop(field,None)
-        b.update(confirmation_update=d['confirmation_update'],original_base=b['deployed_head'],url=d['issue_url'])
+        if history['accepted_at']:b['original_base']=b['deployed_head']
+        b.update(confirmation_update=d['confirmation_update'],url=d['issue_url'])
         for field in ('deployment_id','verified_revision','source_head','preview_url','data_preserved'):
             b.pop(field,None)
     b['history'].append(history)
@@ -233,7 +251,13 @@ class PreviewWorker:
     def claim(self):
         with self.intake.transaction():
             r=self.intake.db.execute('SELECT * FROM preview_queue WHERE active=1').fetchone()
-            if not r:r=self.intake.db.execute("SELECT * FROM preview_queue WHERE stage='queued' AND active=0 AND user_id=? AND json_extract(body,'$.mode')=? ORDER BY rowid LIMIT 1",(self.config['owner_id'],self.config['mode_id'])).fetchone()
+            if not r:
+                candidates=self.intake.db.execute("""SELECT * FROM preview_queue
+                    WHERE stage='queued' AND active=0 AND user_id=? AND json_extract(body,'$.mode')=?
+                    AND json_extract(body,'$.tier') IN ('T1','T2') ORDER BY rowid""",
+                    (self.config['owner_id'],self.config['mode_id']))
+                mini=self.intake.meta('mini_railway_only')=='1'
+                r=next((x for x in candidates if not mini or confirmed_mini(self.intake,x)),None)
             if not r:return None
             r=dict(r)
             if r['user_id']!=self.config['owner_id'] or json.loads(r['body'])['mode']!=self.config['mode_id']:raise DeliveryBlocked('preview_mode_job_mismatch')
@@ -258,7 +282,9 @@ class PreviewWorker:
             except ImportError:from sergey_mini_flow import verify_binding
             d=json.loads(self.intake.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(r['draft_id'],r['user_id'])).fetchone()[0])
             verify_binding(i,r,d,i['state']['id'])
-            if r['draft_id']!=self.intake.meta('mini_pilot_id') or not json.loads(r['body']).get('validated'):
+            receipt=json.loads(r['body']).get('validated') or {}
+            if (not confirmed_mini(self.intake,r) or receipt.get('hash')!=r['contract_hash']
+                    or receipt.get('revision')!=r['contract_revision'] or receipt.get('issue')!=r['identifier']):
                 raise DeliveryBlocked('mini_readback_required')
         if contract_hash(i['description'])!=r['contract_hash']:raise DeliveryBlocked('preview_linear_contract_changed')
         if (i.get('creator',{}).get('id')!='0b34be60-67c7-46a0-925c-607afdc3180d' or i.get('team',{}).get('id')!='cc0f1982-1457-48af-967b-d56a672ee8ae' or i.get('project',{}).get('id')!='d7ae5979-8aa5-4bc9-a6ee-479c898e15c2'):raise DeliveryBlocked('preview_linear_provenance_changed')
@@ -316,7 +342,7 @@ class PreviewWorker:
         with self.intake.transaction():
             saved=row(self.intake,r['draft_id'])
             if (saved['owner']!=self.owner or saved['lease_until']<=time.time()
-                    or self.intake.meta('mini_pilot_id')!=r['draft_id']
+                    or not confirmed_mini(self.intake,saved)
                     or self.intake.meta('mini_railway_only')!='1'
                     or self.intake.meta('delivery_paused')=='1' or self.intake.meta('paused')=='1'):
                 return
@@ -355,7 +381,7 @@ class PreviewWorker:
         if not r:return
         body=json.loads(r['body']);stage=r['stage']
         if self.intake.meta('mini_railway_only')=='1':
-            if r['draft_id']!=self.intake.meta('mini_pilot_id'):return
+            if not confirmed_mini(self.intake,r):return
             if stage=='queued':
                 try:from .sergey_mini_flow import preflight
                 except ImportError:from sergey_mini_flow import preflight
@@ -387,7 +413,8 @@ class PreviewWorker:
                 base=json.loads(self.intake.meta('owner_preview_base'))
                 if not body.get('deployed_head') and not body.get('history'):body['base_head']=base['head'];body['original_base']=base['head']
                 body['composition']=list(dict.fromkeys(base['composition']+[r['identifier']]))
-                self.update(r,'planning',body);self.sync(r,'working');return
+                if not self.update(r,'planning',body):return
+                self.sync(r,'working');return
             a=self.adapter(r);job={'id':job_id(r),'owner':r['owner'],'fence':r['fence'],'body':json.dumps(body)}
             if stage in {'planning','implementing'}:
                 self.sync(r,'working')
