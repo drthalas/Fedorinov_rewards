@@ -79,18 +79,22 @@ class BundleTests(unittest.TestCase):
         self.assertFalse(self.send('task:ALE-102')['actions'])
         with self.assertRaises(flow.Invalid):self.send('archive:ALE-102')
 
-    def test_freeze_is_whole_and_reversible(self):
-        self.send('bundle')
-        self.send('freeze')
+    def test_first_decision_reserves_whole_preview_without_manual_freeze(self):
+        state=self.send('bundle')
+        self.assertEqual(state['bundle']['commands'],[])
+        self.assertFalse(bundle.reserved(self.s))
+        with self.assertRaises(flow.Invalid):self.send('freeze')
+        with self.assertRaises(DeliveryBlocked):bundle.request(self.s,22,'freeze')
+        self.send('include:ALE-101')
         op=bundle.read(self.s,'bundle_op')
         self.assertEqual(len(op['items']),2)
+        self.assertIsNone(PreviewWorker.claim(self.worker))
         bundle.finish(self.s,op,self.base,'https://example.invalid')
         self.assertIsNone(PreviewWorker.claim(self.worker))
         with self.assertRaises(flow.Invalid):self.send('publish')
         with self.assertRaises(flow.Invalid):self.send('review_bundle')
-        for n in ('ALE-101','ALE-102'):
-            self.send('include:'+n)
-            bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'https://example.invalid')
+        self.send('include:ALE-102')
+        bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'https://example.invalid')
         self.send('review_bundle')
         bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'https://example.invalid')
         self.assertEqual(bundle.read(self.s,'bundle_hold')['reviewed']['user'],22)

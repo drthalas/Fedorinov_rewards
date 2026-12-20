@@ -334,11 +334,16 @@ function inputForm() {
 
   return wrapper;
 }
-function renderDraftMenu() {
-  draftMenu.hidden = !state.draft_options.length;
+function renderHeaderMenu() {
+  const release = state.view[0] === 'bundle';
+  const options = release
+    ? state.actions.filter(entry => ['bundle_stand','unfreeze'].includes(entry.command))
+    : state.draft_options;
+  draftMenu.querySelector('summary').setAttribute('aria-label', release ? 'Действия с релизом' : 'Действия черновика');
+  draftMenu.hidden = !options.length;
   if (draftMenu.hidden) draftMenu.open = false;
   draftMenuContent.replaceChildren();
-  for (const entry of state.draft_options) {
+  for (const entry of options) {
     draftMenuContent.append(actionButton(entry.label, entry.command, 'secondary'));
   }
 
@@ -375,7 +380,7 @@ function render() {
     : name==='draft' && state.bug ? 'Новый баг'
     : name==='created' && state.task.kind==='bug' ? 'Баг зарегистрирован'
     : name==='card' && state.task.kind==='bug' ? 'Баг' : titles[name] || 'Задачи';
-  renderDraftMenu();
+  renderHeaderMenu();
   back.hidden = !state.back || ['problem','reset_draft'].includes(name);
   back.textContent = name === 'leave_draft' ? 'Продолжить' : 'Назад';
   home.hidden = ['root','leave_draft'].includes(name);
@@ -434,14 +439,9 @@ function render() {
       row.append(header,el('h2',item.title),options);
       screen.append(row);
     }
-    const controls=el('details',undefined,'bundle-controls');
-    controls.append(el('summary','Стенд и очередь'));
     for(const [command,label] of actions){
-      if(command.includes(':'))continue;
       if(['review_bundle','reconcile'].includes(command))screen.append(actionButton(label,command));
-      else controls.append(actionButton(label,command,'secondary'));
     }
-    if(controls.children.length>1)screen.append(controls);
   } else if (name === 'list') {
     screen.append(el('h1', 'Мои задачи'));
     const groups=el('div', undefined, 'task-groups');

@@ -60,8 +60,7 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 .bundle-included{display:inline-block;color:var(--accent);margin-right:4px}
 .bundle-included:before{content:" ";white-space:pre}
 .bundle-row .actions{margin:16px 0 0}
-.bundle-controls{margin:12px 0;color:var(--muted)}
-.bundle-controls summary{cursor:pointer;padding:14px 0}
-.bundle-controls .action{margin-bottom:10px}
+#draft-menu-content .action+.action{margin-top:10px}
+@media(max-width:375px){header:has(.draft-menu:not([hidden])){gap:6px}}
 .task-groups:has(> :nth-child(3)) .task-group{flex:1 0 auto;gap:4px;padding:4px;font-size:.88rem}
 @media(max-width:375px){.task-groups:has(> :nth-child(3)) .task-group{flex-direction:column;gap:2px}}

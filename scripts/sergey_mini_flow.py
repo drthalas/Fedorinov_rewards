@@ -427,7 +427,7 @@ def mutate(s,user,p,*,release_reader):
                 st['view']=['archive',cmd.split(':')[1],bundle.inspect(s,user)['version']]
             elif cmd=='archive_cancel':
                 st['view']=st['stack'].pop()
-            elif cmd.startswith('include:') or cmd in ('freeze','unfreeze','review_bundle','archive_confirm','reconcile'):
+            elif cmd.startswith('include:') or cmd in ('unfreeze','review_bundle','archive_confirm','reconcile'):
                 if cmd=='reconcile':
                     op=bundle.read(s,'bundle_op')
                     require(policy.role(s,user)=='owner' and op.pop('blocked',None))

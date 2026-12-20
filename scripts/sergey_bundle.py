@@ -137,8 +137,6 @@ def inspect(s, user):
             result['commands'].append(('Подтвердить состав','review_bundle'))
         result['commands'].append(('Вернуться к разработке','unfreeze'))
         result['preview']=hold['preview']
-    else:
-        result['commands']=[('Зафиксировать для проверки','freeze')]
     result['text']=s.meta('bundle_error')
     return result
 
@@ -156,8 +154,7 @@ def request(s, user, kind, number=None):
         pins={'ALE-549':1}
         removed=['ALE-550','ALE-552']
     else:
-        check(base.get('production_head') and kind in ('freeze','archive','include','unfreeze','review_bundle'))
-        check(kind!='freeze' or not reserved(s))
+        check(base.get('production_head') and kind in ('archive','include','unfreeze','review_bundle'))
         hold=read(s,'bundle_hold')
         check(kind not in ('unfreeze','review_bundle') or hold)
         check(not hold or hold['stamp']==fingerprint([base,original]))
