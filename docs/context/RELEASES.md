@@ -1,5 +1,9 @@
 # Релизы
 
+## Кандидат 2.0.41
+
+ALE-549 r1, ALE-551 r1, ALE-553 r1. База 2.0.40. Проверенный исходный код `1d8931231ed39628fbf604ed9eb3c6b978bb13c9`. Фактический результат выпуска см. в GitHub Releases и Linear.
+
 ## Актуальный workflow
 
 **implementation → physical Windows runtime → Owner feature PASS → Owner candidate с обновлением через существующий BAT → Owner updater/product PASS → production + Telegram обоим.**
