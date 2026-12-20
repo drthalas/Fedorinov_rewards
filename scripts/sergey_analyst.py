@@ -130,6 +130,10 @@ class CodexAnalyst:
         try:
             stdout, stderr = process.communicate(input, timeout=timeout)
             if process.returncode:
+                if len(args)>1 and Path(args[1]).name=='sergey_preview_checks.py':
+                    for code in ('preview_page_missing','preview_page_failed','preview_browser_failed'):
+                        if code in stderr.splitlines():raise AnalysisError(code)
+                    raise AnalysisError('preview_checks_failed')
                 if "not supported when using Codex with a ChatGPT account" in stdout + stderr:
                     raise AnalysisError("codex_model_not_supported")
                 raise AnalysisError("codex_failed" if args[0] == "codex" else "media_tool_failed")

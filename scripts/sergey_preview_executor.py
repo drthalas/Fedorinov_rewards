@@ -94,6 +94,65 @@ def proposed_files(work,edits,base_texts=None):
     return result,diff,diff_tier(before,result)
 
 
+def template_route(work,plan):
+    """Resolve unambiguous static GET pages from the checked-out product, without importing it."""
+    paths={e['path'] for e in plan.get('edits',[])}
+    if len(paths)!=1 or plan.get('browser_actions'):return None
+    path=Path(next(iter(paths)))
+    if path.parent!=Path('backend/app/templates') or path.suffix!='.html':return None
+    route=plan.get('browser_path','')
+    if route not in ('/'+path.stem,'/'+path.stem.replace('_','-')):return None
+    main=work/'backend/app/main.py'
+    if not main.is_file() or main.is_symlink():return None
+    mounts=set()
+    for node in ast.walk(ast.parse(main.read_text())):
+        if (isinstance(node,ast.Call) and ast.unparse(node.func)=='app.include_router'
+                and len(node.args)==1 and not node.keywords):
+            mounts.add(ast.unparse(node.args[0]))
+    routes=set()
+    for src in (main.parent/'routers').glob('*.py'):
+        if src.stem+'.router' not in mounts or src.is_symlink() or not src.resolve().is_relative_to(work.resolve()):continue
+        code=src.read_text()
+        if path.name not in code:continue
+        tree=ast.parse(code)
+        constants={n.targets[0].id:n.value.value for n in tree.body if isinstance(n,ast.Assign)
+                   and len(n.targets)==1 and isinstance(n.targets[0],ast.Name)
+                   and isinstance(n.value,ast.Constant) and isinstance(n.value.value,str)}
+        if not any(isinstance(n,ast.Assign) and ast.unparse(n.targets[0])=='router'
+                   and isinstance(n.value,ast.Call) and ast.unparse(n.value)=='APIRouter()' for n in tree.body):continue
+        for fn in tree.body:
+            if not isinstance(fn,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
+            if not any(isinstance(n,ast.Call) and ast.unparse(n.func)=='templates.TemplateResponse'
+                       and any(isinstance(a,ast.Constant) and a.value==path.name for a in n.args[:2])
+                       for n in ast.walk(fn)):continue
+            for dec in fn.decorator_list:
+                if not isinstance(dec,ast.Call) or ast.unparse(dec.func)!='router.get' or not dec.args:continue
+                arg=dec.args[0]
+                value=arg.value if isinstance(arg,ast.Constant) else constants.get(ast.unparse(arg))
+                if not isinstance(value,str) or not re.fullmatch(r'/(?!/)[\w/-]*',value):return None
+                routes.add(value)
+    if len(routes)!=1:return None
+    result=routes.pop()
+    if any(x in result.lower() for x in ('updat','enrichment','import','delete','recovery')):return None
+    return result
+
+
+def resolve_plan(work,plan_file,plan):
+    route=template_route(work,plan)
+    if not route or route==plan['browser_path']:return plan
+    # Keep the original planner output and reuse the verified path in the
+    # browser harness, task card and subsequent bundle replay.
+    original=plan_file.with_suffix('.original.json')
+    if not original.exists():os.link(plan_file,original)
+    corrected=dict(plan,browser_path=route)
+    with tempfile.NamedTemporaryFile(mode='w',dir=plan_file.parent,delete=False) as out:
+        json.dump(corrected,out,ensure_ascii=False)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name,plan_file)
+    return corrected
+
+
 def check_plan(plan,files,originals,tier):
     # Compare markup, template expressions and attributes independently of planner claims.
     if tier=='T1' and diff_tier(originals,files)!='T1':
@@ -205,6 +264,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
                 raise DeliveryBlocked('actual_diff_requires_owner_decision')
         if self.intake.meta('mini_railway_only')=='1':
             check_plan(plan,expected,base_texts,p['tier'])
+            plan=resolve_plan(work,plan_file,plan)
         if head==base:
             prior=self.git(work,'diff',self.config['accepted_base_head'],base)
             schema={'type':'object','additionalProperties':False,'properties':{'tier':{'type':'string','enum':['T1','T2','T3','T4']},'within_task':{'type':'boolean'},'protected':{'type':'boolean'},'reason':{'type':'string'}},'required':['tier','within_task','protected','reason']}

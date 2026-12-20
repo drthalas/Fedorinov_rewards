@@ -237,3 +237,39 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(allowed('backend/app/version.py'));self.assertFalse(allowed('scripts/sergey_production.py'))
         files,_,tier=proposed_files(work,[{'path':'backend/app/static/view.js','old':'old();','new':'render();'}]);self.assertEqual(tier,'T2')
         with self.assertRaises(DeliveryBlocked):proposed_files(work,[{'path':'backend/app/static/view.js','old':'old();','new':'UPDATE person SET fio=1'}])
+
+    def test_inferred_page_uses_only_unique_registered_get_and_retains_original(self):
+        from scripts.sergey_preview_executor import resolve_plan,template_route
+        work=self.root/'source'
+        folder=work/'backend/app/routers'
+        folder.mkdir(parents=True)
+        main=folder.parent/'main.py'
+        main.write_text('app.include_router(fio_corrections.router)')
+        route=folder/'fio_corrections.py'
+        route.write_text("""router=APIRouter()
+BASE='/data-maintenance/corrections'
+@router.get(BASE)
+def page(request):
+    return templates.TemplateResponse(request,'fio_corrections.html',{})
+""")
+        plan=dict(browser_path='/fio-corrections',browser_actions=[],
+                  edits=[dict(path='backend/app/templates/fio_corrections.html')])
+        dest=self.root/'plan.json'
+        dest.write_text(json.dumps(plan))
+        fixed=resolve_plan(work,dest,plan)
+        self.assertEqual(fixed['browser_path'],'/data-maintenance/corrections')
+        self.assertEqual(json.loads(dest.with_suffix('.original.json').read_text()),plan)
+        self.assertEqual(resolve_plan(work,dest,fixed),fixed)
+        for path in ('/legacy?tab=about','//external','/different'):
+            self.assertIsNone(template_route(work,dict(plan,browser_path=path)))
+        self.assertIsNone(template_route(work,dict(plan,browser_actions=[{}])))
+        original=route.read_text()
+        for change in (original.replace('@router.get','@router.post'),
+                       original.replace('/data-maintenance/corrections','/updates/check'),
+                       original.replace('@router.get(BASE)','@router.get(BASE)\n@router.get("/other")'),
+                       original.replace('/data-maintenance/corrections','/records/{id}')):
+            route.write_text(change)
+            self.assertIsNone(template_route(work,plan))
+        route.write_text(original)
+        main.write_text('')
+        self.assertIsNone(template_route(work,plan))

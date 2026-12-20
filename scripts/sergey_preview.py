@@ -68,6 +68,10 @@ def ready_message(r):
 
 
 def stop_reason(code):
+    if code=='preview_page_missing':return 'Страница для проверки не найдена (404). Нужно сверить адрес с меню программы.'
+    if code=='preview_page_failed':return 'Не удалось открыть страницу при проверке изменения. Заявка сохранена.'
+    if code=='preview_browser_failed':return 'Браузер не подтвердил ожидаемый результат на странице. Заявка сохранена.'
+    if code=='preview_checks_failed':return 'Не прошли проверки на временных данных. Заявка сохранена.'
     if code in ('actual_diff_requires_owner_decision','protected_or_invalid_product_path','protected_or_network_change_requires_owner'):
         return 'Александру нужно проверить границы изменения.'
     if code=='accepted_preview_no_longer_deployed':

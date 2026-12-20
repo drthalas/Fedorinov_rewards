@@ -54,7 +54,10 @@ uvicorn.run('backend.app.main:app',host='127.0.0.1',port=int(sys.argv[2]),log_le
             node=root/'browser.cjs';node.write_text('''const fs=require('fs'); const {chromium}=require(process.argv[2]);
 (async()=>{const plan=JSON.parse(fs.readFileSync(process.argv[3]));const origin=process.argv[4];const browser=await chromium.launch({channel:'chrome',headless:true});
 try {const context=await browser.newContext();await context.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort());const page=await context.newPage();
-const response=await page.goto(origin+plan.browser_path);if(!response||response.status()>=400)throw Error('Browser route failed');
+function checkResponse(response){
+ if(!response||!response.ok())throw Error(response?.status()===404?'preview_page_missing':'preview_page_failed');
+}
+checkResponse(await page.goto(origin+plan.browser_path));
 for(const step of plan.browser_actions){if(!['link','button','textbox','searchbox'].includes(step.role))throw Error('Invalid role');const target=page.getByRole(step.role,{name:step.name,exact:true});
 if(step.action==='fill'){await target.fill(step.value);}else if(step.action==='click'){const href=await target.getAttribute('href');if(href&&new URL(href,origin).origin!==origin)throw Error('External navigation forbidden');await target.click();}else throw Error('Invalid action');}
 async function verify(){
@@ -69,9 +72,12 @@ async function verify(){
  if(process.argv[5]==='ALE-551' && await page.locator('dt').filter({hasText:/^commit$/i}).count())throw Error('Commit still present');
 }
 await verify();
-if(!plan.browser_actions.length){await page.reload();await verify();}
+if(!plan.browser_actions.length){checkResponse(await page.reload());await verify();}
 console.log('Focused TEMP browser PASS');}
-finally {await browser.close();}})().catch(e=>{console.error(e.name);process.exitCode=1;});''')
+finally {await browser.close();}})().catch(e=>{
+ console.error(['preview_page_missing','preview_page_failed'].includes(e.message)?e.message:'preview_browser_failed');
+ process.exitCode=1;
+});''')
             subprocess.run(['node',str(node),a.node_module,str(a.plan),f'http://127.0.0.1:{port}',work.parent.name],cwd=work,env=env,check=True,timeout=70)
         finally:
             server.terminate()
