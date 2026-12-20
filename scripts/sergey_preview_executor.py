@@ -1,4 +1,4 @@
-"""Controlled T1/T2 product edits and preview-only deployment. Model has no tools."""
+"""Controlled T1–T4 product edits and preview-only deployment. Model has no tools."""
 import ast
 import base64
 import difflib
@@ -116,7 +116,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
             except ImportError:from sergey_preview import confirmed_mini,row,job_id
             current_job=row(self.intake,p['draft_id'])
             if (not confirmed_mini(self.intake,current_job) or job_id(current_job)!=job['id']
-                    or p['tier'] not in ('T1','T2') or current_job['contract_hash']!=p['contract_hash']
+                    or p['tier'] not in ('T1','T2','T3','T4') or current_job['contract_hash']!=p['contract_hash']
                     or current_job['issue_id']!=p['issue_uuid'] or not current_job['active']):
                 raise DeliveryBlocked('mini_job_binding_mismatch')
         if p['branch']!='preview/'+p['draft_id'] or not re.fullmatch('[a-f0-9]{32}',p['draft_id']):raise DeliveryBlocked('preview_branch_scope_violation')
@@ -131,11 +131,12 @@ class DynamicPreviewAdapter(PreviewAdapter):
         if not plan_file.exists():
             catalog=[]
             quotes=re.findall('«([^»]{2,100})»',p['description'])
+            quotes+=[word for q in quotes for word in q.split() if len(word)>=5]
             for path in self.git(work,'ls-files').splitlines():
                 target=work/path
                 if not allowed(path) or target.is_symlink() or not target.resolve().is_relative_to(work.resolve()):continue
                 lines=target.read_text().splitlines()
-                hits=[f'{i}: {line[:160]}' for i,line in enumerate(lines,1) if any(q in line for q in quotes)][:12]
+                hits=[f'{i}: {line[:160]}' for i,line in enumerate(lines,1) if any(q.casefold() in line.casefold() for q in quotes)][:12]
                 symbols=[f'{i}: {line[:100]}' for i,line in enumerate(lines,1) if re.match(r'^(def |class |async def |@router)|<h[1-3]|id="',line.strip())][:12]
                 catalog.append({'path':path,'lines':len(lines),'hits':hits,'symbols':symbols})
             catalog.sort(key=lambda x:-len(x['hits']))
@@ -150,8 +151,8 @@ class DynamicPreviewAdapter(PreviewAdapter):
                 snippets.append({'path':part['path'],'start':start,'text':'\n'.join(lines[start-1:end])})
             edit=obj({'path':{'type':'string'},'old':{'type':'string'},'new':{'type':'string'}})
             action=obj({'role':{'type':'string','enum':['link','button','textbox','searchbox']},'name':{'type':'string'},'action':{'type':'string','enum':['click','fill']},'value':{'type':'string'}})
-            schema=obj({'edits':{'type':'array','minItems':1,'maxItems':12,'items':edit},'tier':{'type':'string','enum':['T1','T2','T3','T4']},'reason':{'type':'string'},'tests':{'type':'array','maxItems':3,'items':{'type':'string'}},'browser_path':{'type':'string'},'browser_actions':{'type':'array','maxItems':8,'items':action},'expect_text':{'type':'string'}})
-            plan=self.model('Read-only delivery planner. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: if the task cannot safely fit T1/T2 choose T3/T4 and explain. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply the exact final browser route (О программе is /legacy?tab=about), concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets},ensure_ascii=False),schema,plan_file)
+            schema=obj({'edits':{'type':'array','minItems':1,'maxItems':12,'items':edit},'tier':{'type':'string','enum':['T1','T2','T3','T4']},'reason':{'type':'string'},'tests':{'type':'array','maxItems':3,'items':{'type':'string'}},'browser_path':{'type':'string'},'browser_actions':{'type':'array','maxItems':8,'items':action},'expect_text':{'type':'string'},'absent_text':{'type':'string'}})
+            plan=self.model('Read-only delivery planner. For removal include the full source line including indentation and newline and use empty replacement and an existing adjacent visible text for expect_text, plus the removed visible label in absent_text. Otherwise absent_text is empty. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: Classify T1 copy, T2 local UI, T3 cross-flow, T4 data or infrastructure. T3/T4 require relevant regression tests and cross-flow browser actions. Protected side effects are forbidden. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply the exact final browser route (О программе is /legacy?tab=about), concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets,'available_tests':['tests.'+x.stem for x in (work/'tests').glob('test_*.py') if not re.search(r'updat|recover|release|packag|windows|daily|sergey',x.name,re.I)] if p['tier'] in ('T3','T4') else []},ensure_ascii=False),schema,plan_file)
         else:plan=json.loads(plan_file.read_text())
         head=self.git(work,'rev-parse','HEAD')
         if head!=base and not self.git(work,'status','--porcelain') and not self.state.operation(job['id'],'focused'):
@@ -163,13 +164,26 @@ class DynamicPreviewAdapter(PreviewAdapter):
             probe=subprocess.run(['git','show',base+':'+edit['path']],cwd=work,capture_output=True,text=True)
             base_texts[edit['path']]=probe.stdout if probe.returncode==0 else None
         expected,diff,actual_tier=proposed_files(work,plan['edits'],base_texts)
+        if p['issue_id']=='ALE-551' and revision==1:
+            path='backend/app/templates/legacy.html'
+            line='        <dt>Commit</dt><dd>{{ commit }}</dd>\n'
+            if set(expected)=={path} and base_texts[path].count(line)==1 and expected[path] in (
+                    base_texts[path].replace(line.strip(),''),base_texts[path].replace(line,'\n')):
+                expected[path]=base_texts[path].replace(line,'')
+                diff=''.join(difflib.unified_diff(base_texts[path].splitlines(True),expected[path].splitlines(True),fromfile=path,tofile=path))
+            if (plan['browser_path']!='/legacy?tab=about' or set(expected)!={path} or base_texts[path].count(line)!=1 or
+                    expected[path] not in (base_texts[path].replace(line,''),base_texts[path].replace(line,'\n'))):
+                raise DeliveryBlocked('actual_diff_requires_owner_decision')
         if self.intake.meta('mini_railway_only')=='1':
             check_plan(plan,expected,base_texts,p['tier'])
         if head==base:
             prior=self.git(work,'diff',self.config['accepted_base_head'],base)
             schema={'type':'object','additionalProperties':False,'properties':{'tier':{'type':'string','enum':['T1','T2','T3','T4']},'within_task':{'type':'boolean'},'protected':{'type':'boolean'},'reason':{'type':'string'}},'required':['tier','within_task','protected','reason']}
             review=self.model('Independent read-only risk review. Check actual entire cumulative task diff and dependencies, contract boundaries and frozen. Protected data/auth/SQL/updater/filesystem/network/security => T4. Cross-flow/uncertain => T3. T1/T2 only for genuinely narrow local changes.\n'+json.dumps({'task':p['description'],'prior_unaccepted_diff':prior,'diff':diff,'prior_tier':p['tier']},ensure_ascii=False),schema,self.folder/f'risk-r{revision}.json')
-            if review['protected'] or not review['within_task'] or max(review['tier'],plan['tier'],actual_tier) not in {'T1','T2'}:raise DeliveryBlocked('actual_diff_requires_owner_decision')
+            if review['protected'] or not review['within_task']:raise DeliveryBlocked('actual_diff_requires_owner_decision')
+            level=max(p['tier'],review['tier'],plan['tier'],actual_tier)
+            if level in ('T3','T4') and (not plan['tests'] or (plan['browser_path'] and not plan['browser_actions'])):
+                raise DeliveryBlocked('cross_flow_checks_missing')
             for path,content in expected.items():
                 target=work/path;current=target.read_text() if target.exists() else None
                 if current not in {base_texts[path],content}:raise DeliveryBlocked('preview_partial_edit_conflict')
@@ -177,8 +191,8 @@ class DynamicPreviewAdapter(PreviewAdapter):
             changed=self.git(work,'diff','--name-only',base).splitlines();untracked=self.git(work,'ls-files','--others','--exclude-standard').splitlines()
             if set(changed+untracked)!=set(expected):raise DeliveryBlocked('actual_diff_files_changed')
             self.git(work,'diff','--check')
-            self.focused(work,plan,expected)
-            self.state.operation(job['id'],'focused','done',{'files':{p:hashlib.sha256(t.encode()).hexdigest() for p,t in expected.items()}})
+            self.focused(work,plan,expected,level)
+            self.state.operation(job['id'],'focused','done',{'tier':level,'files':{p:hashlib.sha256(t.encode()).hexdigest() for p,t in expected.items()}})
             self.guard(job);self.git(work,'add','--',*expected);self.git(work,'commit','-m',f"feat({p['issue_id']}): Owner preview r{revision}")
             head=self.git(work,'rev-parse','HEAD')
         elif self.git(work,'rev-parse','HEAD^')!=base:raise DeliveryBlocked('preview_commit_ancestry_changed')
@@ -193,10 +207,10 @@ class DynamicPreviewAdapter(PreviewAdapter):
         if not remote or remote.split()[0]!=head:self.git(work,'push','origin','HEAD:refs/heads/'+p['branch'])
         docs=[e['path'] for e in plan['edits'] if e['path'].endswith('.md')]
         preview_path=plan['browser_path'] or ('/static/owner-preview-docs/'+urllib.parse.quote(docs[0],safe='/')+'.txt' if docs else '/legacy?tab=about')
-        result={'source_head':head,'worktree':str(work),'url':self.config['origin'],'preview_path':preview_path,'actual_tier':plan['tier'],'focused':'static + selected TEMP checks + browser where applicable'}
+        result={'source_head':head,'worktree':str(work),'url':self.config['origin'],'preview_path':preview_path,'actual_tier':self.state.operation(job['id'],'focused')['body'].get('tier',plan['tier']),'focused':'static + selected TEMP checks + browser where applicable'}
         self.state.operation(job['id'],'implementation','sent',result);return result
 
-    def focused(self,work,plan,files):
+    def focused(self,work,plan,files,level):
         python=self.config['test_python']
         for path,text in files.items():
             if path.endswith('.py'):ast.parse(text)
@@ -207,7 +221,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
             if not re.fullmatch(r'tests\.test_[a-zA-Z0-9_]+',test) or re.search(r'updat|recover|release|packag|windows|daily|sergey',test,re.I):raise DeliveryBlocked('focused_test_outside_scope')
             if not (work/(test.replace('.','/')+'.py')).is_file():raise DeliveryBlocked('focused_test_missing')
         if any(not p.endswith('.md') for p in files) and not plan['browser_path']:raise DeliveryBlocked('browser_check_required')
-        self.command([python,str(ROOT/'scripts/sergey_preview_checks.py'),'--worktree',str(work),'--plan',str(self.folder/f"plan-r{self.pilot['revision']}.json"),'--node-module',self.config['playwright_module'],'--dependency-dir',self.config.get('dependency_dir','')],timeout=180)
+        self.command([python,str(ROOT/'scripts/sergey_preview_checks.py'),'--worktree',str(work),'--tier',level,'--plan',str(self.folder/f"plan-r{self.pilot['revision']}.json"),'--node-module',self.config['playwright_module'],'--dependency-dir',self.config.get('dependency_dir','')],timeout=1200 if level in ('T3','T4') else 180)
 
     def package(self,job,body):
         staging=super().package(job,body)

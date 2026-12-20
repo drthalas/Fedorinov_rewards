@@ -1,6 +1,10 @@
 """Authenticated Mini App workflow. Only the intake outbox writes issues."""
 import base64
 import hashlib
+try:
+    from . import sergey_policy as policy
+except ImportError:
+    import sergey_policy as policy
 import json
 import re
 import time
@@ -33,7 +37,7 @@ def require(ok, message='Экран изменился. Проверьте ак�
 
 
 def load(s, user):
-    require(s.meta('owner_preview_only')=='1' and s.meta('owner_preview_owner')==str(user)
+    require(s.meta('owner_preview_only')=='1' and policy.role(s,user) is not None
             and s.meta('mini_railway_only')=='1' and s.meta('owner_preview_mode'))
     return json.loads(s.meta('mini:'+str(user),'null')) or {
         'view':['root'], 'drafts':{}, 'current':None, 'seq':0, 'scratch':{}, 'stack':[]}
@@ -68,7 +72,7 @@ def contract(d):
         '## Подтверждённая постановка', a['title'], 'Где меняется — '+a['path'],
         'Сейчас — '+a['actual'], 'Ожидается — '+a['expected'], 'Объём — '+a['change'],
         'Сохранить — '+a['frozen'], 'Как проверить — '+a['check'],
-        '## Происхождение', 'Telegram ALE-528 · @dev_rewards_bot · Mini App · Александр (Owner)',
+        '## Происхождение', 'Telegram ALE-528 · @dev_rewards_bot · Mini App · '+('Сергей' if d.get('role')=='sergey' else 'Александр (Owner)'),
         f"Диалог `{d['id']}` · ревизия {d['revision']} · {d['tier']} · релиз {d['base_release']}",
         'Подтверждение в Telegram Mini App `'+d['confirmation_update']+'`',
         'Разрешена только проверка на закрытом Railway. Выпуск запрещён.'])
@@ -107,7 +111,7 @@ def task_info(s,user):
         if stage=='review':label='Готово к проверке'
         if stage=='queued' and d.get('mini'):
             active=s.db.execute('SELECT identifier FROM preview_queue WHERE active=1 AND draft_id!=?',(d['id'],)).fetchone()
-            action=b.get('validation_error') or ('Ждёт завершения '+active[0]+'.' if active else 'Сверяем задачу с Linear')
+            action=b.get('validation_error') or ('Стенд занят. Задача ожидает своей очереди.' if active else 'Сверяем задачу с Linear')
         bound=binding(s,user,d['id']) if d.get('mini') else None
         if stage in ('feedback','revision_sync') and d.get('mini'):
             pending=load(s,user)['drafts'].get(d['id'])
@@ -123,7 +127,7 @@ def task_info(s,user):
         a=d.get('analysis') or {}
         tasks.append(dict(id=d['id'],number=number,stage=stage,label=label,next=action,
             title=a.get('title') or (remote or {}).get('title') or d['request'][:110],
-            tier=d.get('tier','—'),path=a.get('screen',''),change='\n'.join(a.get('scope',[])),
+            tier=max(d.get('tier','—'),b.get('actual_tier') or ''),tier_reason=d.get('tier_reason',''),path=a.get('screen',''),change='\n'.join(a.get('scope',[])),
             check='\n'.join(a.get('acceptance',[])),frozen='\n'.join(a.get('frozen',[])),
             base_release=d.get('base_release'),revision=r['revision'] if r else d['revision'],
             feedback=d.get('feedback',[]),details=a.get('image_observations',[]),
@@ -150,13 +154,20 @@ def snapshot(s,user):
     key=None
     actions=[]
     text=''
-    out={}
+    owner=policy.role(s,user)=='owner'
+    opened=policy.accepting(s)
+    out={'owner':owner,'admission':opened}
     if name in ('draft','details') and d and d.get('feedback_submit'):
         out['correction']=d['feedback_binding']['number']
     saved=[dict(id=k,title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
            for k,x in reversed(st['drafts'].items()) if x.get('saved') and x['phase']!='creating']
     if name=='root':
         actions=[('Создать задачу','new'),('Мои задачи','list')]
+        if owner:actions.append(('Управление разработкой','manage'))
+        elif not opened:text=policy.PAUSED
+    elif name=='manage' and owner:
+        text=('Сергей может создавать новые задачи.' if opened else 'Приём новых задач Сергея приостановлен.')+' Уже отправленные задачи и ваши заявки продолжают обрабатываться.'
+        actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
     elif name=='list':
         items=[(x['title'],'resume_saved:'+x['id']) for x in saved]+[(x['title'],'task:'+x['number']) for x in tasks]
         page=v[1]
@@ -204,7 +215,7 @@ def snapshot(s,user):
         key='feedback:'+t['id']+':'+str(t['revision'])+':'+st.get('feedback_form','')
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
-    version=hashlib.sha256(json.dumps([st['seq'],v,t,tasks if name=='list' else None],sort_keys=True).encode()).hexdigest()[:24]
+    version=hashlib.sha256(json.dumps([st['seq'],v,t,tasks if name=='list' else None,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
                 drafts=saved,input_key=key,input=st['scratch'].get(key,''),draft_key=st['current'],
@@ -260,6 +271,8 @@ def mutate(s,user,p,*,release_reader):
             try:valid=live_build(checked)
             except Exception:raise Invalid(503,'Стенд не отвечает. Ввод сохранён, повторите проверку.') from None
             require(valid,'Сборка стенда изменилась. Откройте актуальную карточку.')
+    if cmd in ('new','confirm','reset_draft') and policy.role(s,user)=='sergey' and not policy.accepting(s):
+        raise Invalid(403,policy.PAUSED)
     if cmd=='confirm':
         require(snapshot(s,user)['version']==p.get('version'))
         latest=release_reader()
@@ -269,6 +282,8 @@ def mutate(s,user,p,*,release_reader):
         if request_id and s.meta(receipt):return snapshot(s,user)
         st=load(s,user)
         screen=snapshot(s,user)
+        if cmd in ('new','confirm','reset_draft') and policy.role(s,user)=='sergey' and not policy.accepting(s):
+            raise Invalid(403,policy.PAUSED)
         require(p.get('version')==screen['version'])
         name=screen['view'][0]
         d=draft(st)
@@ -348,7 +363,15 @@ def mutate(s,user,p,*,release_reader):
         else:
             require(cmd in choices,'Это действие недоступно для текущего экрана или сборки.')
             if cmd in ('keep_draft','discard_draft','reset_draft'):require(p.get('draft_key')==st['current'])
-            if cmd=='new':
+            if cmd=='manage':
+                require(policy.role(s,user)=='owner')
+                st.update(view=['manage'],stack=[['root']])
+            elif cmd in ('pause_intake','resume_intake'):
+                require(policy.role(s,user)=='owner' and name=='manage')
+                s.set_meta('sergey_admission','open' if cmd=='resume_intake' else 'paused')
+                s.set_meta('admission_epoch',request_id)
+                s.event('sergey_admission',cmd)
+            elif cmd=='new':
                 st['stack']=[['root']]
                 if d and not d.get('feedback_submit') and d['phase']!='creating' and not d.get('saved') and (d['sources'] or d['files'] or any(k.startswith(d['id']) and v for k,v in st['scratch'].items())):st['view']=['draft_choice']
                 else:fresh(st)
@@ -385,7 +408,7 @@ def mutate(s,user,p,*,release_reader):
                         'Эта заявка уже подтверждена. Проверьте её в «Моих задачах».')
                 require(not d.get('test_only') and not d.get('feedback_submit') and d['phase']=='ready')
                 require(s.meta('paused')!='1','Приём задач приостановлен.')
-                d.update(phase='creating',state='confirmed',user_id=user,role='owner',mini=True,
+                d.update(phase='creating',state='confirmed',user_id=user,role=policy.role(s,user),mini=True,
                          confirmation_update=request_id,ui_version=2,owner_preview_mode=s.meta('owner_preview_mode'),
                          analyst_transfer_update=d['sources'][-1]['action'],base_release=latest)
                 s.save(d)
@@ -460,12 +483,13 @@ def analyze_next(s,user,engine):
 
         d['answers']={k:a[k] for k in ('screen','actual','expected','surface')}
         d['answers'].update(acceptance=' '.join(a['acceptance']),frozen=' '.join(a['frozen']))
-        d['tier']=max(a['tier'],classify({'request':' '.join(a['scope']),'answers':d['answers'],'mini':True})[0])
-        d['tier_reason']=a['tier_reason']
+        minimum,reason=classify({'request':' '.join(a['scope']),'answers':d['answers'],'mini':True})
+        d['tier']=max(a['tier'],minimum)
+        d['tier_reason']=reason if minimum>a['tier'] else a['tier_reason']
         if d.get('feedback_submit') and a['ready']:
-            if d['tier'] not in ('T1','T2') or d.get('test_only'):
+            if d['tier'] not in policy.TIERS or d.get('test_only'):
                 d.update(phase='question',choices=[])
-                a['questions']=['Нужно решение Owner. Автоматически выполняются только T1 и T2. Уточните границы изменения.']
+                a['questions']=['Тестовую заявку нельзя отправить в работу.']
             else:
                 d['phase']='creating'
     except Exception as e:
@@ -502,7 +526,9 @@ def process_jobs(path,user,engine,linear,stop):
     try:
         while not stop.is_set():
             try:
-                if s.meta('paused')!='1' and analyze_next(s,user,engine):continue
+                if s.meta('paused')!='1':
+                    for actor in user if isinstance(user,tuple) else (user,):
+                        if policy.role(s,actor):analyze_next(s,actor,engine)
             except Exception as e:s.event('mini_processing_error',type(e).__name__)
             stop.wait(0.6)
     finally:s.db.close()
@@ -518,13 +544,13 @@ def verify_binding(issue,r,d,expected_state):
     labels=issue['labels']['nodes']
     tiers=[x['name'] for x in labels if re.fullmatch('T[1-4]',x['name'])]
     tier=d['tier']
-    if (tier not in ('T1','T2') or tiers!=[tier] or not {(tier,LABEL_IDS[tier]),('Telegram ALE-528',LABEL_IDS['origin'])}
+    if (tier not in policy.TIERS or tiers!=[tier] or not {(tier,LABEL_IDS[tier]),('Telegram ALE-528',LABEL_IDS['origin'])}
             <= {(x['name'],x['id']) for x in labels}):
         raise DeliveryBlocked('mini_labels_mismatch')
     if issue['state']['id']!=expected_state:raise DeliveryBlocked('mini_status_mismatch')
     if (issue['url']!=d['issue_url'] or issue['title']!=expected['title'] or d['revision']!=r['contract_revision']
             or contract_hash(issue['description'])!=r['contract_hash'] or r['contract_hash']!=contract_hash(expected['description'])
-            or d.get('test_only') or d['role']!='owner' or d['user_id']!=r['user_id']):
+            or d.get('test_only') or d['role'] not in ('owner','sergey') or d['user_id']!=r['user_id']):
         raise DeliveryBlocked('mini_confirmed_contract_mismatch')
     a=summary(d)
     if not all(a.get(k) for k in ('title','path','actual','expected','change','check','frozen')) or not re.fullmatch(r'\d+\.\d+\.\d+',d.get('base_release','')):
@@ -546,7 +572,7 @@ def preflight(worker,r):
             worker.update(r,'cancelled',active=0)
             return False
         verify_binding(issue,r,d,worker.config['linear_states']['queue' if r['revision']==1 else 'review'])
-        if (d.get('owner_preview_mode')!=worker.config['mode_id'] or body['confirmation_update']!=d['confirmation_update']
+        if (policy.role(s,r['user_id'])!=d['role'] or d.get('owner_preview_mode')!=worker.config['mode_id'] or body['confirmation_update']!=d['confirmation_update']
                 or body['tier']!=d['tier'] or body['contract']!=contract(d)['description']):
             raise DeliveryBlocked('mini_queue_binding_mismatch')
         # Titles may legitimately repeat. The persisted dialogue UUID is unique.

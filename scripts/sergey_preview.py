@@ -1,6 +1,10 @@
-"""Owner-only multi-task preview pilot. Queue ends at Railway acceptance, never release."""
+"""Two-role Mini App preview queue. Queue ends at Railway acceptance, never release."""
 from __future__ import annotations
 import copy
+try:
+    from . import sergey_policy as policy
+except ImportError:
+    import sergey_policy as policy
 import json
 import os
 from pathlib import Path
@@ -37,7 +41,7 @@ def row(s,draft_id):
 
 def confirmed_mini(s,r):
     """Bind the queue entry to its own confirmed Mini App create receipt."""
-    if not r or r['user_id']!=int(s.meta('owner_preview_owner','0')):
+    if not r or not policy.role(s,r['user_id']):
         return False
     saved=s.db.execute("""SELECT payload,result FROM outbox
         WHERE key=? AND kind='linear' AND status='sent'""",('linear:'+r['draft_id'],)).fetchone()
@@ -62,13 +66,13 @@ def accepted_message(r,body):
 
 
 def enqueue_created(s,d,payload,result):
-    if (not s.meta('owner_preview_mode') or d.get('owner_preview_mode')!=s.meta('owner_preview_mode') or d['role']!='owner'
-            or d['user_id']!=int(s.meta('owner_preview_owner','0'))
+    if (not s.meta('owner_preview_mode') or d.get('owner_preview_mode')!=s.meta('owner_preview_mode') or policy.role(s,d['user_id'])!=d['role']
+            or (d['role']!='owner' and not payload.get('mini'))
             or d.get('state')!='created' or not d.get('ui_version') or not d.get('confirmation_update') or not d.get('analyst_transfer_update')
             or payload.get('test_only') or d.get('test_only') or any('TEST/ALE-528' in x['text'] for x in d['sources'])):return
     if s.meta('mini_railway_only')=='1' and (not payload.get('mini') or not d.get('mini')
             or payload['id']!=str(uuid.UUID(d['id'])) or payload['draft_id']!=d['id']):return
-    stage='queued' if d['tier'] in {'T1','T2'} else 'needs_owner'
+    stage='queued' if d['tier'] in (policy.TIERS if payload.get('mini') else ('T1','T2')) else 'needs_owner'
     body={'mode':s.meta('owner_preview_mode'),'tier':d['tier'],'contract':payload['description'],'confirmation_update':d['confirmation_update'],
           'branch':'preview/'+d['id'],'url':result['url'],'history':[],'owner_decisions':[]}
     s.db.execute('INSERT OR IGNORE INTO preview_queue(draft_id,user_id,issue_id,identifier,revision,contract_revision,contract_hash,stage,body,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',
@@ -89,7 +93,7 @@ def card(s,d):
     elif r['stage']=='review':action='Откройте Railway и примите сборку либо пришлите замечания.'
     elif r['stage']=='feedback':action='Добавьте замечания и явно закончите описание; затем подтвердите новую постановку.'
     elif r['stage']=='accepted':action='Preview принят. Candidate/Windows/production отключены.'
-    elif r['stage']=='needs_owner':action='Нужно решение Owner; автоматическое исполнение T3/T4/защищённых изменений запрещено.'
+    elif r['stage']=='needs_owner':action='Требуется проверка защищённых изменений или границ задачи. Автоматический запуск остановлен.'
     elif r['stage']=='blocked':title+=': '+b.get('blocker','нужна сверка');action='Требуется сверка Owner; подтверждённые действия не повторяются.'
     links={'railway':b.get('preview_url')};actions=[]
     token=b.get('review_token')
@@ -209,7 +213,7 @@ def complete_revision(s,payload):
     b['history'].append(history)
     b.update(contract=payload['description'],tier=payload['tier'],base_head=b.get('deployed_head') or b.get('base_head'));b.pop('review_token',None)
     if payload.get('mini'):b.pop('deployed_head',None)
-    stage='queued' if payload['tier'] in {'T1','T2'} else 'needs_owner'
+    stage='queued' if payload['tier'] in (policy.TIERS if payload.get('mini') else ('T1','T2')) else 'needs_owner'
     s.db.execute('UPDATE preview_queue SET revision=?,contract_revision=?,contract_hash=?,stage=?,owner=NULL,lease_until=0,body=?,updated=? WHERE draft_id=?',
         (payload['preview_revision'],payload['contract_revision'],contract_hash(payload['description']),stage,json.dumps(b),time.time(),d['id']))
     d['state']='created';s.save(d)
@@ -253,14 +257,14 @@ class PreviewWorker:
             r=self.intake.db.execute('SELECT * FROM preview_queue WHERE active=1').fetchone()
             if not r:
                 candidates=self.intake.db.execute("""SELECT * FROM preview_queue
-                    WHERE stage='queued' AND active=0 AND user_id=? AND json_extract(body,'$.mode')=?
-                    AND json_extract(body,'$.tier') IN ('T1','T2') ORDER BY rowid""",
-                    (self.config['owner_id'],self.config['mode_id']))
+                    WHERE stage='queued' AND active=0 AND json_extract(body,'$.mode')=?
+                    AND json_extract(body,'$.tier') IN ('T1','T2','T3','T4') ORDER BY rowid""",
+                    (self.config['mode_id'],))
                 mini=self.intake.meta('mini_railway_only')=='1'
-                r=next((x for x in candidates if not mini or confirmed_mini(self.intake,x)),None)
+                r=next((x for x in candidates if (confirmed_mini(self.intake,x) if mini else x['user_id']==self.config['owner_id'])),None)
             if not r:return None
             r=dict(r)
-            if r['user_id']!=self.config['owner_id'] or json.loads(r['body'])['mode']!=self.config['mode_id']:raise DeliveryBlocked('preview_mode_job_mismatch')
+            if (r['user_id']!=self.config['owner_id'] and not (self.intake.meta('mini_railway_only')=='1' and confirmed_mini(self.intake,r))) or json.loads(r['body'])['mode']!=self.config['mode_id']:raise DeliveryBlocked('preview_mode_job_mismatch')
             if r['stage'] in {'feedback','review','needs_owner','revision_sync'}:return r
             if r['owner']!=self.owner and r['lease_until']>time.time():return None
             self.intake.db.execute('UPDATE preview_queue SET active=1,owner=?,fence=fence+?,lease_until=? WHERE draft_id=?',
@@ -283,7 +287,7 @@ class PreviewWorker:
             d=json.loads(self.intake.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(r['draft_id'],r['user_id'])).fetchone()[0])
             verify_binding(i,r,d,i['state']['id'])
             receipt=json.loads(r['body']).get('validated') or {}
-            if (not confirmed_mini(self.intake,r) or receipt.get('hash')!=r['contract_hash']
+            if (policy.role(self.intake,r['user_id'])!=d['role'] or not confirmed_mini(self.intake,r) or receipt.get('hash')!=r['contract_hash']
                     or receipt.get('revision')!=r['contract_revision'] or receipt.get('issue')!=r['identifier']):
                 raise DeliveryBlocked('mini_readback_required')
         if contract_hash(i['description'])!=r['contract_hash']:raise DeliveryBlocked('preview_linear_contract_changed')
@@ -374,7 +378,7 @@ class PreviewWorker:
         self.reconcile_notifications()
         counts={x['stage']:x['n'] for x in self.intake.db.execute('SELECT stage,count(*) n FROM preview_queue WHERE user_id=? GROUP BY stage',(self.config['owner_id'],))}
         active=self.intake.db.execute('SELECT identifier,stage FROM preview_queue WHERE active=1').fetchone()
-        self.intake.set_meta('delivery_status','Owner preview pilot. '+(active['identifier']+' · '+STAGES[active['stage']] if active else 'Активного delivery нет.')+f" В очереди: {counts.get('queued',0)}. Требуют Owner: {counts.get('needs_owner',0)}. Candidate/Windows/main/production и очередь Сергея выключены.")
+        self.intake.set_meta('delivery_status','Owner preview pilot. '+(active['identifier']+' · '+STAGES[active['stage']] if active else 'Активного delivery нет.')+f" В очереди: {counts.get('queued',0)}. Приём Сергея: {'открыт' if policy.accepting(self.intake) else 'на паузе'}. Выпуск отключён.")
         if self.intake.meta('paused')=='1' or self.intake.meta('delivery_paused')=='1':return
         if time.time()<getattr(self,'retry_after',0):return
         r=self.claim()
@@ -426,7 +430,7 @@ class PreviewWorker:
                 body.update(a.verify(job));body['verified_revision']=r['revision'];body['preview_url']=self.config['origin']+body.get('preview_path','/legacy?tab=about');body['review_token']=uuid.uuid4().hex
                 base=json.loads(self.intake.meta('owner_preview_base'));base.update(current_deployment=body['deployment_id'],current_head=body['deployed_head']);self.intake.set_meta('owner_preview_base',json.dumps(base))
                 self.sync(r,'review');self.update(r,'review',body)
-                self.intake.enqueue('preview-ready:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'})
+                self.intake.enqueue('preview-ready:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'] if r['user_id']==self.config['owner_id'] else [r['identifier']])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'})
             elif stage=='accept_requested':
                 request=body['acceptance_request'];current=a.status();status,raw=a.http('/preview/identity')
                 if status!=200 or json.loads(raw).get('source_head')!=request['head'] or current['latestDeployment']['id']!=request['deployment_id']:raise DeliveryBlocked('accepted_preview_no_longer_deployed')
@@ -446,12 +450,13 @@ class PreviewWorker:
     def reconcile_notifications(self):
         # Restore the report after a crash between checkpoint commit and outbox insert.
         # INSERT OR IGNORE preserves known sends and uncertain outcomes.
-        for saved in self.intake.db.execute("SELECT * FROM preview_queue WHERE user_id=? AND json_extract(body,'$.mode')=?",(self.config['owner_id'],self.config['mode_id'])).fetchall():
+        for saved in self.intake.db.execute("SELECT * FROM preview_queue WHERE json_extract(body,'$.mode')=?",(self.config['mode_id'],)).fetchall():
             r=dict(saved);body=json.loads(r['body']);stage=r['stage'];key=None;text=None
+            if r['user_id']!=self.config['owner_id'] and not (self.intake.meta('mini_railway_only')=='1' and confirmed_mini(self.intake,r)):continue
             if stage=='planning':
                 key='preview-start:'+job_id(r);text=r['identifier']+' · Начинаю реализацию и focused-проверки. Затем Railway; candidate/Windows/main/production выключены.'
             elif stage=='review':
-                key='preview-ready:'+job_id(r);text=r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'
+                key='preview-ready:'+job_id(r);text=r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'] if r['user_id']==self.config['owner_id'] else [r['identifier']])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'
             elif stage=='accepted':
                 key='preview-accepted:'+job_id(r);text=accepted_message(r,body)
             elif stage in {'blocked','needs_owner'} and body.get('blocker'):

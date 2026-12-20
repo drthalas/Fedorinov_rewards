@@ -10,6 +10,10 @@ from contextlib import contextmanager, closing
 import fcntl
 import getpass
 from http.server import BaseHTTPRequestHandler, HTTPServer
+try:
+    from . import sergey_policy as policy
+except ImportError:
+    import sergey_policy as policy
 import json
 import os
 from pathlib import Path
@@ -65,10 +69,7 @@ def classify(draft: dict) -> tuple[str, str]:
     """Conservative proposal, never an execution authorization."""
     text = " ".join([draft["request"], *draft["answers"].values()]).lower()
     if draft.get("mini"):
-        text = " ".join([draft["request"],draft["answers"]["expected"]]).lower()
-        text = re.sub(r"подпис[ьиуе](?=\s|[.,]|$)", "текст", text)
-        if re.search(r"цифров|электронн|криптограф",text):
-            return "T4", "Защищённая область"
+        return policy.risk(draft['request']+' '+draft['answers']['expected'],draft['answers'].get('surface',''))
     if re.search(r"updat|recover|packag|migrat|schema|signing|auth|secret|windows|"
                  r"обновлен|обновить|восстанов|упаков|миграц|схем|удален|удалить|"
                  r"удалён|подпис|авторизац|секрет|парол|токен|sqlite|баз[ауые]|медиа", text):
@@ -77,8 +78,6 @@ def classify(draft: dict) -> tuple[str, str]:
     if surface == "только документация":
         return "T1", "Заявлена только документация; исполнитель проверяет фактический diff."
     if surface == "локальный интерфейс":
-        if draft.get('mini') and re.search(r'текст|назван|заголов|переимен|надпис',text):
-            return "T1", "Локальная текстовая правка, требуется сверка diff."
         return "T2", "Заявлен узкий локальный интерфейс; зависимости и diff требуют перепроверки."
     return "T3", "Сложность или границы неоднозначны: требуется Александр."
 
@@ -337,7 +336,14 @@ class Intake:
                 "update_id": update_id, "message_id": message.get("message_id"),
                 "role": self.roles[user_id], "kind": "callback" if callback else "message"}))
             if s.meta('owner_preview_only')=='1' and self.roles[user_id]!='owner':
-                s.event('owner_preview_input_held','non_owner');return
+                if s.meta('mini_railway_only')=='1' and policy.role(s,user_id)=='sergey':
+                    notice=policy.PAUSED if not policy.accepting(s) else 'Откройте «Меню» рядом с полем ввода, чтобы создать задачу или посмотреть свои задачи.'
+                    if callback:
+                        s.enqueue(f'ack:{update_id}','telegram_ack',{'callback_query_id':callback['id'],'text':notice,'show_alert':True})
+                    else:
+                        s.enqueue(f'sergey-entry:{update_id}','telegram',{'chat_id':user_id,'text':notice})
+                else:s.event('owner_preview_input_held','non_owner')
+                return
             if s.meta('mini_railway_only')=='1':
                 if callback:
                     s.enqueue(f"ack:{update_id}", "telegram_ack", {"callback_query_id": callback["id"], "text":"Откройте «Меню» рядом с полем ввода."})

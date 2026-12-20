@@ -122,6 +122,24 @@ def publish(url, config, bot, stopped):
     print(f'Mini App ready {url} · {build_id()}', flush=True)
 
 
+def sync_sergey_menu(bot,user,stopped):
+    # A user must have started the bot before Telegram permits a chat-specific menu.
+    store=Store(PRIVATE / 'intake.sqlite3')
+    try:
+        while not stopped.wait(4):
+            url=store.meta('miniapp_url')
+            if not url or store.meta('sergey_menu_url')==url:continue
+            if store.meta('sergey_admission')!='open' and not store.meta('sergey_menu_url'):continue
+            try:
+                menu={'type':'web_app','text':'Меню','web_app':{'url':url}}
+                if bot.call('getChatMenuButton',{'chat_id':user}).get('web_app',{}).get('url','').rstrip('/')!=url:
+                    bot.call('setChatMenuButton',{'chat_id':user,'menu_button':menu})
+                store.set_meta('sergey_menu_url',url)
+            except Exception:
+                stopped.wait(10)
+    finally:store.db.close()
+
+
 def main():
     os.umask(0o077)
     cfg = protected_config(PRIVATE / 'credentials.json')
@@ -131,12 +149,13 @@ def main():
     stopped = threading.Event()
     process = None
     with service_lock(PRIVATE / 'miniapp.lock'):
-        server = make_server(('127.0.0.1', PORT), PRIVATE / 'intake.sqlite3', config['token'], config['owner_id'])
+        server = make_server(('127.0.0.1', PORT), PRIVATE / 'intake.sqlite3', config['token'], config['owner_id'],sergey_id=cfg['SERGEY_USER_ID'])
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         analyst = CodexAnalyst(PRIVATE.parents[1], PRIVATE / 'mini-media', bot, redactor=safe_text)
-        worker = threading.Thread(target=process_jobs, args=(PRIVATE / 'intake.sqlite3', config['owner_id'], analyst, Linear(cfg['LINEAR_API_KEY'],cfg['LABEL_IDS']), stopped),daemon=True)
+        worker = threading.Thread(target=process_jobs, args=(PRIVATE / 'intake.sqlite3', (config['owner_id'],cfg['SERGEY_USER_ID']), analyst, Linear(cfg['LINEAR_API_KEY'],cfg['LABEL_IDS']), stopped),daemon=True)
         worker.start()
+        threading.Thread(target=sync_sergey_menu,args=(bot,cfg['SERGEY_USER_ID'],stopped),daemon=True).start()
 
         def stop(signum, frame):
             stopped.set()

@@ -49,7 +49,7 @@ def published_version():
         raise Rejected(503, 'Не удалось проверить текущий релиз. Повторите проверку.', release_unavailable=True) from None
 
 
-def authorize(init_data, token, owner_id, *, now=None):
+def authorize(init_data, token, owner_id, *, now=None, sergey_id=None):
     now = time.time() if now is None else now
     if not init_data or len(init_data) > 16384:
         raise Rejected(401, 'Откройте приложение через «Меню» в Telegram.')
@@ -72,15 +72,16 @@ def authorize(init_data, token, owner_id, *, now=None):
             raise ValueError
     except (ValueError, KeyError, TypeError):
         raise Rejected(401, 'Вход устарел. Закройте приложение и откройте «Меню» снова.') from None
-    if type(user.get('id')) is not int or user['id'] != owner_id:
-        raise Rejected(403, 'Доступ к пилоту только у владельца.')
+    if type(user.get('id')) is not int or user['id'] not in (owner_id,sergey_id):
+        raise Rejected(403, 'Для этого аккаунта доступ закрыт.')
+    return user['id']
 
 
 def build_id():
     return subprocess.check_output(['git', '-C', str(ASSETS.parents[1]), 'rev-parse', 'HEAD'], text=True).strip()
 
 
-def make_server(address, state_path, token, owner_id, *, qa_key=None, release_reader=None):
+def make_server(address, state_path, token, owner_id, *, qa_key=None, release_reader=None, sergey_id=None):
     if qa_key and (address[0]!='127.0.0.1' or not state_path.name.startswith('temp-')):
         raise ValueError('QA requires a separate temporary database')
     identity = build_id()
@@ -119,8 +120,7 @@ def make_server(address, state_path, token, owner_id, *, qa_key=None, release_re
         def api(self):
             auth = self.headers.get('Authorization', '')
             qa = qa_key and self.client_address[0] == '127.0.0.1' and hmac.compare_digest(auth, 'QA ' + qa_key)
-            if not qa:
-                authorize(auth.removeprefix('Telegram '), token, owner_id)
+            user = owner_id if qa else authorize(auth.removeprefix('Telegram '), token, owner_id,sergey_id=sergey_id)
             if self.command == 'GET' and urlsplit(self.path).path == '/api/release':
                 return {'release_version': release_reader()}
             store = Store(state_path, read_only=self.command=="GET")
@@ -136,8 +136,8 @@ def make_server(address, state_path, token, owner_id, *, qa_key=None, release_re
                             raise ValueError
                     except (ValueError, TypeError):
                         raise Rejected(400, 'Некорректный запрос.') from None
-                    return mutate(store, owner_id, payload, release_reader=release_reader)
-                return snapshot(store, owner_id)
+                    return mutate(store, user, payload, release_reader=release_reader)
+                return snapshot(store, user)
 
         def do_GET(self):
             try:

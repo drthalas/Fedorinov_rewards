@@ -13,13 +13,15 @@ import urllib.request
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--worktree',type=Path,required=True);p.add_argument('--plan',type=Path,required=True);p.add_argument('--node-module',required=True);p.add_argument('--dependency-dir',default='');a=p.parse_args();plan=json.loads(a.plan.read_text());work=a.worktree.resolve()
+    p=argparse.ArgumentParser();p.add_argument('--tier',default='T2');p.add_argument('--worktree',type=Path,required=True);p.add_argument('--plan',type=Path,required=True);p.add_argument('--node-module',required=True);p.add_argument('--dependency-dir',default='');a=p.parse_args();plan=json.loads(a.plan.read_text());work=a.worktree.resolve()
     if a.dependency_dir:sys.path.insert(0,a.dependency_dir)
     with tempfile.TemporaryDirectory(prefix='owner-preview-focus-') as temp:
         root=Path(temp);env={k:v for k,v in os.environ.items() if not any(x in k.upper() for x in ['TOKEN','API_KEY','TELEGRAM','LINEAR','SERGEY_','REWARDS_','UPDATE_'])}
         env.update(REWARDS_DATA_DIR=str(root),REWARDS_DB_PATH=str(root/'database.sqlite'),APP_INSTALL_DIR=str(root),APP_RUNTIME_DIR=str(root/'runtime'),UPDATE_CHECK_ENABLED='false',WRITE_MODE='true',READ_ONLY='false',HTTP_PROXY='http://127.0.0.1:9',HTTPS_PROXY='http://127.0.0.1:9',NO_PROXY='127.0.0.1,localhost')
         if a.dependency_dir:env['PYTHONPATH']=a.dependency_dir
         for test in plan['tests']:subprocess.run([sys.executable,'-m','unittest',test,'-q'],cwd=work,env=env,check=True,timeout=60)
+        if a.tier in ('T3','T4'):
+            subprocess.run([sys.executable,'-m','unittest','discover','-s','tests','-q'],cwd=work,env=env,check=True,timeout=900)
         if not plan['browser_path']:return
         route=plan['browser_path']
         if not route.startswith('/') or route.startswith('//') or any(x in route.lower() for x in ['updat','enrichment','import','delete','recovery']):raise RuntimeError('unsafe_browser_route')
@@ -55,9 +57,16 @@ try {const context=await browser.newContext();await context.route('**/*',r=>new 
 const response=await page.goto(origin+plan.browser_path);if(!response||response.status()>=400)throw Error('Browser route failed');
 for(const step of plan.browser_actions){if(!['link','button','textbox','searchbox'].includes(step.role))throw Error('Invalid role');const target=page.getByRole(step.role,{name:step.name,exact:true});
 if(step.action==='fill'){await target.fill(step.value);}else if(step.action==='click'){const href=await target.getAttribute('href');if(href&&new URL(href,origin).origin!==origin)throw Error('External navigation forbidden');await target.click();}else throw Error('Invalid action');}
-if(plan.expect_text)await page.getByText(plan.expect_text,{exact:false}).first().waitFor({state:'visible',timeout:10000});console.log('Focused TEMP browser PASS');}
+async function verify(){
+ if(plan.expect_text)await page.getByText(plan.expect_text,{exact:false}).first().waitFor({state:'visible',timeout:10000});
+ if(plan.absent_text && await page.getByText(plan.absent_text,{exact:true}).count())throw Error('Removed element still present');
+ if(process.argv[5]==='ALE-551' && await page.locator('dt').filter({hasText:/^commit$/i}).count())throw Error('Commit still present');
+}
+await verify();
+if(!plan.browser_actions.length){await page.reload();await verify();}
+console.log('Focused TEMP browser PASS');}
 finally {await browser.close();}})().catch(e=>{console.error(e.name);process.exitCode=1;});''')
-            subprocess.run(['node',str(node),a.node_module,str(a.plan),f'http://127.0.0.1:{port}'],cwd=work,env=env,check=True,timeout=70)
+            subprocess.run(['node',str(node),a.node_module,str(a.plan),f'http://127.0.0.1:{port}',work.parent.name],cwd=work,env=env,check=True,timeout=70)
         finally:
             server.terminate()
             try:server.wait(timeout=5)

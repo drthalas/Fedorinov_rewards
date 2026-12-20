@@ -1,4 +1,8 @@
 """Owner corrections to the active Railway pilot, reconciled by issue and revision."""
+try:
+    from . import sergey_policy as policy
+except ImportError:
+    import sergey_policy as policy
 import json
 from pathlib import Path
 import subprocess
@@ -20,11 +24,11 @@ def binding(s,user,key):
     r=row(s,key)
     if (not r or r['user_id']!=user or not confirmed_mini(s,r)
             or s.meta('mini_railway_only')!='1' or s.meta('owner_preview_only')!='1'
-            or str(user)!=s.meta('owner_preview_owner') or r['stage'] not in ('accepted','review')):
+            or not policy.role(s,user) or r['stage'] not in ('accepted','review')):
         return None
     b=json.loads(r['body'])
     base=json.loads(s.meta('owner_preview_base','{}'))
-    if (b['mode']!=s.meta('owner_preview_mode') or b.get('tier') not in ('T1','T2')
+    if (b['mode']!=s.meta('owner_preview_mode') or b.get('tier') not in policy.TIERS
             or not b.get('review_token') or b.get('verified_revision')!=r['revision']
             or not b.get('deployed_head') or b['deployed_head']!=b.get('source_head')
             or b['deployed_head']!=base.get('current_head') or not b.get('deployment_id')
@@ -72,13 +76,13 @@ def sync(s,linear,item,p,allow_write):
     r=row(s,key)
     if (not r or r['stage']!='revision_sync' or not confirmed_mini(s,r)
             or s.meta('mini_railway_only')!='1' or s.meta('owner_preview_only')!='1'
-            or r['user_id']!=int(s.meta('owner_preview_owner')) or r['issue_id']!=p['id']
+            or not policy.role(s,r['user_id']) or r['issue_id']!=p['id']
             or r['revision']+1!=p['preview_revision'] or p['previous_hash']!=r['contract_hash']):
         raise DeliveryBlocked('feedback_binding_changed')
     old=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(key,r['user_id'])).fetchone()[0])
     new=p['updated_draft']
     target=dict(r,revision=p['preview_revision'],contract_revision=p['contract_revision'],contract_hash=contract_hash(p['description']))
-    if contract(new)['description']!=p['description'] or new['tier'] not in ('T1','T2') or new.get('test_only'):
+    if contract(new)['description']!=p['description'] or new['tier'] not in policy.TIERS or new.get('test_only'):
         raise DeliveryBlocked('feedback_content_changed')
     review=p['review_state']
     if (new['feedback_binding']['head']!=json.loads(r['body'])['deployed_head']

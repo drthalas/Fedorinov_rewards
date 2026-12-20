@@ -313,7 +313,7 @@ class MiniTests(unittest.TestCase):
         self.restart()
         while dispatch_one(self.s,Bot(),self):pass
         self.assertEqual(len(issues),4)
-        self.assertEqual([flow.row(self.s,k)['stage'] for k in keys],['queued','queued','needs_owner','needs_owner'])
+        self.assertEqual([flow.row(self.s,k)['stage'] for k in keys],['queued']*4)
         w=PreviewWorker.__new__(PreviewWorker)
         w.owner='worker'
         w.next_poll=0
@@ -353,6 +353,14 @@ class MiniTests(unittest.TestCase):
         self.assertEqual(second['stage'],'review')
         self.assertEqual(json.loads(second['body'])['base_head'],json.loads(first['body'])['deployed_head'])
         self.assertEqual(len(adapters),2)
+        for index in (1,2):
+            self.send('home')
+            self.send('list')
+            self.send('task:ALE-'+str(900+index))
+            with patch.object(flow,'live_build',return_value=True):self.send('accept')
+            for _ in range(6):w.tick()
+            self.assertEqual(flow.row(self.s,keys[index+1])['stage'],'review')
+        self.assertEqual(len(adapters),4)
         for a in adapters.values():self.assertEqual(a.calls,['implement','deploy','verify'])
         self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM preview_queue WHERE active=1").fetchone()[0],1)
         self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM outbox WHERE kind='linear'").fetchone()[0],4)
@@ -368,3 +376,75 @@ class MiniTests(unittest.TestCase):
             check_plan(plan,{path:after.replace('if active','if other')},{path:before},'T1')
         with self.assertRaises(DeliveryBlocked):
             check_plan(dict(plan,browser_path='//example.org'),{path:after},{path:before},'T2')
+
+    def test_sergey_pause_is_durable_scoped_and_invalidates_old_confirmation(self):
+        from scripts import sergey_policy as policy
+        self.s.set_meta('identity',json.dumps([900,11,22]))
+        def sergey(cmd,**extra):
+            data=dict(id=str(uuid.uuid4()),version=flow.snapshot(self.s,11)['version'],command=cmd,**extra)
+            return flow.mutate(self.s,11,data,release_reader=lambda:'2.0.40')
+        self.assertFalse(policy.accepting(self.s))
+        with self.assertRaises(flow.Invalid):sergey('new')
+        with self.assertRaises(flow.Invalid):sergey('manage')
+        self.send('manage')
+        self.send('resume_intake')
+        sergey('new')
+        st=flow.load(self.s,11)
+        d=flow.draft(st)
+        d.update(tier='T3',phase='ready',sources=[dict(text='Перенести между экранами',action='a')],
+                 analysis=dict(title='Новая задача',screen='Поиск',actual='Нет',expected='Есть',scope=['Изменение'],frozen=['Данные'],acceptance=['Проверить'],image_observations=[]))
+        flow.save(self.s,11,st)
+        version=flow.snapshot(self.s,11)['version']
+        self.send('pause_intake')
+        self.restart()
+        self.assertFalse(policy.accepting(self.s))
+        with self.assertRaises(flow.Invalid):sergey('confirm',release_version='2.0.40')
+        self.assertFalse(self.s.db.execute("SELECT 1 FROM outbox WHERE kind='linear'").fetchone())
+        self.assertEqual(flow.snapshot(self.s,11)['phase'],'ready')
+        self.assertEqual(flow.snapshot(self.s,22)['view'],['manage'])
+        self.send('resume_intake')
+        with self.assertRaises(flow.Invalid):flow.mutate(self.s,11,dict(command='confirm',version=version,id=str(uuid.uuid4())),release_reader=lambda:'2.0.40')
+        sergey('confirm',release_version='2.0.40')
+        item=self.s.db.execute("SELECT * FROM outbox WHERE kind='linear'").fetchone()
+        payload=json.loads(item['payload'])
+        self.assertIn('Сергей',payload['description'])
+        self.assertNotIn('Александр (Owner)',payload['description'])
+        self.send('pause_intake')
+        result=dict(id=payload['id'],identifier='ALE-900',url='https://linear.app/drthalas/issue/ALE-900/test')
+        complete_linear(self.s,item,result)
+        self.s.db.execute("UPDATE outbox SET status='sent',result=?",(json.dumps(result),))
+        self.assertEqual(flow.row(self.s,d['id'])['stage'],'queued')
+        self.assertFalse(flow.task_info(self.s,22))
+        self.assertEqual(len(flow.task_info(self.s,11)),1)
+        self.send('home')
+        self.ready()
+        self.send('confirm')
+        self.assertEqual(self.s.db.execute("SELECT count(*) FROM outbox WHERE kind='linear'").fetchone()[0],2)
+
+    def test_sergey_notification_and_no_replay(self):
+        self.s.set_meta('identity',json.dumps([900,11,22]))
+        intake=Intake(self.s,11,22)
+        for actor in (11,11,33):
+            intake.process(dict(update_id=actor,message=dict(message_id=5,chat=dict(type='private',id=actor),text='/new',**{'from':dict(id=actor)})))
+        notices=self.s.db.execute("SELECT payload FROM outbox WHERE kind='telegram'").fetchall()
+        self.assertEqual(len(notices),1)
+        self.assertIn('временно приостановлена',json.loads(notices[0][0])['text'])
+
+    def test_roles_and_gates(self):
+        from scripts.sergey_policy import release_decision
+        for customer in ['sergey','owner']:
+            for tier in ['T1','T2','T3','T4']:
+                minor=tier in ['T1','T2']
+                self.assertTrue(release_decision(tier,customer,customer if minor else 'owner','candidate',accepted=True))
+                for actor in ['owner','sergey','codex']:
+                    self.assertFalse(release_decision(tier,customer,actor,'production',accepted=True,authorized=True))
+                    self.assertEqual(release_decision(tier,customer,actor,'production',accepted=True,authorized=True,physical_pass=True),
+                                     actor==('codex' if minor else 'owner'))
+
+    def test_classification_by_changed_object(self):
+        for text,tier in [('Удалить целиком область «commit unknown»','T2'),('Заменить подпись «Удалить» на «Убрать»','T1'),
+                          ('Удалить запись о награде','T4'),('Удалить блок и удалить фотографии','T4'),
+                          ('Сохранить выбор между вкладками','T3'),('Переименовать заголовок','T1'),
+                          ('Убрать кнопку удаления','T2'),('Изменить схему данных','T4')]:
+            with self.subTest(text=text):
+                self.assertEqual(classify(dict(request=text,mini=True,answers=dict(expected=text,surface='локальный интерфейс')))[0],tier)

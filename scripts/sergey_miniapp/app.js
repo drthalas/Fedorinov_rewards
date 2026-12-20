@@ -22,7 +22,7 @@ const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
 let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
-const titles = {root:'Задачи',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+const titles = {manage:'Управление разработкой',root:'Задачи',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -218,6 +218,7 @@ function taskPanel(task) {
   const head = el('div', undefined, 'task-header');
   head.append(el('span', task.number, 'task-number'), el('span', task.tier, 'tier'));
   panel.append(head, el('h1', task.title), status(task));
+  if (task.tier_reason) field(panel,'Сложность',task.tier_reason);
   if (task.base_release) field(panel, 'Релиз при создании', task.base_release);
   if (['review','accepted'].includes(task.stage) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
@@ -365,7 +366,8 @@ function render() {
     const root = el('section', undefined, 'home');
     for (const [title, subtitle, symbol, command, variant] of [
       ['Создать задачу', 'Расскажите голосом или текстом', '+', 'new', 'primary'],
-      ['Мои задачи', 'Статусы, проверка и выпуск', '≡', 'list', ''],
+      ['Мои задачи', 'Статусы и проверка', '≡', 'list', ''],
+      ...(state.owner ? [['Управление разработкой', state.admission ? 'Приём задач Сергея открыт' : 'Приём задач Сергея на паузе', '⚙', 'manage', '']] : []),
     ]) {
       const button = el('button', undefined, 'home-action ' + variant);
       const copy = el('div');
@@ -381,6 +383,7 @@ function render() {
   };
       root.append(button);
     }
+    if (!state.owner && !state.admission) root.prepend(el('p',state.text,'panel'));
     screen.append(root);
   } else if (name === 'list') {
     screen.append(el('h1', 'Мои задачи'));
@@ -440,6 +443,8 @@ function render() {
     } else if (name === 'created') {
       panel.append(el('p', state.task.number, 'eyebrow'), el('h1', 'Задача создана'),
                    el('p', state.task.title), status(state.task));
+    } else if(name==='manage'){
+      panel.append(el('h1',state.admission?'Приём открыт':'Приём на паузе'),el('p',state.text,'muted'));
     } else panel.append(el('div', state.text, 'body-copy'));
     if(state.transcript && state.phase!=='ready')field(panel,'Расшифровка',state.transcript);
     screen.append(panel);
