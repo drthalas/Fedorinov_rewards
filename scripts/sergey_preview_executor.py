@@ -20,20 +20,25 @@ try:
     from .sergey_delivery import DeliveryBlocked,ROOT
     from .sergey_intake import safe_text
     from .sergey_policy import TIER_GUIDE
-    from .sergey_preview_checks import BIO_PAGE,BIO_TEMPLATE,read_only_page
+    from .sergey_preview_checks import BIO_PAGE,BIO_TEMPLATE,ACTIONS,ROLES,validate_route
 except ImportError:
     from sergey_delivery_railway import PreviewAdapter,FINGERPRINT,media_check_mode
     from sergey_delivery import DeliveryBlocked,ROOT
     from sergey_intake import safe_text
     from sergey_policy import TIER_GUIDE
-    from sergey_preview_checks import BIO_PAGE,BIO_TEMPLATE,read_only_page
+    from sergey_preview_checks import BIO_PAGE,BIO_TEMPLATE,ACTIONS,ROLES,validate_route
 
 DENY_PATH=re.compile(r'(^|/)(?:config|db|version|auth|security|updater|recovery|runtime|migration|signing|enrichment|delete|backup)|AGENTS|CODEX_START|LINEAR_PROCESS|RELEASES|CHANGELOG|WINDOWS|RECOVERY|UPDATE_SYSTEM|\.github|sergey_',re.I)
 DANGER=re.compile(r'UPDATE\s+\w+\s+SET|DELETE\s+FROM|INSERT\s+INTO|DROP\s+TABLE|ALTER\s+TABLE|sqlite3|\.unlink\s*\(|rmtree\s*\(|os\.remove|\b(password|secret|signing|csrf|auth|token|subprocess)\b|\b(eval|exec)\s*\(|https?://|WebSocket|XMLHttpRequest|sendBeacon|\bfetch\s*\(',re.I)
 
 
+def maintenance_copy(path):
+    return bool(re.fullmatch(r'backend/app/templates/enrichment_\w+\.html',path))
+
+
 def allowed(path):
     p=Path(path)
+    if maintenance_copy(path):return True
     if p.is_absolute() or '..' in p.parts or DENY_PATH.search(path):return False
     return (path in {'HELP_RU.md','README.md'} or (path.startswith('docs/') and not path.startswith('docs/context/') and p.suffix=='.md')
             or path.startswith('backend/app/templates/') and p.suffix=='.html'
@@ -92,9 +97,51 @@ def proposed_files(work,edits,base_texts=None):
             if not old or text.count(old)!=1:raise DeliveryBlocked('replacement_not_unique')
             result[path]=text.replace(old,new,1)
     diff='\n'.join(''.join(difflib.unified_diff((before[p] or '').splitlines(True),text.splitlines(True),fromfile=p,tofile=p)) for p,text in result.items())
+    if any(maintenance_copy(p) and not copy_only(before[p],text) for p,text in result.items()):
+        raise DeliveryBlocked('protected_or_invalid_product_path')
     changed='\n'.join(line[1:] for line in diff.splitlines() if line[:1] in {'+','-'} and not line.startswith(('+++','---')))
     if DANGER.search(changed):raise DeliveryBlocked('protected_or_network_change_requires_owner')
     return result,diff,diff_tier(before,result)
+
+
+def page_catalog(work):
+    return sorted({route for _,route in registered_views(work)})
+
+
+def registered_views(work):
+    # Parse product declarations without importing application code into the daemon.
+    main=work/'backend/app/main.py'
+    if not main.is_file() or main.is_symlink():return
+    mounts=set()
+    for node in ast.walk(ast.parse(main.read_text())):
+        if (isinstance(node,ast.Call) and ast.unparse(node.func)=='app.include_router'
+                and len(node.args)==1 and not node.keywords):
+            mounts.add(ast.unparse(node.args[0]))
+    for src in (main.parent/'routers').glob('*.py'):
+        if src.stem+'.router' not in mounts or src.is_symlink() or not src.resolve().is_relative_to(work.resolve()):continue
+        code=src.read_text()
+        tree=ast.parse(code)
+        constants={n.targets[0].id:n.value.value for n in tree.body if isinstance(n,ast.Assign)
+                   and len(n.targets)==1 and isinstance(n.targets[0],ast.Name)
+                   and isinstance(n.value,ast.Constant) and isinstance(n.value.value,str)}
+        if not any(isinstance(n,ast.Assign) and ast.unparse(n.targets[0])=='router'
+                   and isinstance(n.value,ast.Call) and ast.unparse(n.value)=='APIRouter()' for n in tree.body):continue
+        for fn in tree.body:
+            if not isinstance(fn,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
+            templates={a.value for n in ast.walk(fn) if isinstance(n,ast.Call)
+                       and ast.unparse(n.func)=='templates.TemplateResponse'
+                       for a in n.args[:2] if isinstance(a,ast.Constant) and isinstance(a.value,str)}
+            for dec in fn.decorator_list:
+                if not isinstance(dec,ast.Call) or ast.unparse(dec.func)!='router.get' or not dec.args:continue
+                arg=dec.args[0]
+                value=arg.value if isinstance(arg,ast.Constant) else constants.get(ast.unparse(arg))
+                if (isinstance(arg,ast.BinOp) and isinstance(arg.op,ast.Add) and isinstance(arg.left,ast.Name)
+                        and arg.left.id in constants and isinstance(arg.right,ast.Constant) and isinstance(arg.right.value,str)):
+                    value=constants[arg.left.id]+arg.right.value
+                if not isinstance(value,str) or not re.fullmatch(r'/(?!/)[\w/{}-]*',value):continue
+                try:validate_route(dict(browser_path=value))
+                except RuntimeError:continue
+                for name in templates or {None}:yield name,value
 
 
 def template_route(work,plan,originals=None):
@@ -105,7 +152,7 @@ def template_route(work,plan,originals=None):
     if path.parent!=Path('backend/app/templates') or path.suffix!='.html':return None
     route=plan.get('browser_path','')
     if (str(path)==BIO_TEMPLATE and route in ('/data-maintenance/enrichment','/biography-enrichment',
-            '/biography_enrichment','/data-maintenance',BIO_PAGE) and read_only_page(dict(plan,browser_path=BIO_PAGE))):
+            '/biography_enrichment','/data-maintenance',BIO_PAGE)):
         # A shared template renders three screens. Only the biographies view
         # has the upload hint. Confirm its location again by clicking the menu.
         template=work/path
@@ -113,40 +160,19 @@ def template_route(work,plan,originals=None):
             source=(originals or {}).get(str(path)) or template.read_text()
             section=source.partition('data-import-preview>')[2].partition('id="bio-manual-dialog"')[0]
             if section and all(e['old'] and e['old'] in section for e in plan['edits']):return BIO_PAGE
-    if route not in ('/'+path.stem,'/'+path.stem.replace('_','-')):return None
-    main=work/'backend/app/main.py'
-    if not main.is_file() or main.is_symlink():return None
-    mounts=set()
-    for node in ast.walk(ast.parse(main.read_text())):
-        if (isinstance(node,ast.Call) and ast.unparse(node.func)=='app.include_router'
-                and len(node.args)==1 and not node.keywords):
-            mounts.add(ast.unparse(node.args[0]))
-    routes=set()
-    for src in (main.parent/'routers').glob('*.py'):
-        if src.stem+'.router' not in mounts or src.is_symlink() or not src.resolve().is_relative_to(work.resolve()):continue
-        code=src.read_text()
-        if path.name not in code:continue
-        tree=ast.parse(code)
-        constants={n.targets[0].id:n.value.value for n in tree.body if isinstance(n,ast.Assign)
-                   and len(n.targets)==1 and isinstance(n.targets[0],ast.Name)
-                   and isinstance(n.value,ast.Constant) and isinstance(n.value.value,str)}
-        if not any(isinstance(n,ast.Assign) and ast.unparse(n.targets[0])=='router'
-                   and isinstance(n.value,ast.Call) and ast.unparse(n.value)=='APIRouter()' for n in tree.body):continue
-        for fn in tree.body:
-            if not isinstance(fn,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
-            if not any(isinstance(n,ast.Call) and ast.unparse(n.func)=='templates.TemplateResponse'
-                       and any(isinstance(a,ast.Constant) and a.value==path.name for a in n.args[:2])
-                       for n in ast.walk(fn)):continue
-            for dec in fn.decorator_list:
-                if not isinstance(dec,ast.Call) or ast.unparse(dec.func)!='router.get' or not dec.args:continue
-                arg=dec.args[0]
-                value=arg.value if isinstance(arg,ast.Constant) else constants.get(ast.unparse(arg))
-                if not isinstance(value,str) or not re.fullmatch(r'/(?!/)[\w/-]*',value):return None
-                routes.add(value)
+    views=list(registered_views(work))
+    if route not in ('/'+path.stem,'/'+path.stem.replace('_','-')):
+        # A guessed path can be repaired only for a static, single-view template.
+        # Never change registered routes, tabs, actions or the expected result.
+        if not re.fullmatch(r'/(?!/)[\w/-]+',route) or route in {u for _,u in views}:return None
+        try:validate_route(plan)
+        except RuntimeError:return None
+        source=(originals or {}).get(str(path))
+        if not source or not all(e.get('old') and e['old'] in source for e in plan['edits']):return None
+    routes={url for name,url in views if name==path.name}
     if len(routes)!=1:return None
     result=routes.pop()
-    if any(x in result.lower() for x in ('updat','enrichment','import','delete','recovery')):return None
-    return result
+    return None if '{' in result else result
 
 
 def resolve_plan(work,plan_file,plan,originals=None):
@@ -170,8 +196,8 @@ def check_plan(plan,files,originals,tier):
     if tier=='T1' and diff_tier(originals,files)!='T1':
         raise DeliveryBlocked('actual_diff_requires_owner_decision')
     route=plan['browser_path']
-    web=any(not path.endswith('.md') for path in files)
-    if web and (not route or not plan['expect_text'].strip()):
+    web=any(path.endswith(('.html','.js','.css')) for path in files)
+    if (web and not route) or (route and not plan['expect_text'].strip()):
         raise DeliveryBlocked('browser_check_required')
     if route:
         parsed=urllib.parse.urlsplit(route)
@@ -263,10 +289,10 @@ class DynamicPreviewAdapter(PreviewAdapter):
                 if not start<=end or end-start>250:raise DeliveryBlocked('selection_range_invalid')
                 snippets.append({'path':part['path'],'start':start,'text':'\n'.join(lines[start-1:end])})
             edit=obj({'path':{'type':'string'},'old':{'type':'string'},'new':{'type':'string'}})
-            action=obj({'role':{'type':'string','enum':['link','button','textbox','searchbox']},'name':{'type':'string'},'action':{'type':'string','enum':['click','fill']},'value':{'type':'string'}})
-            schema=obj({'edits':{'type':'array','minItems':1,'maxItems':12,'items':edit},'tier':{'type':'string','enum':['T1','T2','T3','T4']},'reason':{'type':'string'},'tests':{'type':'array','maxItems':3,'items':{'type':'string'}},'browser_path':{'type':'string'},'browser_actions':{'type':'array','maxItems':8,'items':action},'expect_text':{'type':'string'},'absent_text':{'type':'string'}})
+            action=obj({'role':{'type':'string','enum':sorted(ROLES)},'name':{'type':'string'},'action':{'type':'string','enum':sorted(ACTIONS)},'value':{'type':'string'}})
+            schema=obj({'edits':{'type':'array','minItems':1,'maxItems':12,'items':edit},'tier':{'type':'string','enum':['T1','T2','T3','T4']},'reason':{'type':'string'},'tests':{'type':'array','maxItems':3,'items':{'type':'string'}},'browser_path':{'type':'string'},'browser_actions':{'type':'array','maxItems':16,'items':action},'expect_text':{'type':'string'},'absent_text':{'type':'string'}})
             bug_checks=('Use the reported reproduction steps to check the fix. For interactive bugs include relevant browser actions. Verify the expected result and absence of the reported symptom. ' if p['description'].startswith('## Баг') else '')
-            plan=self.model(bug_checks+'Read-only delivery planner. For removal select only the exact target. Never remove unrelated markup or logic from the same line. For standalone static help text remove just its plain <p>...</p> if applicable. Use empty replacement and an existing adjacent visible text for expect_text, plus the removed visible label in absent_text. Otherwise absent_text is empty. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: Use this risk policy: '+TIER_GUIDE+' T3/T4 require relevant regression tests and cross-flow browser actions. Protected side effects are forbidden. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply the exact final browser route (О программе is /legacy?tab=about), concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets,'available_tests':['tests.'+x.stem for x in (work/'tests').glob('test_*.py') if not re.search(r'updat|recover|release|packag|windows|daily|sergey',x.name,re.I)] if p['tier'] in ('T3','T4') else []},ensure_ascii=False),schema,plan_file)
+            plan=self.model(bug_checks+'Read-only delivery planner. For removal select only the exact target. Never remove unrelated markup or logic from the same line. For standalone static help text remove just its plain <p>...</p> if applicable. Use empty replacement and an existing adjacent visible text for expect_text, plus the removed visible label in absent_text. Otherwise absent_text is empty. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: Use this risk policy: '+TIER_GUIDE+' For higher risk changes, select relevant tests and cover the affected flow, including any needed browser actions. Protected side effects are forbidden. Choose existing focused test modules only. For web changes supply the exact final browser route (О программе is /legacy?tab=about), concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. Browser runs on isolated TEMP with synthetic persons 1 and 2, award 4, writable disposable SQLite/media. Actions can click, fill, check, uncheck, select by label, upload only synthetic persons.xlsx or portrait.jpg by file label. Never use real data, external services, system folders or update installation. Use a known product page from the route catalogue. Never invent a route from a filename. For removals, absent_text is the removed sentence and expect_text must be a surviving visible anchor.\n'+json.dumps({'task':p['description'],'routes':page_catalog(work),'snippets':snippets,'available_tests':['tests.'+x.stem for x in (work/'tests').glob('test_*.py') if re.fullmatch(r'test_\w+\.py',x.name)]},ensure_ascii=False),schema,plan_file)
         else:plan=json.loads(plan_file.read_text())
         head=self.git(work,'rev-parse','HEAD')
         if head!=base and not self.git(work,'status','--porcelain') and not self.state.operation(job['id'],'focused'):
@@ -291,8 +317,9 @@ class DynamicPreviewAdapter(PreviewAdapter):
         if self.intake.meta('mini_railway_only')=='1':
             check_plan(plan,expected,base_texts,p['tier'])
             plan=resolve_plan(work,plan_file,plan,base_texts)
-            if read_only_page(plan) and (p['tier']!='T1' or actual_tier!='T1'):
-                raise DeliveryBlocked('unsafe_browser_route')
+            try:
+                if plan['browser_path']:validate_route(plan)
+            except RuntimeError as error:raise DeliveryBlocked(str(error)) from None
         if head==base:
             prior=self.git(work,'diff',self.config['accepted_base_head'],base)
             schema={'type':'object','additionalProperties':False,'properties':{'tier':{'type':'string','enum':['T1','T2','T3','T4']},'within_task':{'type':'boolean'},'protected':{'type':'boolean'},'reason':{'type':'string'}},'required':['tier','within_task','protected','reason']}
@@ -300,8 +327,8 @@ class DynamicPreviewAdapter(PreviewAdapter):
             if review['protected'] or not review['within_task']:raise DeliveryBlocked('actual_diff_requires_owner_decision')
             code_risk=max(review['tier'],plan['tier'],actual_tier)
             level=max(p['tier'],code_risk)
-            if level in ('T3','T4') and (not plan['tests'] or (plan['browser_path'] and not plan['browser_actions'])):
-                raise DeliveryBlocked('cross_flow_checks_missing')
+            # Full regression discovery is mandatory for T3/T4, including pure backend changes.
+            # A static page can be verified by navigation and reload without invented actions.
             for path,content in expected.items():
                 target=work/path;current=target.read_text() if target.exists() else None
                 if current not in {base_texts[path],content}:raise DeliveryBlocked('preview_partial_edit_conflict')
@@ -309,8 +336,8 @@ class DynamicPreviewAdapter(PreviewAdapter):
             changed=self.git(work,'diff','--name-only',base).splitlines();untracked=self.git(work,'ls-files','--others','--exclude-standard').splitlines()
             if set(changed+untracked)!=set(expected):raise DeliveryBlocked('actual_diff_files_changed')
             self.git(work,'diff','--check')
-            self.focused(work,plan,expected,level)
-            self.state.operation(job['id'],'focused','done',{'tier':level,'code_risk':code_risk,'files':{p:hashlib.sha256(t.encode()).hexdigest() for p,t in expected.items()}})
+            evidence=self.focused(work,plan,expected,level)
+            self.state.operation(job['id'],'focused','done',{'checks':evidence,'tier':level,'code_risk':code_risk,'files':{p:hashlib.sha256(t.encode()).hexdigest() for p,t in expected.items()}})
             self.guard(job);self.git(work,'add','--',*expected);self.git(work,'commit','-m',f"{'fix' if p['description'].startswith('## Баг') else 'feat'}({p['issue_id']}): Railway preview r{revision}")
             head=self.git(work,'rev-parse','HEAD')
         elif self.git(work,'rev-parse','HEAD^')!=base:raise DeliveryBlocked('preview_commit_ancestry_changed')
@@ -327,6 +354,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
         preview_path=plan['browser_path'] or ('/static/owner-preview-docs/'+urllib.parse.quote(docs[0],safe='/')+'.txt' if docs else '/legacy?tab=about')
         checked=self.state.operation(job['id'],'focused')['body']
         result={'source_head':head,'worktree':str(work),'url':self.config['origin'],'preview_path':preview_path,'actual_tier':checked.get('code_risk',checked.get('tier',plan['tier'])),'focused':'static + selected TEMP checks + browser where applicable'}
+        result['preview_baseline_failures']=checked.get('checks',{}).get('baseline_failures',0)
         self.state.operation(job['id'],'implementation','sent',result);return result
 
     def focused(self,work,plan,files,level):
@@ -337,10 +365,13 @@ class DynamicPreviewAdapter(PreviewAdapter):
             elif path.endswith('.js'):self.command(['node','--check',str(work/path)])
             elif path.endswith('.css') and text.count('{')!=text.count('}'):raise DeliveryBlocked('css_braces_invalid')
         for test in plan['tests']:
-            if not re.fullmatch(r'tests\.test_[a-zA-Z0-9_]+',test) or re.search(r'updat|recover|release|packag|windows|daily|sergey',test,re.I):raise DeliveryBlocked('focused_test_outside_scope')
+            if not re.fullmatch(r'tests\.test_[a-zA-Z0-9_]+',test):raise DeliveryBlocked('focused_test_outside_scope')
             if not (work/(test.replace('.','/')+'.py')).is_file():raise DeliveryBlocked('focused_test_missing')
-        if any(not p.endswith('.md') for p in files) and not plan['browser_path']:raise DeliveryBlocked('browser_check_required')
-        self.command([python,str(ROOT/'scripts/sergey_preview_checks.py'),'--worktree',str(work),'--tier',level,'--plan',str(self.folder/f"plan-r{self.pilot['revision']}.json"),'--node-module',self.config['playwright_module'],'--dependency-dir',self.config.get('dependency_dir','')],timeout=1200 if level in ('T3','T4') else 180)
+        if any(p.endswith(('.html','.js','.css')) for p in files) and not plan['browser_path']:raise DeliveryBlocked('browser_check_required')
+        if not plan['browser_path'] and not plan['tests'] and any(p.endswith('.py') for p in files):
+            raise DeliveryBlocked('focused_test_missing')
+        output=self.command([python,str(ROOT/'scripts/sergey_preview_checks.py'),'--worktree',str(work),'--tier',level,'--base',self.pilot['base_head'],'--plan',str(self.folder/f"plan-r{self.pilot['revision']}.json"),'--node-module',self.config['playwright_module'],'--dependency-dir',self.config.get('dependency_dir','')],timeout=2300 if level in ('T3','T4') else 750)
+        return json.loads(output)
 
     def package(self,job,body):
         staging=super().package(job,body)

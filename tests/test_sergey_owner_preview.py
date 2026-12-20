@@ -238,9 +238,9 @@ class QueueTests(unittest.TestCase):
         files,_,tier=proposed_files(work,[{'path':'backend/app/static/view.js','old':'old();','new':'render();'}]);self.assertEqual(tier,'T2')
         with self.assertRaises(DeliveryBlocked):proposed_files(work,[{'path':'backend/app/static/view.js','old':'old();','new':'UPDATE person SET fio=1'}])
 
-    def test_enrichment_copy_follows_menu_and_disallows_write_flows(self):
+    def test_enrichment_copy_follows_menu_and_supports_all_tiers_on_temp(self):
         from scripts.sergey_preview_executor import resolve_plan,template_route
-        from scripts.sergey_preview_checks import BIO_TEMPLATE,BIO_PAGE,validate_route,read_only_page
+        from scripts.sergey_preview_checks import BIO_TEMPLATE,BIO_PAGE,validate_route
         from scripts.sergey_preview import stop_reason
         work=self.root/'source'
         template=work/BIO_TEMPLATE
@@ -254,15 +254,16 @@ class QueueTests(unittest.TestCase):
         dest.write_text(json.dumps(plan))
         fixed=resolve_plan(work,dest,plan,{BIO_TEMPLATE:html})
         self.assertEqual(fixed['browser_path'],BIO_PAGE)
-        self.assertTrue(read_only_page(fixed))
         validate_route(fixed)
         self.assertEqual(resolve_plan(work,dest,fixed),fixed)
         self.assertEqual(json.loads(dest.with_suffix('.original.json').read_text()),plan)
         self.assertIsNone(template_route(work,plan,{BIO_TEMPLATE:old+'<div data-import-preview>другой текст'}))
-        for unsafe in (plan,dict(fixed,tier='T2'),dict(fixed,browser_actions=[dict(action='click')]),
-                       dict(fixed,edits=[]),dict(fixed,browser_path=BIO_PAGE+'/preview'),
-                       dict(fixed,browser_path=BIO_PAGE+'?action=apply'),dict(fixed,browser_path='/updates/apply')):
-            with self.assertRaisesRegex(RuntimeError,'unsafe_browser_route'):validate_route(unsafe)
+        for tier in ('T1','T2','T3','T4'):
+            for path in (BIO_PAGE,BIO_PAGE+'/preview','/persons/import','/persons/2/delete-preflight','/updates/status','/recovery'):
+                validate_route(dict(fixed,tier=tier,browser_path=path))
+        for path in ('/updates/apply','/legacy/about/workspace/choose','//external','https://example.org','/%2e%2e/apply',
+                     '/%252e%252e/apply','/runtime/stop','/persons/2/open-folder','/%2Foutside'):
+            with self.assertRaisesRegex(RuntimeError,'unsafe_browser_route'):validate_route(dict(fixed,browser_path=path))
         self.assertIn('до открытия страницы',stop_reason('unsafe_browser_route'))
 
     def test_only_read_probes_retry_transient_failure(self):
@@ -309,7 +310,7 @@ def page(request):
         self.assertIsNone(template_route(work,dict(plan,browser_actions=[{}])))
         original=route.read_text()
         for change in (original.replace('@router.get','@router.post'),
-                       original.replace('/data-maintenance/corrections','/updates/check'),
+                       original.replace('/data-maintenance/corrections','/updates/apply'),
                        original.replace('@router.get(BASE)','@router.get(BASE)\n@router.get("/other")'),
                        original.replace('/data-maintenance/corrections','/records/{id}')):
             route.write_text(change)

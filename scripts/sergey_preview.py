@@ -62,13 +62,29 @@ def accepted_message(r,body):
     return r['identifier']+' · '+STAGES['accepted']+'.'
 
 
+def baseline_note(body):
+    count=body.get('preview_baseline_failures',0)
+    return (f' В исходной версии уже не проходило проверок — {count}. Новых сбоев не обнаружено.' if count else '')
+
+
 def ready_message(r):
     return (r['identifier']+' · Готово к проверке на тестовом стенде.\n'
-            'Откройте «Мои задачи», выберите заявку и нажмите «Посмотреть результат».')
+            'Откройте «Мои задачи», выберите заявку и нажмите «Посмотреть результат».'+baseline_note(json.loads(r["body"])))
 
 
 def stop_reason(code):
     if code=='unsafe_browser_route':return 'Проверка остановлена до открытия страницы. Для этого раздела нужен безопасный сценарий проверки.'
+    if code=='unsafe_browser_action':return 'Не удалось составить безопасный сценарий для браузера. Заявка сохранена.'
+    if code=='preview_browser_timeout':return 'После двух попыток браузер не дождался нужного элемента или результата действия.'
+    if code=='preview_removed_text_present':return 'При проверке на странице остался текст, который нужно было убрать.'
+    if code=='preview_regression':return 'После изменения появилась новая ошибка проверки или изменился прежний сбой. Выкладка остановлена.'
+    if code=='preview_suite_changed':return 'Набор выполненных проверок изменился. Нужна сверка с исходной версией.'
+    if code in ('preview_suite_failed','focused_test_missing'):return 'Не удалось подтвердить результат автоматических проверок на временных данных.'
+    if code in ('temp_browser_runtime_failed','temp_runtime_timeout'):return 'Не удалось запустить временную копию программы для проверки.'
+    if code=='preview_checks_timeout':return 'Проверки на временных данных не завершились вовремя. Заявка сохранена.'
+    if code=='preview_database_failed':return 'Временная база не прошла проверку целостности после изменения.'
+    if code in ('preview_isolation_failed','preview_sandbox_unavailable','preview_snapshot_invalid'):
+        return 'Не удалось подтвердить изоляцию тестовой среды. Проверка остановлена.'
     if code=='preview_menu_mismatch':return 'Ссылка из меню ведёт на другую страницу. Нужно сверить адрес проверки.'
     if code=='preview_probe_unavailable':return 'Стенд не отвечает на проверку версии или доступа. Повторная выкладка не требуется.'
     if code=='preview_verification_failed':return 'Не удалось завершить сверку сборки на стенде. Проверим уже загруженную версию.'
@@ -118,6 +134,7 @@ def card(s,d):
     elif r['stage']=='accepted':action='Результат принят на тестовом стенде.'
     elif r['stage']=='needs_owner':action='Требуется проверка защищённых изменений или границ задачи. Автоматический запуск остановлен.'
     elif r['stage']=='blocked':action=stop_reason(b.get('blocker'))
+    if r['stage'] in ('review','accepted'):action+=baseline_note(b)
     links={'railway':b.get('preview_url')};actions=[]
     token=b.get('review_token')
     if r['stage']=='review' and token:
