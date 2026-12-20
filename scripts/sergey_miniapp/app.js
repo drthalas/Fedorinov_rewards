@@ -359,6 +359,19 @@ function releaseStatusLine(release) {
   line.setAttribute('role','status');
   return line;
 }
+function renderAutoArchive(option,entry){
+  const panel=el('section',undefined,'panel archive-option');
+  const toggle=actionButton(entry.label,entry.command,'secondary');
+  toggle.setAttribute('role','switch');
+  toggle.setAttribute('aria-label','Автоархивация Linear');
+  toggle.setAttribute('aria-checked',String(option.enabled));
+  const header=el('div',undefined,'archive-heading');
+  header.append(el('strong','Автоархивация Linear'),toggle);
+  panel.append(header,el('p',option.enabled?'Включена':'Выключена','status '+(option.enabled?'accepted':'')),
+    el('p','После выпуска, если в Linear больше '+option.threshold+' задач вне архива, бот перенесёт в архив до '+option.batch+' самых старых закрытых задач проекта без изменений '+option.days+' дней.','hint'));
+  if(option.info)panel.append(el('p',option.info,'archive-result'));
+  screen.append(panel);
+}
 function renderReleaseActions(){
   for(const entry of state.actions){
     if(['review_bundle','reconcile','list','launch','retry_release','authorize_public','verified_release','report_release'].includes(entry.command)){
@@ -488,21 +501,6 @@ function render() {
     if (!state.owner && !state.admission) root.prepend(el('p',state.text,'panel'));
     screen.append(root);
   } else if (name === 'bundle') {
-    if(state.owner && state.auto_archive){
-      const option=state.auto_archive;
-      const entry=state.actions.find(a=>a.command===(option.enabled?'archive_off':'archive_on'));
-      const panel=el('section',undefined,'panel archive-option');
-      const toggle=actionButton(entry.label,entry.command,'secondary');
-      toggle.setAttribute('role','switch');
-      toggle.setAttribute('aria-label','Автоархивация Linear');
-      toggle.setAttribute('aria-checked',String(option.enabled));
-      const header=el('div',undefined,'archive-heading');
-      header.append(el('strong','Автоархивация Linear'),toggle);
-      panel.append(header,el('p',option.enabled?'Включена':'Выключена','status '+(option.enabled?'accepted':'')),
-        el('p','После выпуска, если в Linear больше '+option.threshold+' задач вне архива, бот перенесёт в архив до '+option.batch+' самых старых закрытых задач проекта без изменений '+option.days+' дней.','hint'));
-      if(option.info)panel.append(el('p',option.info,'archive-result'));
-      screen.append(panel);
-    }
     if(state.text)screen.append(el('p',state.text,'body-copy'));
     for(const release of state.releases){
       const button=el('button',undefined,'task-row release-row');
@@ -645,9 +643,12 @@ function render() {
   if (canInput) screen.append(inputForm());
   if (!['root','list','bundle','release'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
-    state.actions.forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
+    const archiveToggle = name==='manage' && state.owner && state.auto_archive
+      ? state.actions.find(entry=>entry.command===(state.auto_archive.enabled?'archive_off':'archive_on')) : null;
+    state.actions.filter(entry=>entry!==archiveToggle).forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
       index>0 && ['consent','launch'].includes(name) || ['cancel_launch','archive_cancel','details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
     screen.append(actions);
+    if (archiveToggle) renderAutoArchive(state.auto_archive,archiveToggle);
   }
   if (focus && canInput) {
     const field = document.querySelector('textarea');

@@ -289,9 +289,6 @@ def snapshot(s,user):
                                   published=bool(c.get('published')),reviewed=bool(c.get('reviewed')))
                              for k,c in cards.items()]
             actions=[(c['title'],'release:'+k) for k,c in cards.items()]
-            if owner:
-                out['auto_archive']=archive.view(s)
-                actions.append(('Выключить','archive_off') if out['auto_archive']['enabled'] else ('Включить','archive_on'))
             if 'current' not in cards and not s.meta('bundle_release_lock'):
                 text=group_state['text']
                 actions.extend(group_state['commands'])
@@ -345,6 +342,8 @@ def snapshot(s,user):
     elif name=='manage' and owner:
         text=('Сергей может создавать новые задачи.' if opened else 'Приём новых задач Сергея приостановлен.')+' Уже отправленные задачи и ваши заявки продолжают обрабатываться.'
         actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
+        out['auto_archive']=archive.view(s)
+        actions.append(('Выключить','archive_off') if out['auto_archive']['enabled'] else ('Включить','archive_on'))
         for n,i in releases.requests(s).items():
             actions.insert(0,('На согласовании · '+n+' · '+i['title'],'consent:'+n))
     elif name=='list':
@@ -509,7 +508,7 @@ def mutate(s,user,p,*,release_reader):
             raise Invalid(409,'Релиз изменился. Проверьте версию и подтвердите ещё раз.',release_version=latest)
     if cmd=='archive_on':
         initial=snapshot(s,user)
-        require(initial['owner'] and initial['view']==['bundle'] and initial['version']==p.get('version'))
+        require(initial['owner'] and initial['view']==['manage'] and initial['version']==p.get('version'))
         latest=release_reader()
     with s.transaction():
         if request_id and s.meta(receipt):return snapshot(s,user)
@@ -600,7 +599,7 @@ def mutate(s,user,p,*,release_reader):
             if cmd=='bundle':
                 st.update(view=['bundle'],stack=[['root']])
             elif cmd in ('archive_on','archive_off'):
-                require(name=='bundle' and policy.role(s,user)=='owner')
+                require(name=='manage' and policy.role(s,user)=='owner')
                 archive.configure(s,user,cmd=='archive_on',request_id,latest if cmd=='archive_on' else None)
             elif cmd.startswith('consent:'):
                 n=cmd.split(':')[1]

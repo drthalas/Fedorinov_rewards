@@ -54,7 +54,7 @@ class ArchiveTests(unittest.TestCase):
         self.addCleanup(lambda:self.s.db.close())
         fixture(self.s)
         self.api=Api(241)
-        self.send('bundle')
+        self.send('manage')
 
     def send(self,cmd,user=22):
         state=flow.snapshot(self.s,user)
@@ -86,6 +86,7 @@ class ArchiveTests(unittest.TestCase):
 
     def test_owner_only_default_off_and_no_retroactive_work(self):
         self.tick()
+        with self.assertRaises(flow.Invalid):self.send('manage',11)
         self.assertNotIn('auto_archive',self.send('bundle',11))
         with self.assertRaises(flow.Invalid):self.send('archive_on',11)
         self.assertTrue(self.send('archive_on')['auto_archive']['enabled'])
@@ -94,6 +95,22 @@ class ArchiveTests(unittest.TestCase):
         self.tick()
         self.api.preflight.assert_not_called()
         self.assertFalse(self.api.writes)
+
+    def test_archive_only_in_development_settings(self):
+        self.send('back')
+        screen=self.send('bundle')
+        self.assertNotIn('auto_archive',screen)
+        with self.assertRaises(flow.Invalid):self.send('archive_on')
+        self.send('back')
+        settings=self.send('manage')
+        self.assertIn('archive_on',[a['command'] for a in settings['actions']])
+        self.send('archive_on')
+        self.send('back')
+        screen=self.send('bundle')
+        self.assertNotIn('auto_archive',screen)
+        with self.assertRaises(flow.Invalid):self.send('archive_off')
+        self.send('back')
+        self.assertTrue(self.send('manage')['auto_archive']['enabled'])
 
     def test_threshold_eligibility_sort_and_cap_per_version(self):
         self.send('archive_on')
