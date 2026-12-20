@@ -30,12 +30,30 @@ const origin='http://127.0.0.1:8080';
     assert(response && response.ok() && new URL(page.url()).origin===origin);
   }
   let armed=false;
+  let blockedIntent=false;
   await page.route('**/*',route=>{
     const req=route.request(),u=new URL(req.url());
-    const submit=mode==='apply' && armed && req.method()==='POST' && u.pathname==='/updates/apply';
-    const ok=u.origin===origin && (req.method()==='GET'||submit);
-    if(ok && submit)armed=false;
-    return ok?route.continue():route.abort();
+    if(u.origin!==origin)return route.abort();
+    if(req.method()==='GET')return route.continue();
+    if(mode!=='apply'||!armed||req.method()!=='POST'||u.pathname!=='/updates/apply')return route.abort();
+    armed=false;
+    // The browser has actually submitted the form, but no bytes have yet
+    // reached the updater. Persist intent here so UI timeouts remain retryable.
+    step('intent');
+    try{
+      const dir=path.dirname(prepared);
+      const before=JSON.parse(fs.readFileSync(prepared,'utf8'));
+      assert(before.backup && Math.abs(Date.now()/1000-before.at)<180);
+      assert(path.dirname(intent)===dir && /^apply(-recovered)?-intent\.json$/.test(path.basename(intent)));
+      fs.linkSync(prepared,intent);
+      const fd=fs.openSync(dir,'r');
+      try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
+    }catch{
+      blockedIntent=true;
+      return route.abort();
+    }
+    step('submit');
+    return route.continue();
   });
   await visit(origin+'/legacy?tab=about');
   if(mode==='apply'){
@@ -59,22 +77,14 @@ const origin='http://127.0.0.1:8080';
       if(dialog.type()==='confirm' && dialog.message().includes('Установить обновление'))await dialog.accept();
       else await dialog.dismiss();
     });
-    step('intent');
-    const dir=path.dirname(prepared);
-    const before=JSON.parse(fs.readFileSync(prepared,'utf8'));
-    assert(before.backup && Math.abs(Date.now()/1000-before.at)<180);
-    // Exclusive create, durable before dispatch. Existing intent forbids a second click.
-    assert(path.dirname(intent)===dir && /^apply(-recovered)?-intent\.json$/.test(path.basename(intent)));
-    fs.linkSync(prepared,intent);
-    const fd=fs.openSync(dir,'r');
-    try {fs.fsyncSync(fd);} finally {fs.closeSync(fd);}
-    step('submit');
     armed=true;
+    const isApply=r=>r.method()==='POST'&&new URL(r.url()).pathname==='/updates/apply';
     const [response]=await Promise.all([
-      page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname==='/updates/apply'),
+      Promise.race([page.waitForResponse(r=>isApply(r.request())),
+                    page.waitForEvent('requestfailed',{predicate:isApply}).then(()=>null)]),
       button.click({noWaitAfter:true})
     ]);
-    assert(response.ok() && (await response.json()).scheduled);
+    assert(!blockedIntent && !armed && response && response.ok() && (await response.json()).scheduled);
   }else{
     assert.equal(mode,'verify');
     step('version');
