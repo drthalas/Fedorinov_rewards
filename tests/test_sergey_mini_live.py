@@ -6,6 +6,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts import sergey_mini_flow as flow
@@ -172,6 +173,45 @@ class MiniTests(unittest.TestCase):
     def test_tier(self):
         for text,tier in [('Заменить подпись «Режим»','T1'),('Менять цифровую подпись','T4'),('Удалить базу','T4')]:
             self.assertEqual(classify(dict(request=text,mini=True,answers=dict(expected=text,surface='локальный интерфейс')))[0],tier)
+
+    def test_phrase_removal_and_data_removal_are_distinct(self):
+        for request,expected,tier in [
+                ('Удалить указанную фразу из раздела «Исправление данных».','Фраза полностью удалена.','T1'),
+                ('Убрать эту фразу','Фраза не отображается','T1'),
+                ('Удалить предложение «Удалить запись» на вкладке «Данные»','Текст исчез','T1'),
+                ('Эту фразу полностью убрать.','Фраза скрыта','T1'),
+                ('Удалить фразу. Убрать кнопку.','Остальное без изменений','T2'),
+                ('Удалить фразу.','Синхронизировать несколько экранов','T3'),
+                ('Удалить фразу и записи','Текст исчез','T4'),
+                ('Удалить фразу из всех записей','Фраза отсутствует','T4'),
+                ('Удалить фразу.','Удалить фотографии','T4'),
+                ('Удалить фразу из комментария пользователя','Комментарий сохранён','T4')]:
+            with self.subTest(request=request,expected=expected):
+                answers=dict(expected=expected,surface='локальный интерфейс')
+                self.assertEqual(classify(dict(request=request,mini=True,answers=answers))[0],tier)
+
+    def test_pending_summary_rechecks_guard_without_resubmitting(self):
+        self.ready()
+        st=flow.load(self.s,22)
+        d=flow.draft(st)
+        d['analysis'].update(tier='T1',tier_reason='Только текст',scope=['Удалить указанную фразу из раздела «Исправление данных».'],
+                             expected='Фраза полностью удалена.')
+        d.update(tier='T4',answers=dict(surface='локальный интерфейс',expected=d['analysis']['expected']))
+        flow.save(self.s,22,st)
+        with patch('scripts.sergey_mini_flow.classify',return_value=('T4','Данные')):
+            stale=flow.snapshot(self.s,22)
+        self.assertEqual(stale['draft_summary']['tier'],'T4')
+        current=flow.snapshot(self.s,22)
+        self.assertEqual(current['draft_summary']['tier'],'T1')
+        self.assertEqual(stale['draft_key'],current['draft_key'])
+        with self.assertRaises(flow.Invalid):self.send('confirm',version=stale['version'])
+        self.assertEqual(self.s.db.execute('SELECT count(*) FROM outbox').fetchone()[0],0)
+        self.send('confirm')
+        payload=json.loads(self.s.db.execute("SELECT payload FROM outbox WHERE kind='linear'").fetchone()[0])
+        self.assertEqual(payload['tier'],'T1')
+        d['analysis']['tier']='T4'
+        flow.classify_analysis(d)
+        self.assertEqual(d['tier'],'T4')
 
     def test_silence_then_text_preserves_source_and_recovers(self):
         class Engine:

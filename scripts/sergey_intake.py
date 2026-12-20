@@ -70,7 +70,7 @@ def classify(draft: dict) -> tuple[str, str]:
     """Conservative proposal, never an execution authorization."""
     text = " ".join([draft["request"], *draft["answers"].values()]).lower()
     if draft.get("mini"):
-        return policy.risk(draft['request']+' '+draft['answers']['expected'],draft['answers'].get('surface',''))
+        return policy.risk(draft['request']+'; '+draft['answers']['expected'],draft['answers'].get('surface',''))
     if re.search(r"updat|recover|packag|migrat|schema|signing|auth|secret|windows|"
                  r"обновлен|обновить|восстанов|упаков|миграц|схем|удален|удалить|"
                  r"удалён|подпис|авторизац|секрет|парол|токен|sqlite|баз[ауые]|медиа", text):

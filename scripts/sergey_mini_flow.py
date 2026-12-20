@@ -39,8 +39,23 @@ def require(ok, message='Экран изменился. Проверьте ак�
 def load(s, user):
     require(s.meta('owner_preview_only')=='1' and policy.role(s,user) is not None
             and s.meta('mini_railway_only')=='1' and s.meta('owner_preview_mode'))
-    return json.loads(s.meta('mini:'+str(user),'null')) or {
+    state=json.loads(s.meta('mini:'+str(user),'null')) or {
         'view':['root'], 'drafts':{}, 'current':None, 'seq':0, 'scratch':{}, 'stack':[]}
+    current=draft(state)
+    if (current and current.get('phase')=='ready' and current.get('tier')=='T4'
+            and current.get('analysis',{}).get('tier')=='T1' and current.get('answers')
+            and not current.get('confirmation_update') and not current.get('feedback_for')
+            and not s.db.execute('SELECT 1 FROM outbox WHERE key=?',('linear:'+current['id'],)).fetchone()):
+        # Refresh the guard on unsubmitted summaries only. No write on GET.
+        classify_analysis(current)
+    return state
+
+
+def classify_analysis(d):
+    a=d['analysis']
+    minimum,reason=classify({'request':' '.join(a['scope']),'answers':d['answers'],'mini':True})
+    d['tier']=max(a['tier'],minimum)
+    d['tier_reason']=reason if minimum>a['tier'] else a['tier_reason']
 
 
 def save(s, user, state):
@@ -443,7 +458,7 @@ def snapshot(s,user):
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
     version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
-                                      out.get('auto_archive'),out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
+                                      out.get('draft_summary'),out.get('auto_archive'),out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
                                       saved if name=='list' else None,actions,text,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
@@ -800,9 +815,7 @@ def analyze_next(s,user,engine):
 
         d['answers']={k:a[k] for k in ('screen','actual','expected','surface')}
         d['answers'].update(acceptance=' '.join(a['acceptance']),frozen=' '.join(a['frozen']))
-        minimum,reason=classify({'request':' '.join(a['scope']),'answers':d['answers'],'mini':True})
-        d['tier']=max(a['tier'],minimum)
-        d['tier_reason']=reason if minimum>a['tier'] else a['tier_reason']
+        classify_analysis(d)
         if d.get('feedback_submit') and a['ready']:
             if d['tier'] not in policy.TIERS or d.get('test_only'):
                 d.update(phase='question',choices=[])
