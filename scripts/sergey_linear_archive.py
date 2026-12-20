@@ -1,14 +1,17 @@
 """Owner opt-in. Observe published versions without altering either release pipeline."""
 from datetime import datetime
 import json
+import os
 import re
+import stat
+import tempfile
 import time
 
 try:
-    from .sergey_intake import Store, TEAM_ID, PROJECT_ID, PARENT_ID, OWNER_LINEAR_ID
+    from .sergey_intake import Linear, Store, TEAM_ID, PROJECT_ID, PARENT_ID, OWNER_LINEAR_ID
     from . import sergey_policy as policy
 except ImportError:
-    from sergey_intake import Store, TEAM_ID, PROJECT_ID, PARENT_ID, OWNER_LINEAR_ID
+    from sergey_intake import Linear, Store, TEAM_ID, PROJECT_ID, PARENT_ID, OWNER_LINEAR_ID
     import sergey_policy as policy
 
 SETTING = 'linear_auto_archive'
@@ -23,6 +26,45 @@ LIST = """query($after:String){viewer{id} issues(first:25,includeArchived:false,
  nodes{""" + FIELDS + """} pageInfo{hasNextPage endCursor}}}"""
 ONE = 'query($id:String!){issue(id:$id){' + FIELDS + '}}'
 ARCHIVE = 'mutation($id:String!){issueArchive(id:$id,trash:false){success entity{id archivedAt trashed}}}'
+
+
+def install_archive_key(path,key):
+    """Create a dedicated file only after validation. Never replace another key."""
+    if path.name!='linear-archive.json' or path.is_symlink() or path.exists():
+        raise PermissionError
+    with tempfile.NamedTemporaryFile(mode='w',dir=path.parent,prefix='.archive-') as f:
+        json.dump({'archive_key':key},f)
+        f.flush()
+        os.fsync(f.fileno())
+        ArchiveClient(f.name).preflight()
+        os.link(f.name,path)
+
+
+class ArchiveClient:
+    """Keep the wider Write permission out of intake, delivery and release clients."""
+    def __init__(self,path):
+        self.path=path
+
+    def _client(self):
+        try:
+            with os.fdopen(os.open(self.path,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+                info=os.fstat(f.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+                    raise PermissionError
+                key=json.load(f)['archive_key']
+                if not isinstance(key,str) or not re.fullmatch(r'lin_api_[A-Za-z0-9_-]{20,}',key):
+                    raise PermissionError
+        except (OSError,ValueError,TypeError,KeyError):
+            raise PermissionError('Archive credential unavailable') from None
+        return Linear(key,{})
+
+    def preflight(self):
+        self._client().preflight()
+
+    def call(self,query,variables):
+        if query not in (LIST,ONE,ARCHIVE):
+            raise PermissionError('Not an archive operation')
+        return self._client().call(query,variables)
 
 
 def version(value):

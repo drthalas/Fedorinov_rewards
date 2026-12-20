@@ -1052,7 +1052,7 @@ def install_linear_key(path: Path, token: str):
             temporary.unlink()
 
 
-def serve_linear_key(path: Path):
+def serve_linear_key(path: Path, *, installer=None):
     """One-shot loopback-only secret input. No request logging or external assets."""
     csrf = secrets.token_urlsafe(32)
     done = False
@@ -1085,9 +1085,10 @@ def serve_linear_key(path: Path):
             if self.path != "/" or self.headers.get("Host") != origin.removeprefix("http://"):
                 self.page(404, "<p>Страница недоступна.</p>")
                 return
+            permissions = "Read + Write для автоархивации" if installer else "Read + Create and update issues"
             self.page(200, "<p>Вставьте новый Personal API key в скрытое поле. Ключ проверяется "
                       "через api.linear.app и сохраняется только в локальный файл 0600.</p>"
-                      "<p>Права: Read + Create and update issues, только команда Alex.</p>"
+                      f"<p>{permissions}, только команда Alex.</p>"
                       f"<form method='post' action='/'><input type='hidden' name='csrf' value='{csrf}'>"
                       "<label>Ключ Linear<input name='key' type='password' autocomplete='off' "
                       "spellcheck='false' maxlength='200' required autofocus></label>"
@@ -1108,7 +1109,7 @@ def serve_linear_key(path: Path):
                 if not secrets.compare_digest(fields.get("csrf", [""])[0], csrf):
                     self.page(403, "<p>Запрос отклонён.</p>")
                     return
-                install_linear_key(path, fields.get("key", [""])[0].strip())
+                (installer or install_linear_key)(path, fields.get("key", [""])[0].strip())
             except Exception:
                 self.page(400, "<p>Ключ не сохранён: проверьте формат, права, аккаунт и доступ к проекту. "
                           "Значение и подробности не журналируются. Вернитесь назад для повторного ввода.</p>")

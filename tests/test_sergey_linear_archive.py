@@ -3,7 +3,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from scripts import sergey_linear_archive as ar, sergey_mini_flow as flow
 from scripts.sergey_intake import Store
@@ -63,6 +63,26 @@ class ArchiveTests(unittest.TestCase):
 
     def tick(self,v='2.0.42'):
         ar.tick(self.s,self.api,lambda:v)
+
+    def test_isolated_archive_key_no_fallback_or_other_mutations(self):
+        path=self.path.with_name('linear-archive.json')
+        api=ar.ArchiveClient(path)
+        with self.assertRaises(PermissionError):api.preflight()
+        token='lin_api_'+'dummy'*6
+        with patch.object(ar.Linear,'preflight'),patch.object(ar.Linear,'call') as call:
+            ar.install_archive_key(path,token)
+            self.assertEqual(path.stat().st_mode & 0o777,0o600)
+            self.assertEqual(api._client().token,token)
+            api.call(ar.ARCHIVE,{'id':'synthetic'})
+            with self.assertRaises(PermissionError):api.call('mutation { issueDelete }',{})
+            call.assert_called_once_with(ar.ARCHIVE,{'id':'synthetic'})
+            with self.assertRaises(PermissionError):ar.install_archive_key(path,token)
+            with self.assertRaises(PermissionError):ar.install_archive_key(path.with_name('credentials.json'),token)
+            path.chmod(0o644)
+            with self.assertRaises(PermissionError):api.preflight()
+            link=path.with_name('link.json')
+            link.symlink_to(path)
+            with self.assertRaises(PermissionError):ar.ArchiveClient(link).preflight()
 
     def test_owner_only_default_off_and_no_retroactive_work(self):
         self.tick()
