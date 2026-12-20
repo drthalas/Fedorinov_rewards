@@ -50,7 +50,7 @@ class Adapter(LiveAdapter):
             row=dict(self.worker.intake.db.execute('SELECT * FROM preview_queue WHERE draft_id=?',(item['key'],)).fetchone())
             for revision in range(1,item['revision']+1):
                 proof=self.worker.state.operation(f"owner-preview:{item['key']}:r{revision}",'focused')
-                b.check(proof and proof['status']=='done' and proof['body'].get('tier',item['tier'])<=item['tier'],
+                b.check(proof and proof['status']=='done' and proof['body'].get('code_risk',proof['body'].get('tier',item['tier']))<=item['tier'],
                         'release_risk_changed')
             issue=self.worker.issue(row)
             b.check(issue['state']['id']==self.worker.config['linear_states']['review'],'linear_changed')

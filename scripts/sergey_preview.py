@@ -406,6 +406,10 @@ class PreviewWorker:
         self.intake.set_meta('delivery_status',(active['identifier']+' · '+STAGES[active['stage']] if active else 'Нет активных задач.')+f" В очереди: {counts.get('queued',0)}. Приём Сергея: {'открыт' if policy.accepting(self.intake) else 'на паузе'}.")
         if self.intake.meta('paused')=='1' or self.intake.meta('delivery_paused')=='1':return
         if time.time()<getattr(self,'retry_after',0):return
+        if self.intake.meta('tier_operation'):
+            try:from . import sergey_tiers
+            except ImportError:import sergey_tiers
+            if sergey_tiers.tick(self):return
         if self.intake.meta('telegram_release_enabled'):
             try:from .sergey_release_live import service
             except ImportError:from sergey_release_live import service

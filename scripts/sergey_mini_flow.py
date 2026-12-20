@@ -17,12 +17,14 @@ try:
     from .sergey_preview import row, STAGES
     from .sergey_recheck import binding, live_build
     from .sergey_ui import local_stage
+    from . import sergey_tiers as tiers
 except ImportError:
     from sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS, BUG_LABEL_ID
     from sergey_delivery import contract_hash, DeliveryBlocked
     from sergey_preview import row, STAGES
     from sergey_recheck import binding, live_build
     from sergey_ui import local_stage
+    import sergey_tiers as tiers
 
 
 class Invalid(Exception):
@@ -180,7 +182,9 @@ def task_info(s,user):
         tasks.append(dict(id=d['id'],number=number,kind=d.get('kind','task'),steps=a.get('steps',[]),
             actual=a.get('actual',''),expected=a.get('expected',''),stage=stage,label=label,next=action,published=published,
             title=a.get('title') or (remote or {}).get('title') or d['request'][:110],
-            tier=max(d.get('tier','—'),b.get('actual_tier') or ''),tier_reason=d.get('tier_reason',''),path=a.get('screen',''),change='\n'.join(a.get('scope',[])),
+            tier=d.get('tier','—') if b.get('category_event') else max(d.get('tier','—'),b.get('actual_tier') or ''),
+            tier_reason=(d.get('tier_reason','')+(' Для выпуска по риску кода применяется '+b['actual_tier']+'.'
+                         if b.get('actual_tier','')>d.get('tier','') else '')),path=a.get('screen',''),change='\n'.join(a.get('scope',[])),
             check='\n'.join(a.get('acceptance',[])),frozen='\n'.join(a.get('frozen',[])),
             base_release=d.get('base_release'),revision=r['revision'] if r else d['revision'],
             feedback=d.get('feedback',[]),details=a.get('image_observations',[]),
@@ -362,17 +366,34 @@ def snapshot(s,user):
         actions.append(('Выключить','archive_off') if out['auto_archive']['enabled'] else ('Включить','archive_on'))
         for n,i in releases.requests(s).items():
             actions.insert(0,('На согласовании · '+n+' · '+i['title'],'consent:'+n))
+    elif name=='tier' and owner:
+        item=tiers.options(s,user,v[1])
+        if item and item['stamp']==v[2] and item['editable']:
+            out['tier_item']=item
+            text=item['number']+' · '+item['title']
+            actions=[(level+' · '+label,'set_tier:'+level) for level,label in tiers.TITLES.items() if level!=item['tier']]
+        else:text='Задача изменилась. Вернитесь к списку и откройте её заново.'
     elif name=='list':
         group=st.get('list_kind','task')
         saved[:0]=[dict(id=k,kind=x.get('kind','task'),title=x['analysis']['title'],pending=status)
                    for k,x in reversed(st['drafts'].items()) if (status:=pending_create(s,x))]
-        # In a mixed bundle only the owner can decide for the whole stand. Expose
-        # only the already shared release summaries, never somebody else's draft.
+        # The owner sees confirmed task summaries only. No draft, media or acceptance token.
         delegated=[dict(number=i['number'],title=i['title'],kind='delegated',stage='accepted',
                         label='Принято на тестовом стенде',included=i['included'],consent=i['approval'],
                         waiting=group_state.get('pending_number')==i['number'],
                         decision_error=group_state['text'] if group_state.get('error_number')==i['number'] else '')
                    for i in members.values() if owner and i['delegated']]
+        if owner:
+            known={x['number']:x for x in delegated}
+            for other in tiers.delegated(s,user):
+                if other['number'] not in known:delegated.append(other)
+            for task in tasks+delegated:
+                item=tiers.options(s,user,task['number'])
+                if not item:continue
+                task.update(category=item['tier'],category_stamp=item['stamp'],category_floor=item['floor'],
+                            category_editable=item['editable'],category_pending=item['pending'])
+                error=item['error'] or s.meta('category_error:'+item['number'])
+                if error:task['decision_error']=error
         tasks+=delegated
         def category(x):return 'archive' if x.get('stage')=='archived' else x['kind']
         counts={kind:sum(category(x)==kind for x in saved+tasks) for kind in ('task','bug')}
@@ -387,10 +408,12 @@ def snapshot(s,user):
         v=['list',page]
         actions=items[page*5:page*5+5]+[('Доработки','show_tasks'),('Баги','show_bugs')]
         if archived:actions.append(('Архив','show_archive'))
-        if delegated:actions.append(('На согласовании','show_delegated'))
+        if delegated:actions.append(('Задачи Сергея','show_delegated'))
         for _,cmd in items[page*5:page*5+5]:
             if not cmd.startswith('task:'):continue
             number=cmd[5:]
+            if owner and next(x for x in tasks if x['number']==number).get('category_editable'):
+                actions.append(('Сменить категорию','tier:'+number))
             if own_requests.get(number)=='missing':
                 actions.append(('Запросить согласование','ask:'+number))
             if number in members and not group_state.get('pending'):
@@ -458,7 +481,7 @@ def snapshot(s,user):
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
     version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
-                                      out.get('draft_summary'),out.get('auto_archive'),out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
+                                      out.get('tier_item'),out.get('draft_summary'),out.get('auto_archive'),out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
                                       saved if name=='list' else None,actions,text,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
@@ -614,6 +637,18 @@ def mutate(s,user,p,*,release_reader):
             if cmd in ('keep_draft','discard_draft','reset_draft'):require(p.get('draft_key')==st['current'])
             if cmd=='bundle':
                 st.update(view=['bundle'],stack=[['root']])
+            elif cmd.startswith('tier:'):
+                require(name=='list' and policy.role(s,user)=='owner')
+                number=cmd.split(':')[1]
+                item=tiers.options(s,user,number)
+                require(item and item['editable'])
+                st['stack'].append(screen['view'])
+                st['view']=['tier',number,item['stamp']]
+            elif cmd.startswith('set_tier:'):
+                require(name=='tier' and policy.role(s,user)=='owner')
+                try:tiers.request(s,user,st['view'][1],cmd.split(':')[1],st['view'][2],request_id)
+                except DeliveryBlocked:raise Invalid(409,'Категория или постановка изменилась.') from None
+                st['view']=st['stack'].pop()
             elif cmd in ('archive_on','archive_off'):
                 require(name=='manage' and policy.role(s,user)=='owner')
                 archive.configure(s,user,cmd=='archive_on',request_id,latest if cmd=='archive_on' else None)

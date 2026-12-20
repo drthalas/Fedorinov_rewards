@@ -18,10 +18,12 @@ try:
     from .sergey_delivery_railway import PreviewAdapter,FINGERPRINT,media_check_mode
     from .sergey_delivery import DeliveryBlocked,ROOT
     from .sergey_intake import safe_text
+    from .sergey_policy import TIER_GUIDE
 except ImportError:
     from sergey_delivery_railway import PreviewAdapter,FINGERPRINT,media_check_mode
     from sergey_delivery import DeliveryBlocked,ROOT
     from sergey_intake import safe_text
+    from sergey_policy import TIER_GUIDE
 
 DENY_PATH=re.compile(r'(^|/)(?:config|db|version|auth|security|updater|recovery|runtime|migration|signing|enrichment|delete|backup)|AGENTS|CODEX_START|LINEAR_PROCESS|RELEASES|CHANGELOG|WINDOWS|RECOVERY|UPDATE_SYSTEM|\.github|sergey_',re.I)
 DANGER=re.compile(r'UPDATE\s+\w+\s+SET|DELETE\s+FROM|INSERT\s+INTO|DROP\s+TABLE|ALTER\s+TABLE|sqlite3|\.unlink\s*\(|rmtree\s*\(|os\.remove|\b(password|secret|signing|csrf|auth|token|subprocess)\b|\b(eval|exec)\s*\(|https?://|WebSocket|XMLHttpRequest|sendBeacon|\bfetch\s*\(',re.I)
@@ -34,6 +36,41 @@ def allowed(path):
             or path.startswith('backend/app/templates/') and p.suffix=='.html'
             or path.startswith('backend/app/static/') and p.suffix in {'.css','.js'}
             or path.startswith('backend/app/routers/') and p.suffix=='.py')
+
+
+def copy_only(before,after):
+    """Compare the template itself, independent of how much context an edit quotes."""
+    if not before or not after:return False
+    tokens=r'<[^>]*>|{[%{#].*?[}%#]}|[<>{}]'
+    protected=r'<(script|style|textarea|option)\b.*?</\1\s*>'
+    def structure(text):
+        return (re.findall(tokens,text,re.S),
+                [m.group() for m in re.finditer(protected,text,re.I|re.S)])
+    if structure(before)==structure(after):return True
+    # One standalone, attribute-free sentence may share a line with other markup.
+    # No attributes, template expressions, nested tags or handlers are discarded.
+    if not 7<len(before)-len(after)<=650:return False
+    return any(before[:m.start()]+before[m.end():]==after and
+               not any(x.start()<=m.start()<x.end() for x in re.finditer(protected,before,re.I|re.S))
+               for m in re.finditer(r'<p>[^<>{}\n]{1,600}</p>',before))
+
+
+def diff_tier(before,after):
+    tier='T1'
+    for path,text in after.items():
+        old=before[path] or ''
+        suffix=Path(path).suffix
+        if suffix=='.md':continue
+        if suffix=='.html' and copy_only(old,text):continue
+        tier='T2'
+        if suffix=='.py':return 'T3'
+        if suffix=='.html':
+            actions=r'\b(?:on\w+|(?:form)?action|(?:form)?method|data-action|data-handler)\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)|<script\b.*?</script>'
+            if re.findall(actions,old,re.I|re.S)!=re.findall(actions,text,re.I|re.S):return 'T3'
+        if suffix=='.js':
+            changed='\n'.join(x[2:] for x in difflib.ndiff(old.splitlines(),text.splitlines()) if x[:2] in ('+ ','- '))
+            if re.search(r'\b(?:addEventListener|removeEventListener|onclick|onsubmit|dispatchEvent|preventDefault|requestSubmit)\b',changed):return 'T3'
+    return tier
 
 
 def proposed_files(work,edits,base_texts=None):
@@ -54,22 +91,13 @@ def proposed_files(work,edits,base_texts=None):
     diff='\n'.join(''.join(difflib.unified_diff((before[p] or '').splitlines(True),text.splitlines(True),fromfile=p,tofile=p)) for p,text in result.items())
     changed='\n'.join(line[1:] for line in diff.splitlines() if line[:1] in {'+','-'} and not line.startswith(('+++','---')))
     if DANGER.search(changed):raise DeliveryBlocked('protected_or_network_change_requires_owner')
-    tier='T1' if all(Path(p).suffix=='.md' or (Path(p).suffix=='.html' and not re.search(r'[<>{}=]',e['old']+e['new'])) for p in result for e in edits if e['path']==p) else 'T2'
-    return result,diff,tier
+    return result,diff,diff_tier(before,result)
 
 
 def check_plan(plan,files,originals,tier):
     # Compare markup, template expressions and attributes independently of planner claims.
-    if tier=='T1':
-        tokens=r'<[^>]*>|{[%{#].*?[}%#]}|[<>{}]'
-        for path,after in files.items():
-            if path.endswith('.md'):continue
-            before=originals[path]
-            if (not before or not path.endswith('.html')
-                    or re.findall(tokens,before,re.S)!=re.findall(tokens,after,re.S)
-                    or re.findall(r'<(?:script|style)\b.*?</(?:script|style)>',before,re.I|re.S)
-                    !=re.findall(r'<(?:script|style)\b.*?</(?:script|style)>',after,re.I|re.S)):
-                raise DeliveryBlocked('actual_diff_requires_owner_decision')
+    if tier=='T1' and diff_tier(originals,files)!='T1':
+        raise DeliveryBlocked('actual_diff_requires_owner_decision')
     route=plan['browser_path']
     web=any(not path.endswith('.md') for path in files)
     if web and (not route or not plan['expect_text'].strip()):
@@ -153,7 +181,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
             action=obj({'role':{'type':'string','enum':['link','button','textbox','searchbox']},'name':{'type':'string'},'action':{'type':'string','enum':['click','fill']},'value':{'type':'string'}})
             schema=obj({'edits':{'type':'array','minItems':1,'maxItems':12,'items':edit},'tier':{'type':'string','enum':['T1','T2','T3','T4']},'reason':{'type':'string'},'tests':{'type':'array','maxItems':3,'items':{'type':'string'}},'browser_path':{'type':'string'},'browser_actions':{'type':'array','maxItems':8,'items':action},'expect_text':{'type':'string'},'absent_text':{'type':'string'}})
             bug_checks=('Use the reported reproduction steps to check the fix. For interactive bugs include relevant browser actions. Verify the expected result and absence of the reported symptom. ' if p['description'].startswith('## Баг') else '')
-            plan=self.model(bug_checks+'Read-only delivery planner. For removal include the full source line including indentation and newline and use empty replacement and an existing adjacent visible text for expect_text, plus the removed visible label in absent_text. Otherwise absent_text is empty. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: Classify T1 copy, T2 local UI, T3 cross-flow, T4 data or infrastructure. T3/T4 require relevant regression tests and cross-flow browser actions. Protected side effects are forbidden. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply the exact final browser route (О программе is /legacy?tab=about), concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets,'available_tests':['tests.'+x.stem for x in (work/'tests').glob('test_*.py') if not re.search(r'updat|recover|release|packag|windows|daily|sergey',x.name,re.I)] if p['tier'] in ('T3','T4') else []},ensure_ascii=False),schema,plan_file)
+            plan=self.model(bug_checks+'Read-only delivery planner. For removal select only the exact target. Never remove unrelated markup or logic from the same line. For standalone static help text remove just its plain <p>...</p> if applicable. Use empty replacement and an existing adjacent visible text for expect_text, plus the removed visible label in absent_text. Otherwise absent_text is empty. Return minimal exact old/new replacements, based on the full confirmed task and these code snippets. No tools/commands. No protected files, no persistence/auth/SQL/filesystem/network changes. Do not fabricate missing code: Use this risk policy: '+TIER_GUIDE+' T3/T4 require relevant regression tests and cross-flow browser actions. Protected side effects are forbidden. Choose existing focused unittest modules only, no release/Windows/full suite. For web changes supply the exact final browser route (О программе is /legacy?tab=about), concrete normal role actions and observable expected text. Do not select test modules unless they are listed. For text-only changes on the target page use browser_actions=[] and expect_text equal to the exact new label. No browser actions on shared Railway: these run on synthetic TEMP only.\n'+json.dumps({'task':p['description'],'snippets':snippets,'available_tests':['tests.'+x.stem for x in (work/'tests').glob('test_*.py') if not re.search(r'updat|recover|release|packag|windows|daily|sergey',x.name,re.I)] if p['tier'] in ('T3','T4') else []},ensure_ascii=False),schema,plan_file)
         else:plan=json.loads(plan_file.read_text())
         head=self.git(work,'rev-parse','HEAD')
         if head!=base and not self.git(work,'status','--porcelain') and not self.state.operation(job['id'],'focused'):
@@ -180,9 +208,10 @@ class DynamicPreviewAdapter(PreviewAdapter):
         if head==base:
             prior=self.git(work,'diff',self.config['accepted_base_head'],base)
             schema={'type':'object','additionalProperties':False,'properties':{'tier':{'type':'string','enum':['T1','T2','T3','T4']},'within_task':{'type':'boolean'},'protected':{'type':'boolean'},'reason':{'type':'string'}},'required':['tier','within_task','protected','reason']}
-            review=self.model('Independent read-only risk review. Check actual entire cumulative task diff and dependencies, contract boundaries and frozen. Protected data/auth/SQL/updater/filesystem/network/security => T4. Cross-flow/uncertain => T3. T1/T2 only for genuinely narrow local changes.\n'+json.dumps({'task':p['description'],'prior_unaccepted_diff':prior,'diff':diff,'prior_tier':p['tier']},ensure_ascii=False),schema,self.folder/f'risk-r{revision}.json')
+            review=self.model('Independent read-only risk review. Check actual entire cumulative task diff and dependencies, contract boundaries and frozen. Protected data/auth/SQL/updater/filesystem/network/security => T4. Cross-flow/uncertain => T3. '+TIER_GUIDE+'\n'+json.dumps({'task':p['description'],'prior_unaccepted_diff':prior,'diff':diff,'prior_tier':p['tier']},ensure_ascii=False),schema,self.folder/f'risk-r{revision}.json')
             if review['protected'] or not review['within_task']:raise DeliveryBlocked('actual_diff_requires_owner_decision')
-            level=max(p['tier'],review['tier'],plan['tier'],actual_tier)
+            code_risk=max(review['tier'],plan['tier'],actual_tier)
+            level=max(p['tier'],code_risk)
             if level in ('T3','T4') and (not plan['tests'] or (plan['browser_path'] and not plan['browser_actions'])):
                 raise DeliveryBlocked('cross_flow_checks_missing')
             for path,content in expected.items():
@@ -193,7 +222,7 @@ class DynamicPreviewAdapter(PreviewAdapter):
             if set(changed+untracked)!=set(expected):raise DeliveryBlocked('actual_diff_files_changed')
             self.git(work,'diff','--check')
             self.focused(work,plan,expected,level)
-            self.state.operation(job['id'],'focused','done',{'tier':level,'files':{p:hashlib.sha256(t.encode()).hexdigest() for p,t in expected.items()}})
+            self.state.operation(job['id'],'focused','done',{'tier':level,'code_risk':code_risk,'files':{p:hashlib.sha256(t.encode()).hexdigest() for p,t in expected.items()}})
             self.guard(job);self.git(work,'add','--',*expected);self.git(work,'commit','-m',f"{'fix' if p['description'].startswith('## Баг') else 'feat'}({p['issue_id']}): Railway preview r{revision}")
             head=self.git(work,'rev-parse','HEAD')
         elif self.git(work,'rev-parse','HEAD^')!=base:raise DeliveryBlocked('preview_commit_ancestry_changed')
@@ -208,7 +237,8 @@ class DynamicPreviewAdapter(PreviewAdapter):
         if not remote or remote.split()[0]!=head:self.git(work,'push','origin','HEAD:refs/heads/'+p['branch'])
         docs=[e['path'] for e in plan['edits'] if e['path'].endswith('.md')]
         preview_path=plan['browser_path'] or ('/static/owner-preview-docs/'+urllib.parse.quote(docs[0],safe='/')+'.txt' if docs else '/legacy?tab=about')
-        result={'source_head':head,'worktree':str(work),'url':self.config['origin'],'preview_path':preview_path,'actual_tier':self.state.operation(job['id'],'focused')['body'].get('tier',plan['tier']),'focused':'static + selected TEMP checks + browser where applicable'}
+        checked=self.state.operation(job['id'],'focused')['body']
+        result={'source_head':head,'worktree':str(work),'url':self.config['origin'],'preview_path':preview_path,'actual_tier':checked.get('code_risk',checked.get('tier',plan['tier'])),'focused':'static + selected TEMP checks + browser where applicable'}
         self.state.operation(job['id'],'implementation','sent',result);return result
 
     def focused(self,work,plan,files,level):

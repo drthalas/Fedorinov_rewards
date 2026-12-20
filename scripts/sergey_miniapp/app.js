@@ -22,7 +22,7 @@ const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
 let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
-const titles = {launch:'Подтверждение выпуска',consent:'Согласование',release:'Состав релиза',bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+const titles = {tier:'Категория задачи',launch:'Подтверждение выпуска',consent:'Согласование',release:'Состав релиза',bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -388,7 +388,8 @@ function taskListRow(task,command) {
   const title=task.kind==='bug'?'Баг · '+task.number:task.number;
   const header=el('div',undefined,'task-header');
   const label=el('div',title,'task-number');
-  const mark=el('span',task.waiting?'Ожидайте…':task.included?'✓ В составе':'','decision-mark');
+  if(task.category)label.append(el('span',task.category,'tier'));
+  const mark=el('span',task.category_pending?'Сохраняем…':task.waiting?'Ожидайте…':task.included?'✓ В составе':'','decision-mark');
   mark.setAttribute('role','status');
   const consent={pending:'На согласовании',approved:'Согласовано',returned:'На доработку',rejected:'Отклонено',missing:'Нужно согласование'};
   if(!mark.textContent && consent[task.consent])mark.textContent=consent[task.consent];
@@ -397,7 +398,7 @@ function taskListRow(task,command) {
   const options=el('div',undefined,'actions');
   options.id='options-'+task.number;
   options.hidden=true;
-  const commands=state.actions.filter(e=>e.command==='include:'+task.number || e.command==='archive:'+task.number || e.command==='ask:'+task.number || e.command==='consent:'+task.number);
+  const commands=state.actions.filter(e=>e.command==='tier:'+task.number || e.command==='include:'+task.number || e.command==='archive:'+task.number || e.command==='ask:'+task.number || e.command==='consent:'+task.number);
   if(commands.length || task.included!==undefined){
     const toggle=el('button','Действия','bundle-toggle');
     toggle.setAttribute('aria-controls',options.id);
@@ -425,6 +426,9 @@ function taskListRow(task,command) {
   link.append(el('strong',task.title),status(task));
   if(task.kind!=='delegated')link.onclick=()=>act(command);
   row.append(header,link,options);
+  if(task.category_floor && task.category_floor>task.category){
+    row.append(el('p','Для выпуска по риску кода применяется '+task.category_floor+'.','hint'));
+  }
   if(task.decision_error)row.append(el('p',task.decision_error,'body-copy'));
   return row;
 }
@@ -545,6 +549,13 @@ function render() {
     }
     if(state.text)screen.append(el('p',state.text,'body-copy'));
     renderReleaseActions();
+  } else if (name === 'tier' && state.tier_item) {
+    const item=state.tier_item;
+    const panel=el('section',undefined,'panel');
+    panel.append(el('p',item.number+' · Сейчас '+item.tier,'eyebrow'),el('h2',item.title));
+    panel.append(el('p','Выберите новую категорию. Если задача уже в составе релиза, её нужно будет включить заново.','muted'));
+    if(item.floor)panel.append(el('p','По результатам проверки кода уровень выпуска не ниже '+item.floor+'.','hint'));
+    screen.append(panel);
   } else if (name === 'list') {
     if(state.text)screen.append(el('p',state.text,'body-copy'));
     const groups=el('div', undefined, 'task-groups');
@@ -560,17 +571,17 @@ function render() {
     }
     screen.append(groups);
     if(state.counts.delegated!==undefined){
-      const tab=actionButton('На согласовании · '+state.counts.delegated,'show_delegated','secondary');
+      const tab=actionButton('Задачи Сергея · '+state.counts.delegated,'show_delegated','secondary');
       tab.setAttribute('aria-pressed',String(state.list_kind==='delegated'));
       groups.after(tab);
     }
     if (!state.tasks.length && !state.drafts.length) {
-      screen.append(el('p', state.list_kind==='delegated' ? 'Нет задач на согласовании.' : state.list_kind==='bug' ? 'Пока нет багов или сохранённых черновиков.' : 'Пока нет доработок или сохранённых черновиков.', 'muted'));
+      screen.append(el('p', state.list_kind==='delegated' ? 'Нет текущих задач Сергея.' : state.list_kind==='bug' ? 'Пока нет багов или сохранённых черновиков.' : 'Пока нет доработок или сохранённых черновиков.', 'muted'));
     }
     const actions = el('div');
     for (const entry of state.actions) {
       if (['show_tasks','show_bugs','show_archive','show_delegated'].includes(entry.command) ||
-          /^(include|archive|ask|consent):/.test(entry.command)) continue;
+          /^(include|archive|ask|consent|tier):/.test(entry.command)) continue;
       if (entry.command.startsWith('resume_saved:')) {
         const draft = state.drafts.find(draft => draft.id === entry.command.slice(13));
         const button = el('button', undefined, 'task-row draft-row');
@@ -647,7 +658,7 @@ function render() {
     const archiveToggle = name==='manage' && state.owner && state.auto_archive
       ? state.actions.find(entry=>entry.command===(state.auto_archive.enabled?'archive_off':'archive_on')) : null;
     state.actions.filter(entry=>entry!==archiveToggle).forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
-      index>0 && ['consent','launch'].includes(name) || ['cancel_launch','archive_cancel','details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
+      name==='tier' || index>0 && ['consent','launch'].includes(name) || ['cancel_launch','archive_cancel','details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
     screen.append(actions);
     if (archiveToggle) renderAutoArchive(state.auto_archive,archiveToggle);
   }

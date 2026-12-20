@@ -42,7 +42,7 @@ def fingerprint(value):
 def reserved(s):
     # bundle_hold is a saved selection, not an exclusive lease. Only an
     # operation in progress or an actual release execution owns the stand.
-    return bool(s.meta('bundle_op') or s.meta('bundle_release_lock'))
+    return bool(s.meta('bundle_op') or s.meta('bundle_release_lock') or s.meta('tier_operation'))
 
 
 def busy(s):
@@ -77,7 +77,8 @@ def parts(s, base):
         result.append(dict(number=n, key=r['draft_id'], user=r['user_id'], revision=rev,
                            issue=r['issue_id'], head=h['head'], deployment=h['deployment_id'],
                            tier=max(b['tier'], b.get('actual_tier','')), title=h['contract'].splitlines()[2],
-                           hash=h['contract_hash'], receipt=fingerprint(req), current=r['contract_hash']))
+                           hash=h['contract_hash'], receipt=fingerprint(req), current=r['contract_hash'],
+                           **({'category_event':b['category_event']} if b.get('category_event') else {})))
     return result
 
 
@@ -174,6 +175,9 @@ def inspect(s, user):
     base = read(s,'owner_preview_base')
     op, hold = read(s,'bundle_op'), read(s,'bundle_hold')
     result = dict(items=[], commands=[], version=fingerprint([base,op,hold]), text='')
+    if s.meta('tier_operation'):
+        result['text']='Сверяем категорию задачи с Linear.'
+        return result
     if op.get('blocked'):
         result['text']='Не удалось подтвердить обновление стенда. Архив и состав сохранены без изменений. Требуется сверка.'
         if policy.role(s,user)=='owner':

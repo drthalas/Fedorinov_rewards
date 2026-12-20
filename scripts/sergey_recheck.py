@@ -21,6 +21,7 @@ except ImportError:
 
 
 def binding(s,user,key):
+    if s.meta('tier_operation'):return None
     if s.meta("bundle_release_lock") or s.meta("bundle_op") or s.meta("archive:"+key) or s.meta("released:"+key):return None
     r=row(s,key)
     if (not r or r['user_id']!=user or not confirmed_mini(s,r)
