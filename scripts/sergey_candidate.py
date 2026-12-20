@@ -26,6 +26,27 @@ PILOT_NOTES={
     'ALE-551':'С вкладки «О программе» убрана техническая строка с идентификатором сборки.',
     'ALE-553':'В разделе команды проекта уточнена подпись «Разработка проекта».',
 }
+ABOUT_TEST='tests/test_about_release_2041.py'
+TEMPLATE='backend/app/templates/legacy.html'
+
+
+def about_regression(previous,accepted,test,edits):
+    """Refresh only static labels explicitly replaced by the accepted edits."""
+    for edit in edits:
+        if edit['path']!=TEMPLATE:continue
+        old,new=edit['old'],edit['new']
+        b.check(old and previous.count(old)==1,'about_contract_changed')
+        previous=previous.replace(old,new,1)
+        for prefix,suffix in (('<dt>','</dt>'),('<p class="about-team-role">','</p>')):
+            if not (old.startswith(prefix) and old.endswith(suffix)):continue
+            needle=old.removeprefix('<p ')
+            if needle not in test:continue
+            b.check(new.startswith(prefix) and new.endswith(suffix)
+                    and re.fullmatch(r'[\w .«»–—()-]{1,120}',new[len(prefix):-len(suffix)])
+                    and test.count(needle)==1 and accepted.count(new)==1,'about_contract_changed')
+            test=test.replace(needle,new.removeprefix('<p '),1)
+    b.check(previous==accepted,'about_contract_changed')
+    return test
 
 
 def atomic(path,data,immutable=False):
@@ -58,6 +79,18 @@ def notes(plan):
     changes=[]
     for item in plan['items']:
         names=b.git('diff','--name-only',item['head']+'^',item['head']).decode().splitlines()
+        if names==[TEMPLATE]:
+            before=b.git('show',item['head']+'^:'+TEMPLATE).decode()
+            after=b.git('show',item['head']+':'+TEMPLATE).decode()
+            labels_about=[
+                ('<dt>Режим работы</dt>','<dt>Рабочий режим</dt>','Подпись режима на вкладке «О программе» изменена на «Рабочий режим».'),
+                ('<p class="about-team-role">Разработка проекта</p>','<p class="about-team-role">Разработчики</p>',
+                 'На вкладке «О программе» список разработчиков теперь подписан «Разработчики».')]
+            note=next((text for old,new,text in labels_about
+                       if before.count(old)==1 and before.replace(old,new)==after),None)
+            if note:
+                changes.append(note)
+                continue
         surfaces=[label for token,label in labels.items() if any(token in Path(name).stem for name in names)]
         if all(name.endswith('.md') for name in names):note='Обновлена справка программы'
         elif surfaces:note='Обновлён интерфейс '+', '.join(surfaces)
@@ -95,11 +128,20 @@ class AboutReleaseTests(unittest.TestCase):
         b.check(paths and all(re.fullmatch(r'[\w./-]+',n) for n in paths),'knowledge_missing')
         files['docs/context/PROJECT_CONTEXT.md']=summary+'\n\nЗатронутые файлы — '+', '.join(paths)+'.'
         checks=[]
+        edits=[]
         for item in plan['items']:
-            path=ROOT/'data/sergey-delivery/tasks'/item['number']/f"build-r{item['revision']}"/f"plan-r{item['revision']}.json"
-            proof=json.loads(path.read_text())
+            for rev in range(1 if TEMPLATE in paths else item['revision'],item['revision']+1):
+                path=ROOT/'data/sergey-delivery/tasks'/item['number']/f"build-r{rev}"/f"plan-r{rev}.json"
+                proof=json.loads(path.read_text())
+                if TEMPLATE in paths:edits.extend(proof['edits'])
             checks.append(item['number']+' · '+str(len(proof['browser_actions']))+' действий в браузере, '+
                           str(len(proof['tests']))+' модулей проверок.')
+        source=plan['base']['head']
+        if TEMPLATE in paths and b.git('ls-tree',source,'--',ABOUT_TEST):
+            test=b.git('show',source+':'+ABOUT_TEST).decode()
+            updated=about_regression(b.git('show',plan['base']['production_head']+':'+TEMPLATE).decode(),
+                                     b.git('show',source+':'+TEMPLATE).decode(),test,edits)
+            if updated!=test:files[ABOUT_TEST]=updated
         files['docs/context/QA_NOTES.md']+='\n\n'+'\n'.join(checks)
     return files
 
@@ -126,6 +168,8 @@ def prepare_tree(root,plan,when):
             before=b.git('show',source+':'+name).decode()
             heading,_,rest=before.partition('\n')
             files[name]=heading+'\n\n'+value+'\n\n'+rest.lstrip('\n')
+        elif name==ABOUT_TEST and git('ls-tree',source,'--',name):
+            check(git('diff','--name-only',plan['base']['production_head'],source,'--',name)=='','candidate_conflict')
         elif name!=path:check(not git('ls-tree',source,'--',name),'candidate_conflict')
     if git('rev-parse','HEAD')==source:
         for name,value in files.items():(work/name).write_text(value,encoding='utf-8')
@@ -178,12 +222,12 @@ def build(root,plan,when,config):
     python=config['test_python']
     env={k:os.environ[k] for k in ('PATH','HOME','TMPDIR','LANG') if k in os.environ}
     env.update(PYTHONDONTWRITEBYTECODE='1',PYTHONPATH=config.get('dependency_dir',''))
-    def command(*args):
+    def command(*args,reason='package_failed'):
         r=subprocess.run([python,*args],cwd=work,env=env,capture_output=True,timeout=300)
-        b.check(r.returncode==0,'package_failed')
+        b.check(r.returncode==0,reason)
     if not receipt.exists():
-        if (work/'tests/test_about_release_2041.py').exists():
-            command('-m','unittest','tests.test_about_release_2041')
+        if (work/ABOUT_TEST).exists():
+            command('-m','unittest','tests.test_about_release_2041',reason='about_contract_changed')
         if not (work/'dist').exists():command('scripts/build_release_package.py','--version',plan['version'])
         # A partial directory after a crash is not a request for another build.
     package=inspect_zip(work,head,plan['version'])

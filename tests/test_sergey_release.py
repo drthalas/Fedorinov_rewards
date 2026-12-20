@@ -57,6 +57,23 @@ def prepare(s,actor=22):
 
 
 class ReleaseTest(unittest.TestCase):
+    def test_candidate_tracks_only_accepted_label_edits(self):
+        old='<dt>Режим работы</dt>'
+        role='<p class="about-team-role">Разработка проекта</p>'
+        before=old+'<dd>Рабочий режим</dd>'+role+'<p>Имена</p>'
+        after=before.replace('Режим работы','Рабочий режим').replace('Разработка проекта','Разработчики')
+        test=old+' '+role[3:]+' <dt>Commit</dt>'
+        edits=[dict(path=rc.TEMPLATE,old=role,new=role.replace('Разработка проекта','Разработчики')),
+               dict(path=rc.TEMPLATE,old=old,new='<dt>Рабочий режим</dt>')]
+        self.assertEqual(rc.about_regression(before,after,test,edits),
+                         '<dt>Рабочий режим</dt> class="about-team-role">Разработчики</p> <dt>Commit</dt>')
+        self.assertEqual(rc.about_regression(before,before,test,[]),test)
+        for changed in (before,after.replace('Имена',''),after+'<dt>Рабочий режим</dt>'):
+            with self.assertRaisesRegex(DeliveryBlocked,'about_contract_changed'):
+                rc.about_regression(before,changed,test,edits)
+        with self.assertRaisesRegex(DeliveryBlocked,'about_contract_changed'):
+            rc.about_regression(before,after,test,edits[:1])
+
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
