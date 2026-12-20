@@ -157,6 +157,10 @@ def task_info(s,user):
             tag=re.fullmatch(r'Выпущено (\d+\.\d+\.\d+)',label)
             if tag and links.get('release'):published=tag[1]
         if stage=='review':label='Готово к проверке'
+        if stage in ('deploying','verifying','review') and b.get('assistant'):
+            try:from .sergey_steward import STATUS
+            except ImportError:from sergey_steward import STATUS
+            if b['assistant'] in STATUS:action=STATUS[b['assistant']]+' '+action
         if stage=='queued' and d.get('mini'):
             active=s.db.execute('SELECT identifier FROM preview_queue WHERE active=1 AND draft_id!=?',(d['id'],)).fetchone()
             action='Проверка заявки приостановлена. Повторно отправлять её не нужно.' if b.get('validation_error') else ('Стенд занят. Задача ожидает своей очереди.' if active else 'Проверяем постановку перед началом работы.')

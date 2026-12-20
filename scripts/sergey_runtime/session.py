@@ -22,12 +22,13 @@ def docker(*args,data=None,timeout=45,error="codex_workspace_failed"):
 
 
 @contextmanager
-def workspace():
+def workspace(*, repair=False):
     ident=docker('run','--rm','--detach','--pull=never','--network=none','--read-only',
                  '--cap-drop=ALL','--security-opt=no-new-privileges','--user=10001:10001',
                  '--pids-limit=384','--cpus=3','--memory=3g','--shm-size=256m',
                  '--tmpfs=/work:rw,nosuid,nodev,size=384m,uid=10001,gid=10001',
-                 '--tmpfs=/tmp:rw,nosuid,nodev,size=1g,mode=1777','--init',IMAGE,'sleep','7200').decode().strip()
+                 '--tmpfs=/tmp:rw,nosuid,nodev,size='+('1536m' if repair else '1g')+',mode=1777',
+                 '--init',IMAGE,'sleep','7200').decode().strip()
     if not re.fullmatch('[0-9a-f]{64}',ident):raise RuntimeError('codex_workspace_failed')
     try:yield ident
     finally:

@@ -99,9 +99,84 @@ def notes(plan):
     return changes
 
 
-def documents(plan,date):
+# Generated public text comes from a closed Russian vocabulary. Never let a model
+# carry identifiers, people, links, instructions, or snippets of source into release notes.
+PUBLIC_WORDS = """Изменена Изменено Изменены Изменён Обновлена Обновлено Обновлены Обновлён
+Уточнена Уточнено Уточнены Уточнён Исправлена Исправлено Исправлены Исправлен Улучшено
+Улучшена Улучшен Улучшены Добавлена Добавлено Добавлены Добавлен
+на для при в и с по из во о к после вкладке экране странице разделе программе
+отображение открытие поиск выбор порядок расположение оформление заголовок заголовки
+кнопки кнопка подпись подписи название названия поля полей поле списка список списке
+карточке карточка карточек кавалера кавалеров наград награды текста текст вид
+режима режим работы разработчиков команды проекта меню справки справка инструкции
+справочников справочника справочнике данных фотографий изображения изображений
+таблицы таблице строки строка фильтр фильтры сортировка навигация просмотр
+результатов фильтрации бокового ширина высота формы форме страницы переход
+сведений буклета буклетов элемента элементов интерфейса устаревшие подсказки
+подсказка подсказок программе ошибки состояние сообщения сообщение об ошибке""".split()
+
+
+def public_sentence(value):
+    words = value.removesuffix('.').split(' ')
+    return (3 <= len(words) <= 16 and len(value) <= 130 and words[0] in PUBLIC_WORDS
+            and words[0].istitle() and all(w in PUBLIC_WORDS and w.islower() for w in words[1:]))
+
+
+def editorial_options(plan):
+    """Use only the accepted product history. Titles, requests and private proofs stay out."""
+    changes, files = [], {}
+    for index, (item, default) in enumerate(zip(plan['items'], notes(plan), strict=True)):
+        head = item['head']
+        b.check(re.fullmatch('[a-f0-9]{40}', head), 'knowledge_missing')
+        raw = b.git('diff', '--no-ext-diff', '--no-textconv', '-U0', head+'^', head, '--',
+                    'backend/app/templates', 'backend/app/static', 'backend/app/services',
+                    'backend/app/routers', 'HELP_RU.md', 'README.md').decode(errors='replace')
+        lines = [line[:400] for line in raw.splitlines() if line.startswith(('+', '-'))
+                 and not re.search(r'(?i)secret|token|key|password|https?://|@|пароль|\d{6}', line)]
+        files[f'change-{index}.diff'] = '\n'.join(lines[:160]).encode()
+        options = [default]
+        qa = ['Повторить согласованный сценарий после перезапуска.']
+        if plan['version'] != '2.0.41':
+            if 'templates/' in raw:
+                qa.append('Открыть изменённый экран из меню, обновить страницу и сверить подписи.')
+            if '.css' in raw:
+                options.append('Обновлено оформление интерфейса.')
+                qa.append('Проверить расположение элементов на узком и широком экране.')
+            if '.js' in raw:
+                qa.append('Повторить действия на экране и проверить консоль браузера.')
+            if '.py' in raw:
+                qa.append('Проверить штатный сценарий и обработку некорректного ввода на временных данных.')
+            if '.md' in raw:
+                qa.append('Сверить текст справки с доступными командами программы.')
+            for token, label in (('persons', 'карточек кавалеров'), ('rewards', 'наград'),
+                                 ('guides', 'справочников'), ('booklet', 'буклетов'),
+                                 ('enrichment', 'наполнения данных'), ('about', 'сведений о программе')):
+                if any(line.startswith('+++ b/backend/') and token in line for line in lines):
+                    options.append('Обновлён раздел '+label+'.')
+        changes.append(dict(notes=options, checks=qa, compose=plan['version']!='2.0.41' and bool(lines)))
+    return changes, files
+
+
+def edited_notes(plan, selection):
+    changes, _ = editorial_options(plan)
+    b.check(selection['digest'] == b.fingerprint(changes), 'codex_receipt_changed')
+    def select(field):
+        indices = selection[field]
+        b.check(len(indices) == len(changes) and all(type(i) is int and 0 <= i < len(change[field])
+                for i, change in zip(indices, changes)), 'codex_receipt_changed')
+        return [change[field][i] for i, change in zip(indices, changes)]
+    summaries = select('notes')
+    for index, value in enumerate(selection.get('prose', [])):
+        b.check(index < len(changes) and isinstance(value, str),'codex_receipt_changed')
+        if value:
+            b.check(changes[index]['compose'] and public_sentence(value),'codex_receipt_changed')
+            summaries[index] = value.removesuffix('.')+'.'
+    return summaries, select('checks')
+
+
+def documents(plan,date,selection=None):
     version=plan['version']
-    changes=notes(plan)
+    changes,qa=edited_notes(plan,selection) if selection else (notes(plan),[])
     refs=', '.join(i['number']+' r'+str(i['revision']) for i in plan['items'])
     bullets='\n'.join('- '+n for n in changes)
     summary=f'## {version} · {date}\n\n{bullets}\n\nЗадачи Linear — {refs}.'
@@ -148,10 +223,13 @@ class AboutReleaseTests(unittest.TestCase):
                                      b.git('show',source+':'+TEMPLATE).decode(),test,edits)
             if updated!=test:files[ABOUT_TEST]=updated
         files['docs/context/QA_NOTES.md']+='\n\n'+'\n'.join(checks)
+    if qa:
+        files['docs/context/QA_NOTES.md']+='\n\n'+'\n'.join(
+            '- '+item['number']+' — '+check for item,check in zip(plan['items'],qa))
     return files
 
 
-def prepare_tree(root,plan,when):
+def prepare_tree(root,plan,when,selection=None):
     source=plan['base']['head']
     version=plan['version']
     date=datetime.datetime.fromtimestamp(when,datetime.timezone.utc).date().isoformat()
@@ -160,7 +238,7 @@ def prepare_tree(root,plan,when):
     check=b.check
     def git(*args):return b.git(*args,cwd=work).decode().strip()
     check(git('rev-parse','--show-toplevel')==str(work.resolve()) and not git('branch','--show-current'),'package_failed')
-    files=documents(plan,date)
+    files=documents(plan,date,selection)
     path='backend/app/version.py'
     old=b.git('show',source+':'+path).decode()
     check(f'APP_VERSION = "{plan["base"]["composition"][0]}"' in old,'candidate_conflict')
@@ -220,10 +298,13 @@ def inspect_zip(work,head,version):
                 manifest_sha=sha(manifest),files=files)
 
 
-def build(root,plan,when,config):
+def build(root,plan,when,config,selection=None,inspect_only=False):
     work=root/'product'
     receipt=root/'package.json'
-    head=prepare_tree(root,plan,when)
+    if inspect_only:
+        b.check((work/'dist/latest.json').is_file() and (work/'.git').is_file()
+                and b.git('rev-parse','HEAD',cwd=work).decode().strip()!=plan['base']['head'], 'artifact_changed')
+    head=prepare_tree(root,plan,when,selection)
     python=config['test_python']
     env={k:os.environ[k] for k in ('PATH','HOME','TMPDIR','LANG') if k in os.environ}
     env.update(PYTHONDONTWRITEBYTECODE='1',PYTHONPATH=config.get('dependency_dir',''))
@@ -233,9 +314,12 @@ def build(root,plan,when,config):
     if not receipt.exists():
         if (work/ABOUT_TEST).exists():
             command('-m','unittest','tests.test_about_release_2041',reason='about_contract_changed')
-        if not (work/'dist').exists():command('scripts/build_release_package.py','--version',plan['version'])
+        if not inspect_only and not (work/'dist').exists():command('scripts/build_release_package.py','--version',plan['version'])
         # A partial directory after a crash is not a request for another build.
     package=inspect_zip(work,head,plan['version'])
+    if selection:
+        expected=[line[2:].rstrip('.') for line in (work/'release_notes'/(plan['version']+'.md')).read_text().splitlines() if line.startswith('- ')]
+        b.check(package['public_notes']==expected,'artifact_changed')
     command('scripts/check_package_safety.py',str(work/'dist'/package['filename']))
     b.check(not b.git('status','--porcelain',cwd=work),'artifact_changed')
     atomic(receipt,encode(package),True)
@@ -261,7 +345,7 @@ def snapshot_channel(base,root=CHANNEL):
     return {name:hashlib.sha256(raw).hexdigest() for name,raw in values.items()}
 
 
-def candidate(root,run,channel=CHANNEL):
+def candidate(root,run,channel=CHANNEL,inspect_only=False):
     plan=run['plan']
     package=run['receipts']['package']
     dist=root/'product/dist'
@@ -276,7 +360,12 @@ def candidate(root,run,channel=CHANNEL):
                updater_apply=False,updater_product_PASS=False)
     desired={'latest.json':encode(candidate),'channel-state.json':encode(state)}
     expected=run['receipts']['preflight']['channel']
+    if inspect_only:
+        b.check((root/'channel-intent').read_text()==run['id']
+                and channel_state(channel)==desired
+                and sha(channel/'artifacts'/name)==package['sha256'],'candidate_conflict')
     for path,raw in channel_state(channel).items():
+        if inspect_only:b.check(raw==desired[path],'candidate_conflict')
         if raw==desired[path]:continue
         digest=hashlib.sha256(raw).hexdigest()
         b.check(digest==expected[path],'candidate_conflict')
@@ -284,10 +373,10 @@ def candidate(root,run,channel=CHANNEL):
         atomic(channel/'history'/f'{label}-v{plan["base"]["composition"][0]}-{digest}.json',raw,True)
     artifact=dist/name
     b.check(sha(artifact)==package['sha256'],'artifact_changed')
-    atomic(channel/'artifacts'/name,artifact.read_bytes(),True)
+    if not inspect_only:atomic(channel/'artifacts'/name,artifact.read_bytes(),True)
     for path,raw in desired.items():
         if (channel/path).read_bytes()!=raw:
-            b.check(sha(channel/path)==expected[path],'candidate_conflict')
+            b.check(not inspect_only and sha(channel/path)==expected[path],'candidate_conflict')
             atomic(channel/path,raw)
     b.check(channel_state(channel)==desired,'candidate_conflict')
     for url,data in [(LAN+'/latest.json',desired['latest.json']),(candidate['download_url'],artifact.read_bytes())]:

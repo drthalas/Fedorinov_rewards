@@ -73,6 +73,10 @@ def ready_message(r):
 
 
 def stop_reason(code):
+    if code in ('codex_stage_unavailable','codex_review_stopped','codex_attempts_exhausted'):
+        return 'Codex не подтвердил готовность изменений к выкладке. Заявка сохранена.'
+    if code=='preview_push_uncertain':return 'Не удалось подтвердить отправку ветки в Git. Повторная отправка остановлена.'
+    if code=='preview_stand_unavailable':return 'Не удалось открыть страницу стенда в браузере. Повторная выкладка не требуется.'
     if code=='codex_workspace_failed':return 'Не удалось подготовить изолированную среду Codex на Mac mini. Заявка сохранена.'
     if code in ('codex_terminal_unused','codex_failed','processing_timeout'):return 'Сессия Codex не смогла завершить работу. Заявка сохранена.'
     if code in ('codex_task_incomplete','codex_empty_change'):return 'Codex не подтвердил выполнение задачи после повторной проверки. Заявка сохранена.'
@@ -253,7 +257,7 @@ def complete_revision(s,payload):
             history[field]=b.pop(field,None)
         if history['accepted_at']:b['original_base']=b['deployed_head']
         b.update(confirmation_update=d['confirmation_update'],url=d['issue_url'])
-        for field in ('deployment_id','verified_revision','source_head','preview_url','data_preserved'):
+        for field in ('deployment_id','verified_revision','source_head','preview_url','data_preserved','assistant','recheck'):
             b.pop(field,None)
     b['history'].append(history)
     b.update(contract=payload['description'],tier=payload['tier'],base_head=b.get('deployed_head') or b.get('base_head'));b.pop('review_token',None)
@@ -279,6 +283,9 @@ class Facade:
 class PreviewWorker:
     def __init__(self,config):
         self.config=config;self.intake=Store(Path(config['intake_state']));self.state=DeliveryStore(Path(config['delivery_state']))
+        try:from .sergey_steward import Steward
+        except ImportError:from sergey_steward import Steward
+        self.steward=Steward(self.intake)
         self.owner=uuid.uuid4().hex;self.stop=threading.Event();self.adapters={};self.next_poll=0
         if config.get('general_queue') is not False or config.get('release') is not False or config.get('capabilities')!=['implement','railway_preview']:
             raise DeliveryBlocked('owner_preview_capability_violation')
@@ -296,6 +303,7 @@ class PreviewWorker:
             proof['closed']=True;proof_path.write_text(json.dumps(proof))
     def cancel(self):
         self.stop.set()
+        self.steward.cancel()
         for adapter in self.adapters.values():adapter.cancel()
     def claim(self):
         with self.intake.transaction():
@@ -428,6 +436,35 @@ class PreviewWorker:
                         'tier':body['tier'],'description':body['contract'],'branch':body['branch']}
             a=DynamicPreviewAdapter(Facade(self,r),c,self.credentials);self.adapters[key]=a
         return self.adapters[key]
+
+    def recover_preview(self,r,stage,body,code):
+        if (not getattr(self,'steward',None) or stage not in ('deploying','verifying')
+                or self.intake.meta('mini_railway_only')!='1' or not confirmed_mini(self.intake,r)):
+            return False
+        try:
+            from .sergey_steward import recovery_options
+        except ImportError:
+            from sergey_steward import recovery_options
+        deployment=self.state.operation(job_id(r),'deployment')
+        if not deployment or not recovery_options(stage,code,True,{}):return False
+        binding=bundle.fingerprint([job_id(r),r['contract_hash'],body['source_head'],deployment])
+        case=dict(stage=stage,intent=True,risk=body['tier'])
+        body['assistant']='diagnose'
+        if not self.update(r,stage,body):return True
+        try:
+            latest=self.adapter(r).status()['latestDeployment']
+            evidence=dict(ready=latest['status']=='SUCCESS',matched=latest['id']==deployment['body'].get('id'))
+            if stage=='verifying' and not evidence['matched']:return False
+        except Exception:
+            evidence=dict(offline=True)
+        result=self.steward.recover(binding,case,code,evidence)
+        if not result or result['action'] not in recovery_options(stage,code,True,evidence):return False
+        if self.state.operation(job_id(r),'deployment')!=deployment:return False
+        body.update(assistant='recheck',recheck=binding)
+        self.update(r,stage,body)
+        self.retry_after=time.time()+10
+        return True
+
     def tick(self):
         self.intake.set_meta('owner_preview_worker_heartbeat',str(time.time()));self.intake.set_meta('owner_preview_worker_mode',self.config['mode_id'])
         if self.intake.meta('owner_preview_only')!='1' or self.intake.meta('owner_preview_mode')!=self.config['mode_id']:return
@@ -491,6 +528,10 @@ class PreviewWorker:
                 if not self.update(r,'planning',body):return
                 self.sync(r,'working');return
             a=self.adapter(r);job={'id':job_id(r),'owner':r['owner'],'fence':r['fence'],'body':json.dumps(body)}
+            if body.get('recheck'):
+                deployment=self.state.operation(job_id(r),'deployment')
+                bundle.check(deployment and body['recheck']==bundle.fingerprint(
+                    [job_id(r),r['contract_hash'],body['source_head'],deployment]),'codex_receipt_changed')
             if stage in {'planning','implementing'}:
                 self.sync(r,'working')
                 body.update(a.implement(job));self.update(r,'deploying',body)
@@ -498,10 +539,17 @@ class PreviewWorker:
                 base=json.loads(self.intake.meta('owner_preview_base'))
                 if base.get('production_head') and not self.state.operation(job['id'],'deployment'):bundle.baseline(base)
                 result=a.deploy(job)
-                if result:body.update(result);self.update(r,'verifying',body)
+                if result:
+                    body.pop('recheck',None)
+                    body.update(result)
+                    self.update(r,'verifying',body)
+                elif body.pop('recheck',None):
+                    body.pop('assistant',None)
+                    self.update(r,stage,body)
             elif stage=='verifying':
                 body.update(a.verify(job));body['verified_revision']=r['revision'];body['preview_url']=self.config['origin']+body.get('preview_path','/legacy?tab=about');body['review_token']=uuid.uuid4().hex
                 base=json.loads(self.intake.meta('owner_preview_base'));base.update(current_deployment=body['deployment_id'],current_head=body['deployed_head']);self.intake.set_meta('owner_preview_base',json.dumps(base))
+                if body.pop('recheck',None) or body.get('assistant')=='recheck':body['assistant']='recovered'
                 self.sync(r,'review');self.update(r,'review',body)
                 self.intake.enqueue('preview-ready:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':ready_message(r)})
             elif stage=='accept_requested':
@@ -520,6 +568,9 @@ class PreviewWorker:
                 code='preview_verification_failed'
                 self.intake.event('preview_verify_error',job_id(r)+':'+type(error).__name__)
             if code=='paused':return
+            if self.recover_preview(r,stage,body,code):return
+            body.pop('assistant',None)
+            body.pop('recheck',None)
             body['blocker']=code;body['blocked_stage']=stage;need_owner=code in {'actual_diff_requires_owner_decision','protected_or_invalid_product_path','protected_or_network_change_requires_owner'}
             if not self.update(r,'needs_owner' if need_owner else 'blocked',body,active=0 if need_owner and not body.get('deployed_head') else r['active']):return
             self.intake.enqueue('preview-blocker:'+job_id(r)+':'+code,'telegram',{'chat_id':r['user_id'],'text':r['identifier']+' · '+stop_reason(code)})

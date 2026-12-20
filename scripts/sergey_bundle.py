@@ -483,6 +483,16 @@ def run(worker,op):
         validate(worker,op)
         tree,_=replay(worker,op['items'],base['production_head'])
         check(git('rev-parse',base['head']+'^{tree}').decode().strip()==tree)
+        if op['kind']=='review_bundle' and getattr(worker,'steward',None):
+            facts=dict(tiers=[i['tier'] for i in op['items']],tree_matches=True,
+                       revisions=[i['revision'] for i in op['items']])
+            try:from .sergey_intake import safe_text
+            except ImportError:from sergey_intake import safe_text
+            diff=git('diff','--no-ext-diff','--no-textconv','-U1',base['production_head'],base['head'],
+                     '--','backend/app','HELP_RU.md','README.md').decode(errors='replace')
+            worker.steward.request(fingerprint([op,tree]),'bundle',facts,
+                                   {'composition.diff':safe_text(diff[:80000]).encode()})
+            validate(worker,op)
     else:
         a=adapter(worker,op)
         built=worker.state.operation(key,'implementation')
@@ -512,6 +522,30 @@ def run(worker,op):
     finish(s,op,base,preview)
 
 
+def recheck_deployment(worker,op,code):
+    if not getattr(worker,'steward',None):return False
+    try:from .sergey_steward import recovery_options
+    except ImportError:from sergey_steward import recovery_options
+    key='bundle:'+op['id']
+    deployment=worker.state.operation(key,'deployment')
+    if not deployment or not worker.state.operation(key,'implementation'):return False
+    stage='verifying' if deployment['status']=='sent' else 'deploying'
+    options=recovery_options(stage,code,True,{})
+    if not options:return False
+    try:
+        guard(worker.intake,op)
+        result=worker.steward.recover(fingerprint([op,stage]),dict(stage=stage,intent=True),code,
+                                      dict(composition=True,verified_upload=stage=='verifying'))
+        if not result or result['action'] not in options:return False
+        guard(worker.intake,op)
+        if worker.state.operation(key,'deployment')!=deployment:return False
+        worker.intake.event('bundle_recheck',op['id'])
+        worker.retry_after=time.time()+10
+        return True
+    except Exception:
+        return False
+
+
 def tick(worker):
     s=worker.intake
     op=read(s,'bundle_op')
@@ -520,6 +554,7 @@ def tick(worker):
         run(worker,op)
     except Exception as error:
         code=str(error) if isinstance(error,DeliveryBlocked) and re.fullmatch('[a-z0-9_-]+',str(error)) else type(error).__name__
+        if recheck_deployment(worker,op,code):return True
         with s.transaction():
             if read(s,'bundle_op')!=op:return True
             s.event('bundle_failed',op['id']+':'+code)

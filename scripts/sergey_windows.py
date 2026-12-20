@@ -589,7 +589,9 @@ def verify(root,run,config,guard,req,header,intent,ready,finished):
     key=run['id']
     folder='ALE528-'+key
     package=run['receipts']['package']
-    if not intent.exists():
+    if run.get('recovery',{}).get('action')=='verify_installed':
+        b.check(intent==root/'apply-intent.json' and intent.is_file(),'windows_uncertain')
+    elif not intent.exists():
         secure,original=start_session(root,run,guard,req,header,ready,req['previous'],'capture')
         try:
             before=json.loads(ps(secure+r"""

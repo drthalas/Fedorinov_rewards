@@ -337,6 +337,35 @@ class DynamicPreviewAdapter(PreviewAdapter):
             return
         raise DeliveryBlocked(code)
 
+
+    def publish_preview(self,job,work,head,guide):
+        """A lost push response is a read of one pinned ref, never a second push."""
+        self.guard(job)
+        ref='refs/heads/'+self.pilot['branch']
+        intent=self.state.operation(job['id'],'preview_push')
+        expected=dict(head=head,ref=ref,contract=self.pilot['contract_hash'])
+        if intent and intent['body']!=expected:raise DeliveryBlocked('codex_receipt_changed')
+        try:
+            remote=self.git(work,'ls-remote','origin',ref)
+            if remote and remote.split()[0]==head:
+                self.state.operation(job['id'],'preview_push','done',expected)
+                return
+            if intent:raise DeliveryBlocked('preview_push_uncertain')
+            self.guard(job)
+            self.state.operation(job['id'],'preview_push','started',expected)
+            self.git(work,'push','origin',head+':'+ref)
+        except DeliveryBlocked as error:
+            if str(error) not in ('preview_git_ls_remote_origin_failed','preview_git_push_origin_failed',
+                                  'preview_push_uncertain'):raise
+            case=dict(stage='preview',intent=True,risk=self.pilot['tier'])
+            result=guide.recover(head,case,'preview_push_uncertain',dict(
+                attempted=bool(self.state.operation(job['id'],'preview_push'))))
+            if not result or result['action']!='reconcile':raise
+        self.guard(job)
+        remote=self.git(work,'ls-remote','origin',ref)
+        if not remote or remote.split()[0]!=head:raise DeliveryBlocked('preview_push_uncertain')
+        self.state.operation(job['id'],'preview_push','done',expected)
+
     def implement(self,job):
         self.guard(job);p=self.pilot;work=self.source_folder;revision=p['revision'];base=p['base_head']
         if self.intake.meta('mini_railway_only')=='1':
@@ -442,8 +471,20 @@ class DynamicPreviewAdapter(PreviewAdapter):
         if set(self.git(work,'diff','--name-only',base,head).splitlines())!=set(expected):
             raise DeliveryBlocked('recovered_product_paths_changed')
         self.guard(job)
-        remote=self.git(work,'ls-remote','origin','refs/heads/'+p['branch'])
-        if not remote or remote.split()[0]!=head:self.git(work,'push','origin','HEAD:refs/heads/'+p['branch'])
+        guide=getattr(getattr(self.state,'worker',None),'steward',None)
+        if guide and autonomous:
+            try:from .sergey_bundle import fingerprint
+            except ImportError:from sergey_bundle import fingerprint
+            key=fingerprint([job['id'],p['contract_hash'],head,proof['digest'],receipt['body']])
+            facts=dict(risk=level,independent_checks=True,paths=len(expected),interactive=plan.get('interactive',False))
+            guide.request(key,'preview',facts,{'accepted.diff':safe_text(diff[:60000]).encode()})
+            self.guard(job)
+            if self.git(work,'rev-parse','HEAD')!=head or self.git(work,'status','--porcelain'):
+                raise DeliveryBlocked('preview_tree_not_clean')
+            self.publish_preview(job,work,head,guide)
+        else:
+            remote=self.git(work,'ls-remote','origin','refs/heads/'+p['branch'])
+            if not remote or remote.split()[0]!=head:self.git(work,'push','origin','HEAD:refs/heads/'+p['branch'])
         docs=[e['path'] for e in plan['edits'] if e['path'].endswith('.md')]
         preview_path=plan['browser_path'] or ('/static/owner-preview-docs/'+urllib.parse.quote(docs[0],safe='/')+'.txt' if docs else '/legacy?tab=about')
         checked=self.state.operation(job['id'],'focused')['body']
@@ -520,6 +561,28 @@ class DynamicPreviewAdapter(PreviewAdapter):
             for path in [key,key.with_suffix('.pub'),discovered,discovered.with_suffix('.pub')]:path.unlink(missing_ok=True)
             proof.write_text(json.dumps({'fingerprint':fingerprint,'closed':True}))
 
+
+    def stand_browser(self,body):
+        # The model cannot supply browser code, credentials or arbitrary URLs here.
+        try:from .sergey_delivery_railway import ORIGIN
+        except ImportError:from sergey_delivery_railway import ORIGIN
+        if self.config['origin'].rstrip('/')!=ORIGIN:raise DeliveryBlocked('preview_identity_mismatch')
+        path=body['preview_path']
+        validate_route(dict(browser_path=path))
+        plan=json.loads((self.folder/f"plan-r{self.pilot['revision']}.json").read_text())
+        anchor=''
+        if path==plan.get('browser_path') and not plan.get('interactive') and not plan.get('browser_actions'):
+            anchor=plan.get('expect_text','')
+        auth=self.credentials['preview_auth']
+        spec=dict(path=path,anchor=anchor,username=auth['username'],password=auth['password'])
+        env={k:os.environ[k] for k in ('HOME','PATH','TMPDIR','LANG') if k in os.environ}
+        try:
+            result=subprocess.run(['node',str(Path(__file__).with_name('sergey_stand.cjs')),self.config['playwright_module']],
+                env=env,input=json.dumps(spec),capture_output=True,timeout=75,text=True)
+        except subprocess.TimeoutExpired:raise DeliveryBlocked('preview_stand_unavailable') from None
+        if result.returncode==2:raise DeliveryBlocked('preview_page_failed')
+        if result.returncode or result.stdout.strip()!='PASS':raise DeliveryBlocked('preview_stand_unavailable')
+
     def verify(self,job):
         self.guard(job);body=json.loads(job['body']);before=self.state.operation(job['id'],'before')['body'];after=self.fingerprint()
         for key in ['sqlite_snapshot','counts','media_check_scope','media_count','media_sha256','signing_state','auth_state']:
@@ -527,5 +590,12 @@ class DynamicPreviewAdapter(PreviewAdapter):
         status,raw=self.http('/preview/identity');identity=json.loads(raw)
         if (status!=200 or identity.get('source_head')!=body['source_head'] or not after.get('code_matches_manifest') or identity.get('delivery_issue')!=self.pilot['issue_id'] or identity.get('contract_revision')!=self.pilot['revision']):raise DeliveryBlocked('preview_identity_mismatch')
         if self.http('/health',False)[0]!=401 or self.http('/updates/check')[0]!=404:raise DeliveryBlocked('preview_auth_or_updater_guard_changed')
+        if getattr(getattr(self.state,'worker',None),'steward',None):
+            if self.status()['latestDeployment']['id']!=body['deployment_id']:
+                raise DeliveryBlocked('competing_deployment_after_upload')
+            self.stand_browser(body)
+            self.guard(job)
+            if self.status()['latestDeployment']['id']!=body['deployment_id']:
+                raise DeliveryBlocked('competing_deployment_after_upload')
         self.state.operation(job['id'],'verification','sent',{'before':before,'after':after})
         return {'deployed_head':body['source_head'],'data_preserved':True,'url':self.config['origin']}

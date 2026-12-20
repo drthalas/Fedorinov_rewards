@@ -183,11 +183,18 @@ class Adapter(LiveAdapter):
             if stage.startswith('notify_'):raise DeliveryBlocked('notification_uncertain') from None
             raise
 
+    def documentation(self,run):
+        return rc.editorial_options(run['plan'])
+
     def execute(self,stage,run):
         p=run['plan']
         if stage=='preflight':return self.preflight(p,run['scope'])
-        if stage=='package':return rc.build(self.root,p,run['at'],self.worker.config)
+        if stage=='package':
+            return rc.build(self.root,p,run['at'],self.worker.config,run.get('editorial'),
+                            inspect_only=run.get('recovery',{}).get('action')=='inspect_package')
         if stage=='channel':
+            if run.get('recovery',{}).get('action')=='inspect_channel':
+                return rc.candidate(self.root,run,inspect_only=True)
             active_channel=rc.snapshot_channel(p['base']['composition'][0]) if not (self.root/'channel-intent').exists() else None
             if active_channel:
                 b.check(active_channel==run['receipts']['preflight']['channel'],'candidate_conflict')
