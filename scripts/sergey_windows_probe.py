@@ -1,6 +1,7 @@
 """Runs under Public Current's Python after approval. stdout contains only non-secret evidence."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -71,6 +72,19 @@ def database(path,backup=None):
 
 def main():
     root=Path(r'C:\Users\codex\Desktop\Fedorinov Rewards - Public Current')
+    if sys.argv[1:2]==['browser']:
+        # Acknowledge the normal BAT open-browser request. The worker starts
+        # the isolated Edge profile once the server identity is verified.
+        # A non-zero exit makes webbrowser.open fall back to the user's browser.
+        # On error leave the handshake absent instead, so the worker fails closed.
+        try:
+            require(Path.cwd().resolve()==root and sys.argv[2:] in (['http://127.0.0.1:8080'],['http://127.0.0.1:8080/']))
+            folder=Path(os.environ['LOCALAPPDATA'])/'FedorinovRewards'/Path(__file__).parent.name
+            with (folder/'browser.json').open('x') as out:
+                json.dump(dict(at=time.time()),out)
+        except (OSError,KeyError,RuntimeError):
+            pass
+        return
     sys.path.insert(0,str(root))
     from backend.app.config import get_base_settings
     from backend.app.version import APP_VERSION
@@ -80,7 +94,7 @@ def main():
     directory=Path(__file__).resolve().parent
     request=json.loads((directory/'request.json').read_text(encoding='utf-8'))
     stage=sys.argv[1]
-    require(stage in ('backup','post','capture','stop','replacement','verify_launch','recheck'))
+    require(stage in ('backup','post','capture','stop','replacement','verify_launch','recheck','manual_post'))
     def get(path):
         with urllib.request.urlopen('http://127.0.0.1:8080/'+path,timeout=12) as response:
             return json.load(response)
@@ -94,7 +108,7 @@ def main():
     if stage=='stop':
         stop_verified(root,request,identity,sys.argv[2],get)
         return
-    if stage in ('replacement','post','recheck'):
+    if stage in ('replacement','post','recheck','manual_post'):
         source=directory
         if stage=='recheck':
             source=directory.parent/('ALE528-'+request['prior_execution'])
@@ -114,6 +128,13 @@ def main():
                     and last['new_pid']!=before['pid'] and last['new_pid']==request['replacement_pid'])
         else:
             require(last['new_pid']==identity['pid'] and last['instance_token']==identity['instance_token'])
+        if stage=='manual_post':
+            from backend.app.services.runtime_identity import runtime_registry_dir
+            # The supervisor creates this log when the update is scheduled,
+            # before installation and restart. Use Windows time on both sides.
+            logs=(runtime_registry_dir()/'logs').glob('update-bootstrap-*.log')
+            started=[int(f.stem.split('-')[-1])/1000 for f in logs if f.stem.split('-')[-1].isdigit()]
+            require(len([t for t in started if t>=before['at']])==1 and max(started)-before['at']<180)
         if stage=='replacement':
             print(token)
             return

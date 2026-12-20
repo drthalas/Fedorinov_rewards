@@ -316,8 +316,9 @@ def snapshot(s,user):
         ticket=st.get('launch_ticket',{})
         if plan and ticket.get('plan')==out['plan_id'] and ticket.get('scope')==s.meta('telegram_release_enabled') and ticket.get('expires',0)>time.time():
             lines=['Релиз '+plan['version']+' · '+plan['risk']]+[i['number']+' · '+i['title'] for i in plan['items']]
-            lines.append('Бот зарезервирует стенд и соберёт кандидат. На свободном компьютере COPEW-04C68047F он проверит резервную копию и установит обновление через штатную программу.')
             auto=plan['risk']<='T2'
+            lines.append('Бот соберёт кандидат, проверит резервную копию и автоматически обновит программу на свободном стенде Windows.' if auto
+                         else 'После сборки кандидата выберите автоматическую или личную проверку на Windows.')
             lines.append('При успешной проверке бот автоматически обновит main, опубликует эту версию в GitHub и уведомит Сергея и Александра.' if auto
                          else 'После проверки Windows для публикации потребуется отдельное решение Александра.')
             text='\n\n'.join(lines)
@@ -622,7 +623,7 @@ def mutate(s,user,p,*,release_reader):
                 try:releases.start(s,user,st.pop('launch_ticket'),request_id)
                 except DeliveryBlocked:raise Invalid(409,'Проверка состава устарела. Откройте релиз заново.') from None
                 st.update(view=['release',s.meta('bundle_release_lock')],stack=[['root'],['bundle']])
-            elif cmd in ('retry_release','authorize_public','verified_release','report_release'):
+            elif cmd in releases.WINDOWS_ACTIONS or cmd in ('retry_release','authorize_public','verified_release','report_release'):
                 version=st['view'][1]
                 if cmd=='report_release':
                     require(policy.accepting(s),policy.PAUSED)

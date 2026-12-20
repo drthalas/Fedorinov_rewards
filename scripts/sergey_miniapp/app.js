@@ -374,8 +374,9 @@ function renderAutoArchive(option,entry){
 }
 function renderReleaseActions(){
   for(const entry of state.actions){
-    if(['review_bundle','reconcile','list','launch','retry_release','authorize_public','verified_release','report_release'].includes(entry.command)){
-      const button=actionButton(entry.label,entry.command,entry.command==='report_release'?'secondary':'primary');
+    if(['review_bundle','reconcile','list','launch','retry_release','authorize_public','verified_release','report_release',
+        'windows_auto','windows_manual','manual_pass','manual_fail','refresh_backup'].includes(entry.command)){
+      const button=actionButton(entry.label,entry.command,['report_release','windows_manual','manual_fail'].includes(entry.command)?'secondary':'primary');
       if(entry.command==='launch')button.dataset.launch='true';
       screen.append(button);
     }

@@ -14,6 +14,8 @@ except ImportError:
 PILOT='1d8931231ed39628fbf604ed9eb3c6b978bb13c9'
 VERSION='2.0.41'
 KEY='telegram_release:'
+PARKED=('blocked','approval','complete','choose_windows','manual_review','manual_refresh')
+WINDOWS_ACTIONS=('windows_auto','windows_manual','manual_pass','manual_fail','refresh_backup')
 STEPS={
     'preflight':'Проверка состава и версии',
     'package':'Сборка релиз-кандидата',
@@ -33,6 +35,11 @@ STEPS={
     'complete':'Опубликован'
 }
 ERRORS={
+    'manual_launch':'Запустите start_windows.bat из Public Current на COPEW-04C68047F. Откройте приложение в Edge. Дождитесь сообщения о резервной копии перед установкой.',
+    'manual_update':'Копия проверена. В течение трёх минут в Edge откройте «О программе» → «Проверить обновления» → «Обновить». Дождитесь перезапуска и оставьте программу открытой для сверки.',
+    'manual_refresh':'Нужна свежая резервная копия. Не нажимайте «Обновить» до завершения проверки.',
+    'manual_rejected':'Александр отклонил результат проверки. Публикация запрещена.',
+    'manual_invalid':'Не удалось связать ручную проверку с подтверждённым кандидатом. Публикация остановлена.',
     'bundle_production_changed':'Версия продукта изменилась. Нужна сверка с ручным выпуском.',
     'bundle_preview_changed':'На стенде другая сборка. Нужно заново проверить состав.',
     'bundle_changed':'Изменились состав или приёмки. Требуется сверка.',
@@ -168,6 +175,23 @@ def runs(s):
     return [json.loads(row[0]) for row in s.db.execute("SELECT value FROM meta WHERE key GLOB 'telegram_release:[0-9]*' ORDER BY rowid DESC")]
 
 
+def windows_binding(run):
+    p=run['plan']
+    package=run['receipts']['package']
+    return b.fingerprint([run['id'],p['stamp'],p['version'],package['head'],package['sha256']])
+
+
+def windows_mode(s,run):
+    choice=run.get('windows_choice')
+    if run['plan']['risk']<='T2':
+        b.check(not choice,'manual_invalid')
+        return 'auto'
+    b.check(choice and choice['user']==owner(s)==run['actor'] and choice['mode'] in ('manual','auto')
+            and choice['artifact']==windows_binding(run)
+            and s.meta(f"mini-action:{choice['user']}:"+choice['request'])=='windows_'+choice['mode'],'manual_invalid')
+    return choice['mode']
+
+
 def card(s,user,run):
     plan=run['plan']
     public='publish' in run['receipts']
@@ -179,13 +203,35 @@ def card(s,user,run):
     if run['status']=='blocked':label='Опубликован с ошибкой' if public else 'Выпуск приостановлен'
     if run['status']=='waiting':label='Ожидает проверки Windows' if run['stage']=='windows' or error in ('windows_busy','windows_offline') else 'Повторная сверка'
     progress=step if error else ''
-    if not error and run['receipts'].get('windows',{}).get('cleanup'):
-        progress='Проверка Windows завершена. Тестовые процессы закрыты.'
+    gate=run['receipts'].get('windows',{})
+    if not error and gate.get('cleanup'):
+        progress=('Windows · '+gate['previous']+' → '+gate['version']+
+                  '. Проверены перезапуск, код и данные. Стенд свободен.')
     if error:
         progress+='\n'+ERRORS.get(error,'Не удалось завершить этап. Нужна проверка Александра.')
         if user==owner(s) and run.get('detail'):progress+='\n'+run['detail']
     actions=[]
-    if run['status']=='blocked' and user==owner(s):
+    if run['status']=='choose_windows':
+        label='Выбор проверки Windows'
+        progress='Кандидат собран. Способ проверки выбирает Александр. Для публикации потребуется отдельное разрешение.'
+        if user==owner(s):
+            actions.extend([('Проверить автоматически','windows_auto'),('Проверю самостоятельно','windows_manual')])
+    if run['status']=='manual_review':
+        label='Ожидает личной проверки'
+        progress='Переход с '+plan['base']['composition'][0]+' на '+plan['version']+' подтверждён. Код и данные сверены.'
+        if user==owner(s):
+            progress+=' Проверьте изменения, карточки и фотографии в Edge. Закройте вкладки приложения. Подтверждение завершит проверенный сервер без публикации.'
+            actions.extend([('Проверил, всё работает','manual_pass'),('Есть проблема','manual_fail')])
+    if run['status']=='manual_refresh':
+        label='Нужна свежая копия'
+        if user==owner(s):actions.append(('Обновить резервную копию','refresh_backup'))
+    if run['status']=='waiting' and error in ('manual_launch','manual_update'):
+        label='Ручная проверка Windows'
+        progress=ERRORS[error] if user==owner(s) else 'Проверяет Александр.'
+    if run['stage']=='windows' and run['status']=='running' and run.get('windows_choice',{}).get('mode')=='manual':
+        label='Сверяем состояние Windows'
+        progress='Дождитесь указаний в этой карточке. Бот не запускает установку в ручном режиме.'
+    if run['status']=='blocked' and user==owner(s) and error!='manual_rejected':
         actions.append(('Повторить сверку','retry_release'))
     if run['stage']=='authorize' and run['status']=='approval' and user==owner(s):
         actions.append(('Разрешить публикацию','authorize_public'))
@@ -196,7 +242,7 @@ def card(s,user,run):
         if policy.role(s,user)=='sergey' and not feedback:
             actions.extend([('Обновил, всё работает','verified_release'),('Сообщить о проблеме','report_release')])
     if run['status']=='approval' and user==owner(s):
-        progress='Установлена версия '+plan['version']+'. Обновление и данные проверены. Публикация отправит проверенный пакет в GitHub и уведомления обоим получателям.'
+        progress='Windows обновлён с '+run['receipts']['windows']['previous']+' до '+plan['version']+'. Проверены перезапуск, файлы и сохранность данных. Публикация отправит проверенный пакет в GitHub и уведомления обоим получателям.'
     visible=[i for i in plan['items'] if user==owner(s) or i['user']==user]
     if public and not visible:
         visible=[dict(number='Изменение',title=line) for line in run['receipts']['package'].get('public_notes',[])]
@@ -218,7 +264,20 @@ def respond(s,user,version,cmd,request_id):
         notify(s,'feedback:'+version,owner(s),'Версия '+version+(' · Сергей подтвердил, что всё работает.' if ok else ' · Сергей сообщил о проблеме.'))
         return
     b.check(user==owner(s) and s.meta('bundle_release_lock')==version)
-    if cmd=='authorize_public':
+    if cmd in WINDOWS_ACTIONS:
+        active(s,run)
+        b.check(run['plan']['risk']>'T2' and run['actor']==user,'manual_invalid')
+        decision=dict(request=request_id,user=user,at=time.time(),artifact=windows_binding(run))
+        if cmd in ('windows_manual','windows_auto'):
+            b.check(run['status']=='choose_windows' and run['stage']=='channel' and not run.get('windows_choice'))
+            run['windows_choice']=dict(decision,mode=cmd.split('_')[1])
+        elif cmd=='refresh_backup':
+            b.check(run['status']=='manual_refresh' and run['stage']=='windows' and windows_mode(s,run)=='manual')
+            run['refresh_backup']=decision
+        else:
+            b.check(run['status']=='manual_review' and run['stage']=='windows' and windows_mode(s,run)=='manual')
+            run['manual_review']=dict(decision,passed=cmd=='manual_pass',proof=b.fingerprint(run['manual_proof']))
+    elif cmd=='authorize_public':
         b.check(run['status']=='approval' and run['stage']=='authorize' and 'windows' in run['receipts'])
         run['production']=dict(request=request_id,user=user,at=time.time(),artifact=b.fingerprint(run['receipts']['windows']))
     else:
@@ -232,13 +291,18 @@ class Wait(Exception):
     pass
 
 
-def require_pass(run):
+def require_installation(run,gate):
     p=run['plan']
-    gate=run['receipts']['windows']
     package=run['receipts']['package']
     b.check(gate.get('sha256')==package['sha256'] and gate.get('package_head')==package['head']
             and gate.get('previous')==p['base']['composition'][0] and gate.get('version')==p['version']
-            and all(gate.get(k) is True for k in ('backup','writers','restart','data','parity','ui','success')),'windows_failed')
+            and all(gate.get(k) is True for k in ('backup','writers','restart','data','parity')),'windows_failed')
+
+
+def require_pass(run):
+    gate=run['receipts']['windows']
+    require_installation(run,gate)
+    b.check(gate.get('ui') is True and gate.get('success') is True,'windows_failed')
     b.check(gate.get('cleanup') is True,'windows_cleanup')
 
 
@@ -253,6 +317,19 @@ def active(s,run):
             and b.can_review(s,run['actor'],p['items']) and p['actor']==run['actor']
             and b.fingerprint(b.read(s,'bundle_hold'))==p['review'])
     b.check(max(i['tier'] for i in p['items'])==p['risk'])
+    if run['stage'] not in ('preflight','package') and run.get('status')!='choose_windows':
+        mode=windows_mode(s,run)
+        if run.get('refresh_backup'):
+            refresh=run['refresh_backup']
+            b.check(mode=='manual' and refresh['user']==owner(s) and refresh['artifact']==windows_binding(run)
+                    and s.meta(f"mini-action:{refresh['user']}:"+refresh['request'])=='refresh_backup','manual_invalid')
+        if mode=='manual' and ('windows' in run['receipts'] or run.get('manual_review')):
+            decision=run.get('manual_review')
+            b.check(decision and decision['user']==owner(s) and decision['artifact']==windows_binding(run)
+                    and decision['proof']==b.fingerprint(run['manual_proof'])
+                    and s.meta(f"mini-action:{decision['user']}:"+decision['request'])==
+                    ('manual_pass' if decision['passed'] else 'manual_fail'),'manual_invalid')
+            if 'windows' in run['receipts']:b.check(decision['passed'],'manual_rejected')
     b.check(s.meta('paused')!='1' and s.meta('delivery_paused')!='1','paused')
 
 
@@ -282,7 +359,7 @@ def tick(worker,adapter):
     version=s.meta('bundle_release_lock')
     if not version:return False
     run=b.read(s,KEY+version)
-    if not run or run['status'] in ('blocked','approval','complete') or run.get('retry_at',0)>time.time():return True
+    if not run or run['status'] in PARKED or run.get('retry_at',0)>time.time():return True
     stage=run['stage']
     def save():
         b.write(s,KEY+version,run)
@@ -305,6 +382,11 @@ def tick(worker,adapter):
             if stage in list(STEPS)[5:]:
                 require_pass(run)
                 b.check('authorize' in run['receipts'])
+                if run['plan']['risk']>'T2':
+                    approval=run.get('production',{})
+                    b.check(approval.get('user')==owner(s) and approval.get('artifact')==b.fingerprint(run['receipts']['windows'])
+                            and s.meta(f"mini-action:{approval['user']}:"+approval['request'])=='authorize_public',
+                            'manual_invalid')
             adapter.check(run)
             receipt=adapter.reconcile(stage,run)
             if receipt is None:
@@ -324,11 +406,27 @@ def tick(worker,adapter):
             if stage in ('notify_primary','notify_copy'):b.check(receipt.get('message_id'),'notification_uncertain')
         with s.transaction():
             active(s,run)
+            if stage=='windows' and windows_mode(s,run)=='manual':
+                if not run.get('manual_review'):
+                    require_installation(run,receipt)
+                    b.check(receipt.get('cleanup') is False and receipt.get('runtime') and receipt.get('ui') is False
+                            and receipt.get('success') is False and receipt.get('binding')==windows_binding(run),'manual_invalid')
+                    run.update(status='manual_review',manual_proof=receipt,error=None,retry_at=0)
+                    notify(s,'manual:'+run['id'],owner(s),'Версия '+version+' установлена. Проверьте результат и отметьте его в карточке релиза.')
+                    save()
+                    return True
+                b.check(run['manual_review']['passed'],'manual_rejected')
+                b.check(all(receipt.get(k)==v for k,v in run['manual_proof'].items() if k!='cleanup')
+                        and receipt.get('cleanup') is True,'manual_invalid')
+                receipt=dict(receipt,ui=True,success=True,review=run['manual_review']['request'])
             run['receipts'][stage]=receipt
             if stage=='windows':require_pass(run)
             run['events'].append(dict(stage=stage,at=time.time()))
             run.update(stage=list(STEPS)[list(STEPS).index(stage)+1],error=None,retry_at=0,status='running')
             run.pop('since',None)
+            if stage=='package' and run['plan']['risk']>'T2':
+                run['status']='choose_windows'
+                notify(s,'choose:'+run['id'],owner(s),'Кандидат '+version+' собран. Выберите способ проверки Windows в карточке релиза.')
             if run['stage']=='complete':
                 complete(s,run)
                 run['status']='complete'
@@ -339,10 +437,16 @@ def tick(worker,adapter):
         code=str(exc) if isinstance(exc,(DeliveryBlocked,Wait)) and re.fullmatch('[a-z_]{1,80}',str(exc)) else 'check_failed'
         retry=isinstance(exc,Wait) or type(exc).__name__ in ('ReadRetry','ApiError','TimeoutExpired','URLError')
         if retry and not isinstance(exc,Wait):code='remote_unavailable'
-        if run.get('error')!=code and code in ('windows_verify_timeout','windows_installing'):
+        if code=='manual_refresh':
+            run.update(status='manual_refresh',error=code,retry_at=0)
+            save()
+            return True
+        if run.get('error')!=code and code in ('windows_verify_timeout','windows_installing','manual_launch','manual_update'):
             run['since']=time.time()
+            if code in ('manual_launch','manual_update'):
+                notify(s,code+':'+run['id']+run.get('refresh_backup',{}).get('request',''),owner(s),'Версия '+version+'. '+ERRORS[code])
         run.setdefault('since',time.time())
-        retry=retry and (code in ('windows_busy','windows_offline','windows_cleanup_wait') or time.time()-run['since']<600)
+        retry=retry and (code in ('windows_busy','windows_offline','windows_cleanup_wait','manual_launch','manual_update') or time.time()-run['since']<600)
         run.update(error=code,detail=getattr(exc,'detail',''),status='waiting' if retry else 'blocked',retry_at=time.time()+20)
         if not retry:
             run['events'].append(dict(stage=stage,at=time.time(),error=code))

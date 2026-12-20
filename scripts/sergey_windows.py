@@ -34,7 +34,12 @@ function Busy { Write-Output 'BUSY';exit 0 }
 function Bat-Instances {
  $scheduler=New-Object -ComObject 'Schedule.Service'
  $scheduler.Connect()
- $scheduler.GetFolder('\').GetTask($task.TaskName).GetInstances(0) | ForEach-Object { $_ }
+ $target=$task.TaskName
+ if($botBat){
+  if(!(Get-ScheduledTask -TaskName $botBat -ErrorAction SilentlyContinue)){return}
+  $target=$botBat
+ }
+ $scheduler.GetFolder('\').GetTask($target).GetInstances(0) | ForEach-Object { $_ }
 }
 function Require-Runtime {
  if($listener.Count -ne 1 -or $listener[0].LocalAddress -ne '127.0.0.1' -or $other.Count -or $session.Count -ne 1){Busy}
@@ -115,7 +120,8 @@ def edge(mode,req,config,prepared=None,intent=None):
         args=['node',str(Path(__file__).with_name('sergey_release_edge.cjs')),
               config['playwright_module'],str(port),mode,req['version'],req['sha256'],
               'yes' if req['version']==release.VERSION else 'no',
-              *([str(prepared),str(intent)] if prepared else [])]
+              *([str(prepared),str(intent)] if prepared else []),
+              *([json.dumps(req.get('checks',[]),ensure_ascii=False)] if mode=='verify' else [])]
         try:
             r=subprocess.run(args,capture_output=True,timeout=240 if mode=='verify' else 150)
             lines=r.stderr.decode(errors='replace').strip().splitlines()
@@ -160,6 +166,45 @@ def ensure_idle(host):
         wait=release.Wait('windows_busy')
         wait.detail=busy_reason(host)
         raise wait
+
+
+def prepare_stand(directory,config,guard):
+    """Reconcile only a prior, proven bot session. Never clear a port by PID."""
+    host=probe()
+    if not host['busy']:return host
+    for folder in sorted(directory.parent.iterdir(),reverse=True):
+        if folder==directory or folder.is_symlink() or not re.fullmatch(r'\d+\.\d+\.\d+',folder.name):continue
+        ready=folder/'bat-intent.json'
+        if not ready.is_file() or (folder/'cleanup-complete.json').exists():continue
+        task=json.loads(ready.read_text()).get('task','')
+        if not re.fullmatch(r'ALE528-[a-f0-9]{32}-BAT',task):continue
+        key=task[7:-4]
+        verified=folder/('windows-verified-'+key+'.json')
+        if not verified.is_file():continue
+        proof=json.loads(verified.read_text())
+        req=json.loads((folder/'request.json').read_text())
+        b.check(proof['execution']==key and proof['request']==b.fingerprint(req)
+                and proof['receipt']['sha256']==req['sha256'] and proof['receipt']['success']
+                and proof['runtime']==(folder/'updated-runtime').read_text(),'windows_cleanup')
+        _,header=execution_paths(task[:-4])
+        owned=ps(header+checked_files(folder)+r"""
+$launch=Get-Content (Join-Path $dir 'launch.json') -Raw|ConvertFrom-Json
+if($launch.name -ne $name -or !$launch.guid){Busy}
+Require-BotBat
+$current=@(Bat-Instances)
+if($current.Count -ne 1 -or [string]$current[0].InstanceGuid -ne $launch.guid){Busy}
+if($listener.Count){
+ $post=$true
+ Require-Runtime
+}
+'OWNED'
+""")
+        b.check(owned=='OWNED','windows_cleanup')
+        guard()
+        cleanup(folder,header+"$post=$true\n",req,config,proof)
+        candidate.atomic(folder/'cleanup-complete.json',candidate.encode(dict(execution=key)),True)
+        return probe()
+    return host
 
 
 def checked_files(root):
@@ -243,6 +288,11 @@ if($t){
  if($t.Actions.Execute -ne $edge -or $t.Actions.Arguments -notlike ('*--user-data-dir='+$edgeProfile+' *')){throw 'foreign_task'}
  Unregister-ScheduledTask -TaskName $name -Confirm:$false
 }
+if($botBat -and (Get-ScheduledTask -TaskName $botBat -ErrorAction SilentlyContinue)){
+ Require-BotBat
+ if(@(Bat-Instances).Count){Busy}
+ Unregister-ScheduledTask -TaskName $botBat -Confirm:$false
+}
 if(@(Bat-Instances).Count -or (Get-NetTCPConnection -State Listen -LocalPort 8080,19241 -ErrorAction SilentlyContinue)){Busy}
 if(Get-CimInstance Win32_Process|Where-Object {
  ($_.ProcessId -eq $launch.cmd -and [string]$_.CreationDate.Ticks -eq $launch.born) -or
@@ -306,6 +356,17 @@ function Require-Edge {
     $browser[0].SessionId -ne $session[0] -or $browser[0].ExecutablePath -ne $edge -or
     $browser[0].CommandLine -notlike ('*--user-data-dir='+$edgeProfile+' *')){throw 'foreign_edge'}
 }
+$botBat=$name+'-BAT'
+# Only this interactive task inherits the browser adapter. The ordinary task
+# and the product's BAT, Python files and .env remain unchanged.
+$browserCmd='.venv/Scripts/python.exe -I -B C:/FedorinovGate/Evidence/'+$name+'/sergey_windows_probe.py browser %s'
+$batArgs='/d /c set "BROWSER='+$browserCmd+'" && call "'+$bat+'"'
+function Require-BotBat {
+ $bt=Get-ScheduledTask -TaskName $botBat
+ if($bt.Actions.Execute -ne 'cmd.exe' -or $bt.Actions.WorkingDirectory -ne $root -or
+    $bt.Actions.Arguments -cne $batArgs -or $bt.Principal.LogonType -ne 'Interactive' -or
+    $bt.Principal.RunLevel -ne 'Limited'){throw 'wrong_bot_bat'}
+}
 '''
     return remote,header
 
@@ -352,6 +413,14 @@ def perform(root,run,config,guard):
     folder='ALE528-'+key
     req=dict(files=package['files'],version=package['version'],sha256=package['sha256'],
              previous=run['plan']['base']['composition'][0],url=candidate.LAN+'/artifacts/'+package['filename'])
+    if not (root/'request.json').exists():
+        checks=about_checks(root,run['plan'].get('items',[]))
+        if checks:req['checks']=checks
+    else:
+        recorded=json.loads((root/'request.json').read_text())
+        if 'checks' in recorded:
+            req['checks']=about_checks(root,run['plan'].get('items',[]))
+            b.check(req==recorded,'artifact_changed')
     remote,header=execution_paths(folder)
     intent=apply_record(root,key,req)
     ready=root/'bat-intent.json'
@@ -370,7 +439,7 @@ def perform(root,run,config,guard):
     if finished.exists():
         proof=json.loads(finished.read_text())
         b.check(proof['execution']==key and proof['request']==b.fingerprint(req),'windows_cleanup')
-        return cleanup(root,header+"$post=$true\n",req,config,proof)
+        return finish_session(root,header,req,config,proof)
     try:
         return verify(root,run,config,guard,req,header,intent,ready,finished)
     except DeliveryBlocked as error:
@@ -384,6 +453,31 @@ def perform(root,run,config,guard):
         candidate.atomic(failure,candidate.encode(proof),True)
         cleanup(root,header+"$post=$true\n",req,config,proof)
         raise
+
+
+def finish_session(root,header,req,config,proof):
+    result=cleanup(root,header+"$post=$true\n",req,config,proof)
+    candidate.atomic(root/'cleanup-complete.json',candidate.encode(dict(execution=proof['execution'])),True)
+    return result
+
+
+def about_checks(root,items):
+    """Only plain visible labels, never commands, selectors or URLs from a task."""
+    checks=[]
+    for item in items:
+        rev=item['revision']
+        path=root.parent.parent/'tasks'/item['number']/f'build-r{rev}'/f'plan-r{rev}.json'
+        plan=json.loads(path.read_text())
+        if plan['browser_path']!='/legacy?tab=about' or plan['browser_actions']:continue
+        text=plan['expect_text'].strip()
+        if not re.fullmatch(r'[\w .«»–—()-]{1,120}',text):continue
+        for edit in plan['edits']:
+            if edit['path']!=candidate.TEMPLATE:continue
+            for kind,fragment in [('term','<dt>'+text+'</dt>'),('role','<p class="about-team-role">'+text+'</p>')]:
+                if edit['new']==fragment:
+                    b.check(fragment in (root/'product'/candidate.TEMPLATE).read_text(),'artifact_changed')
+                    checks.append([kind,text])
+    return checks
 
 
 def start_session(root,run,guard,req,header,ready,expected_version,capture):
@@ -409,15 +503,23 @@ if((Get-Item $dir).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'pa
                              capture_output=True,timeout=40)
             b.check(not r.returncode,'windows_failed')
         guard()
-        candidate.atomic(ready,candidate.encode(dict(at=time.time(),task=check['task'])),True)
-        ps(header+r"""
+        candidate.atomic(ready,candidate.encode(dict(at=time.time(),task=folder+'-BAT')),True)
+        ps(header+checked_files(root)+r"""
 if($writers.Count -or $listener.Count -or $session.Count -ne 1){Busy}
 if((Get-FileHash $bat).Hash -ne 'BAT_HASH'){throw 'bat_changed'}
-if(@(Bat-Instances).Count -or (Test-Path (Join-Path $dir 'launch.json'))){Busy}
+if($task.State.ToString() -ne 'Ready' -or (Get-ScheduledTask -TaskName $botBat -ErrorAction SilentlyContinue) -or
+   (Test-Path (Join-Path $dir 'launch.json')) -or (Test-Path $work)){Busy}
+if(Select-String -Path (Join-Path $root '.env') -Pattern '^\s*(export\s+)?BROWSER\s*=' -Quiet){throw 'browser_override'}
+New-Item -ItemType Directory -Path $work | Out-Null
+if((Get-Item $work).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'profile_path'}
+$action=New-ScheduledTaskAction -Execute 'cmd.exe' -WorkingDirectory $root -Argument $batArgs
+$principal=New-ScheduledTaskPrincipal -UserId 'codex' -LogonType Interactive -RunLevel Limited
+Register-ScheduledTask -TaskName $botBat -Action $action -Principal $principal|Out-Null
+Require-BotBat
 $scheduler=New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
 $start=[DateTime]::Now
-$instance=$scheduler.GetFolder('\').GetTask($task.TaskName).Run($null)
+$instance=$scheduler.GetFolder('\').GetTask($botBat).Run($null)
 if(!$instance.InstanceGuid){throw 'missing_instance'}
 $launch=[pscustomobject]@{name=$name;guid=[string]$instance.InstanceGuid;start=[string]$start.Ticks;cmd=0;born=''}
 $launch|ConvertTo-Json -Compress|Set-Content (Join-Path $dir 'launch.json') -Encoding UTF8
@@ -426,6 +528,8 @@ $launch|ConvertTo-Json -Compress|Set-Content (Join-Path $dir 'launch.json') -Enc
     if ps(header+r"""
 if(!$listener.Count){'STARTING';exit}
 Require-Runtime
+Require-BotBat
+if(!(Test-Path (Join-Path $work 'browser.json'))){'STARTING';exit}
 $launch=Get-Content (Join-Path $dir 'launch.json') -Raw|ConvertFrom-Json
 $current=@(Bat-Instances)
 if($launch.name -ne $name -or $current.Count -ne 1 -or [string]$current[0].InstanceGuid -ne $launch.guid){throw 'wrong_launch'}
@@ -441,8 +545,7 @@ $launch.born=[string]$cur.CreationDate.Ticks
 $launch|ConvertTo-Json -Compress|Set-Content (Join-Path $dir 'launch.json') -Encoding UTF8
 if(!(Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)){
  if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){Busy}
- if(Test-Path $work){throw 'profile_exists'}
- New-Item -ItemType Directory -Path $work -Force | Out-Null
+ if(Test-Path $edgeProfile){throw 'profile_exists'}
  if((Get-Item $work).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'profile_path'}
  $argsEdge='--user-data-dir='+$edgeProfile+' --remote-debugging-address=127.0.0.1 --remote-debugging-port=19241 --no-first-run --disable-features=msEdgeFirstRunExperience --new-window http://127.0.0.1:8080/legacy?tab=about'
  $action=New-ScheduledTaskAction -Execute $edge -Argument $argsEdge -WorkingDirectory $work
@@ -542,4 +645,111 @@ if($LASTEXITCODE -ne 0){throw 'post'}
                 backup_sha=before['backup'],backup=True,writers=True,restart=True,parity=True,data=True,ui=True,success=True)
     proof=dict(execution=key,request=b.fingerprint(req),runtime=after['runtime'],receipt=receipt)
     candidate.atomic(finished,candidate.encode(proof),True)
-    return cleanup(root,header,req,config,proof)
+    return finish_session(root,header,req,config,proof)
+
+
+def manual(root,run,guard):
+    """Observe the owner's BAT and updater. Never launch, click or close their browser."""
+    package=run['receipts']['package']
+    b.check(run['plan']['risk'] in ('T3','T4') and run['windows_choice']['mode']=='manual'
+            and run['windows_choice']['artifact']==release.windows_binding(run),'manual_invalid')
+    folder='ALE528-'+run['id']
+    remote,header=execution_paths(folder)
+    req=dict(files=package['files'],version=package['version'],sha256=package['sha256'],
+             previous=run['plan']['base']['composition'][0],url=candidate.LAN+'/artifacts/'+package['filename'])
+    b.check(not (root/'bat-intent.json').exists() and not (root/'apply-intent.json').exists(),'manual_invalid')
+    request=root/'request.json'
+    prepared=root/'manual-staged'
+    refresh=run.get('refresh_backup')
+    if refresh:
+        b.check(refresh['artifact']==release.windows_binding(run) and re.fullmatch('[a-f0-9-]{36}',refresh['request']),'manual_invalid')
+    saved=root/('manual-before-'+refresh['request']+'.json' if refresh else 'manual-before.json')
+    finished=root/'manual-checked.json'
+    if not prepared.exists():
+        guard()
+        candidate.atomic(request,candidate.encode(req),True)
+        ps(header+r"""
+New-Item -ItemType Directory -Force -Path $dir|Out-Null
+if((Get-Item $dir).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'path'}
+""")
+        for local in (request,Path(__file__).with_name('sergey_windows_probe.py')):
+            result=subprocess.run(['scp',*SSH[1:],str(local),HOST+':C:/FedorinovGate/Evidence/'+folder+'/'+local.name],
+                                  capture_output=True,timeout=40)
+            b.check(result.returncode==0,'windows_failed')
+        candidate.atomic(prepared,b.fingerprint(req).encode(),True)
+    b.check(prepared.read_text()==b.fingerprint(req) and request.read_bytes()==candidate.encode(req),'manual_invalid')
+    secure=header+checked_files(root)+r"""
+if((Get-FileHash $bat).Hash -ne 'BAT_HASH'){throw 'wrong_bat'}
+if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){Busy}
+""".replace('BAT_HASH',run['receipts']['preflight']['bat'])
+    if finished.exists():
+        result=json.loads(finished.read_text())
+        b.check(result['binding']==release.windows_binding(run),'manual_invalid')
+        if not run.get('manual_review'):return result
+        b.check(run['manual_proof']==result,'manual_invalid')
+        guard()
+        # Explicit owner handoff covers only this proven replacement runtime.
+        status=ps(secure+r"""
+$post=$true
+if($listener.Count){
+ Require-Runtime
+ if(Get-NetTCPConnection -LocalPort 8080 -State Established -ErrorAction SilentlyContinue){'CLIENT';exit}
+ $out=& $exe -B (Join-Path $dir 'sergey_windows_probe.py') stop 'RUNTIME_HASH'
+ if($LASTEXITCODE -ne 0 -or $out -ne 'STOPPED'){throw 'stop_failed'}
+}
+if(Get-NetTCPConnection -LocalPort 8080,19241 -State Listen -ErrorAction SilentlyContinue){Busy}
+if(Get-CimInstance Win32_Process|Where-Object {$_.Name -match '^(python(w|[0-9.]*)?|sqlite.*|msaccess|dotnet|node)\.exe$'}){Busy}
+'CLEAN'
+""".replace('RUNTIME_HASH',result['runtime']),timeout=90)
+        if status=='CLIENT':
+            wait=release.Wait('windows_cleanup_wait')
+            wait.detail='Закройте вкладки проверяемого приложения на Windows. Ваш браузер останется открыт.'
+            raise wait
+        b.check(status=='CLEAN','windows_cleanup')
+        return dict(result,cleanup=True,ports_released=[8080,19241])
+    if not saved.exists():
+        state=ps(secure+r"""
+if(!$listener.Count){'WAIT';exit}
+Require-Runtime
+$cur=$all|Where-Object ProcessId -eq $listener[0].OwningProcess
+for($i=0;$i -lt 6 -and $cur -and $cur.Name -ne 'cmd.exe';$i++){
+ $cur=$all|Where-Object ProcessId -eq $cur.ParentProcessId
+}
+if(!$cur -or $cur.Name -ne 'cmd.exe' -or $cur.CommandLine -notlike ('*'+$bat+'*') -or
+   $cur.SessionId -ne $session[0] -or $cur.CreationDate.ToUniversalTime().Ticks -lt START_TICKS){throw 'wrong_bat'}
+$prior=@($writers|Where-Object {$_.CommandLine -like '*runtime_bootstrap.py*--wait*'}|ForEach-Object {[pscustomobject]@{pid=$_.ProcessId;born=$_.CreationDate.Ticks}})
+ConvertTo-Json -InputObject $prior -Compress|Set-Content (Join-Path $dir 'bootstrap.json') -Encoding UTF8
+& $exe -B (Join-Path $dir 'sergey_windows_probe.py') backup
+if($LASTEXITCODE -ne 0){throw 'backup'}
+""".replace('START_TICKS',str(621355968000000000+int(run['windows_choice']['at']*10000000))),300)
+        if state=='WAIT':raise release.Wait('manual_launch')
+        before=json.loads(state)
+        b.check(before['version']==req['previous'] and before['backup'] and abs(time.time()-before['at'])<180,'backup_failed')
+        candidate.atomic(saved,candidate.encode(before),True)
+        raise release.Wait('manual_update')
+    before=json.loads(saved.read_text())
+    state=ps(secure+r"""
+$post=$true
+$status=Get-Content (Join-Path $root 'updates\update_status.json') -Raw|ConvertFrom-Json
+if($status.status -eq 'running'){'INSTALLING';exit}
+if($status.status -eq 'error'){throw 'update_error'}
+if(!$listener.Count){'WAIT';exit}
+Require-Runtime
+if($listener[0].OwningProcess -eq OLD_PID){'WAIT';exit}
+& $exe -B (Join-Path $dir 'sergey_windows_probe.py') manual_post
+if($LASTEXITCODE -ne 0){throw 'post'}
+""".replace('OLD_PID',str(int(before['pid']))),300)
+    if state=='WAIT':
+        if time.time()-before['at']>=180:raise release.Wait('manual_refresh')
+        raise release.Wait('manual_update')
+    if state=='INSTALLING':raise release.Wait('windows_installing')
+    after=json.loads(state)
+    b.check(before['pid']!=after['pid'] and before['db']==after['db'] and before['backup']
+            and before['version']==req['previous'] and after['version']==req['version']
+            and re.fullmatch('[a-f0-9]{64}',after['runtime']),'windows_failed')
+    result=dict(binding=release.windows_binding(run),runtime=after['runtime'],previous=before['version'],
+                version=after['version'],sha256=req['sha256'],package_head=package['head'],
+                backup_sha=before['backup'],backup=True,writers=True,restart=True,parity=True,data=True,
+                ui=False,success=False,cleanup=False)
+    candidate.atomic(finished,candidate.encode(result),True)
+    return result

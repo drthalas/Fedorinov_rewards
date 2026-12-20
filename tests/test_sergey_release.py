@@ -179,11 +179,155 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaises(DeliveryBlocked):cycle.proposal(self.s,11)
         self.send('home')
         self.start()
+        self.assertEqual(self.advance()['status'],'choose_windows')
+        self.assertNotIn('channel',self.api.calls)
+        with self.assertRaises(flow.Invalid):self.send('windows_auto',11)
+        self.send('windows_auto')
         self.assertEqual(self.advance()['status'],'approval')
         self.assertNotIn('merge',self.api.calls)
         with self.assertRaises(flow.Invalid):self.send('authorize_public',11)
         self.send('authorize_public')
         self.assertEqual(self.advance()['status'],'complete')
+
+    def test_owner_manual_review_is_not_publication_and_survives_restart(self):
+        self.assign(22,'T4')
+        self.start()
+        self.assertEqual(self.advance()['status'],'choose_windows')
+        options=self.send('windows_manual')
+        stale=self.payload.copy()
+        with self.assertRaises(flow.Invalid):self.send('windows_auto')
+        self.s.db.close()
+        self.s=Store(self.path)
+        self.worker.intake=self.s
+        self.assertEqual(flow.mutate(self.s,22,stale,release_reader=None)['version'],options['version'])
+        self.advance(1)
+        run=self.record()
+        self.assertEqual(run['stage'],'windows')
+        receipt=dict(binding=cycle.windows_binding(run),runtime='d'*64,sha256='sha',package_head='product',
+                     previous='2.0.40',version='2.0.41',backup=True,writers=True,restart=True,parity=True,
+                     ui=False,data=True,success=False,cleanup=False)
+        self.api.applied['windows']=receipt
+        self.assertEqual(self.advance()['status'],'manual_review')
+        with self.assertRaises(flow.Invalid):self.send('authorize_public')
+        with self.assertRaises(flow.Invalid):self.send('manual_pass',11)
+        self.send('manual_pass')
+        self.api.applied['windows']=dict(receipt,cleanup=True)
+        self.assertEqual(self.advance()['status'],'approval')
+        self.assertNotIn('merge',self.api.calls)
+        self.send('authorize_public')
+        self.assertEqual(self.advance()['status'],'complete')
+        self.assertEqual(self.api.calls.count('merge'),1)
+
+    def test_windows_choice_cannot_cross_artifacts(self):
+        self.assign(22,'T3')
+        self.start()
+        self.advance()
+        self.send('windows_auto')
+        run=self.record()
+        run['receipts']['package']['sha256']='changed'
+        b.write(self.s,cycle.KEY+'2.0.41',run)
+        self.assertEqual(self.advance()['error'],'manual_invalid')
+        self.assertNotIn('channel',self.api.calls)
+
+    def test_manual_bat_waits_for_backup_and_never_uses_automatic_apply(self):
+        self.assign(22,'T4')
+        self.start()
+        self.advance()
+        self.send('windows_manual')
+        self.advance(1)
+        run=self.record()
+        run['receipts']['package'].update(version='2.0.41',files={},filename='test.zip')
+        run['receipts']['preflight']['bat']='expected'
+        before=dict(pid=21,db='same',backup='verified',version='2.0.40',at=time.time())
+        after=dict(pid=23,db='same',version='2.0.41',runtime='e'*64)
+        replies=['','WAIT',json.dumps(before),'INSTALLING',json.dumps(after),'CLIENT','CLEAN']
+        with patch.object(windows,'ps',side_effect=replies) as ps,patch.object(windows,'edge') as edge, \
+                patch.object(windows.subprocess,'run',return_value=SimpleNamespace(returncode=0)):
+            for waiting in ('manual_launch','manual_update','windows_installing'):
+                with self.assertRaisesRegex(cycle.Wait,waiting):
+                    windows.manual(self.root,run,lambda:None)
+            proof=windows.manual(self.root,run,lambda:None)
+            self.assertFalse(proof['success'])
+            self.assertFalse(proof['cleanup'])
+            self.assertEqual(windows.manual(self.root,run,lambda:None),proof)
+            run.update(manual_proof=proof,manual_review={'passed':True})
+            with self.assertRaisesRegex(cycle.Wait,'windows_cleanup_wait'):
+                windows.manual(self.root,run,lambda:None)
+            self.assertTrue(windows.manual(self.root,run,lambda:None)['cleanup'])
+            self.assertFalse(any('Start-ScheduledTask' in x.args[0] for x in ps.call_args_list))
+            edge.assert_not_called()
+            self.assertFalse((self.root/'apply-intent.json').exists())
+
+    def test_manual_failure_cannot_authorize_or_publish(self):
+        self.assign(22,'T3')
+        self.start()
+        self.advance()
+        self.send('windows_manual')
+        self.advance(1)
+        run=self.record()
+        receipt=dict(binding=cycle.windows_binding(run),runtime='d'*64,sha256='sha',package_head='product',
+                     previous='2.0.40',version='2.0.41',backup=True,writers=True,restart=True,parity=True,
+                     ui=False,data=True,success=False,cleanup=False)
+        self.api.applied['windows']=receipt
+        self.assertEqual(self.advance()['status'],'manual_review')
+        self.send('manual_fail')
+        self.api.applied['windows']=dict(receipt,cleanup=True)
+        self.assertEqual(self.advance()['error'],'manual_rejected')
+        for cmd in ('manual_pass','authorize_public','retry_release'):
+            with self.assertRaises(flow.Invalid):self.send(cmd)
+        self.assertNotIn('merge',self.api.calls)
+
+    def test_expired_manual_copy_waits_for_owner_and_binds_refresh(self):
+        self.assign(22,'T4')
+        self.start()
+        self.advance()
+        self.send('windows_manual')
+        self.advance(1)
+        with patch.object(self.api,'execute',side_effect=cycle.Wait('manual_refresh')):
+            self.assertEqual(self.advance()['status'],'manual_refresh')
+        with self.assertRaises(flow.Invalid):self.send('refresh_backup',11)
+        self.send('refresh_backup')
+        run=self.record()
+        cycle.active(self.s,run)
+        run['refresh_backup']['artifact']='other'
+        with self.assertRaises(DeliveryBlocked):cycle.active(self.s,run)
+
+    def test_high_risk_approval_is_rechecked_before_merge(self):
+        self.assign(22,'T4')
+        self.start()
+        self.advance()
+        self.send('windows_auto')
+        self.assertEqual(self.advance()['status'],'approval')
+        self.send('authorize_public')
+        run=self.advance(1)
+        self.assertEqual(run['stage'],'merge')
+        run['receipts']['windows']['backup_sha']='changed'
+        b.write(self.s,cycle.KEY+'2.0.41',run)
+        self.assertEqual(self.advance()['status'],'blocked')
+        self.assertNotIn('merge',self.api.calls)
+
+    def test_previous_bot_cleanup_requires_proven_owner_and_success(self):
+        previous=self.root/'2.0.41'
+        previous.mkdir()
+        current=self.root/'2.0.42'
+        key='c'*32
+        req=dict(sha256='sha')
+        (previous/'bat-intent.json').write_text(json.dumps(dict(task='ALE528-'+key+'-BAT')))
+        (previous/'request.json').write_text(json.dumps(req))
+        (previous/'updated-runtime').write_text('b'*64)
+        busy=dict(busy=True)
+        with patch.object(windows,'probe',return_value=busy),patch.object(windows,'cleanup') as close, \
+                patch.object(windows,'ps',return_value='not-owned') as ps:
+            self.assertEqual(windows.prepare_stand(current,{},lambda:None),busy)
+            ps.assert_not_called()
+            (previous/('windows-verified-'+key+'.json')).write_text(json.dumps(dict(
+                execution=key,request=b.fingerprint(req),runtime='b'*64,receipt=dict(sha256='sha',success=True))))
+            with self.assertRaises(DeliveryBlocked):windows.prepare_stand(current,{},lambda:None)
+            close.assert_not_called()
+            ps.return_value='OWNED'
+            windows.prepare_stand(current,{},lambda:None)
+            windows.prepare_stand(current,{},lambda:None)
+            close.assert_called_once()
 
     def test_changed_contract_invalidates_consent(self):
         self.assign(11,'T4')

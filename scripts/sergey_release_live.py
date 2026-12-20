@@ -191,7 +191,7 @@ class Adapter(LiveAdapter):
             active_channel=rc.snapshot_channel(p['base']['composition'][0]) if not (self.root/'channel-intent').exists() else None
             if active_channel:
                 b.check(active_channel==run['receipts']['preflight']['channel'],'candidate_conflict')
-            host=windows.probe()
+            host=windows.prepare_stand(self.root,self.worker.config,lambda:cycle.active(self.worker.intake,run))
             windows.ensure_idle(host)
             b.check(host['bat']==run['receipts']['preflight']['bat'] and
                     host['version']=='APP_VERSION = "'+p['base']['composition'][0]+'"','windows_failed')
@@ -201,6 +201,8 @@ class Adapter(LiveAdapter):
             def guard():
                 cycle.active(self.worker.intake,run)
                 self.check(run)
+            if cycle.windows_mode(self.worker.intake,run)=='manual':
+                return windows.manual(self.root,run,guard)
             return windows.perform(self.root,run,self.worker.config,guard)
         if stage=='linear':return self.linear_results(run,True)
         if stage=='parity':raise cycle.Wait('public_parity_pending')
@@ -227,7 +229,7 @@ def service(worker):
     version=s.meta('bundle_release_lock')
     if version:
         record=b.read(s,cycle.KEY+version)
-        if record.get('status') in ('approval','blocked') or record.get('retry_at',0)>time.time():return True
+        if record.get('status') in cycle.PARKED or record.get('retry_at',0)>time.time():return True
         try:adapter=Adapter(worker,version)
         except Exception:
             record.update(status='blocked',error='integration_unavailable')

@@ -88,7 +88,15 @@ const origin='http://127.0.0.1:8080';
   }else{
     assert.equal(mode,'verify');
     step('version');
-    assert((await page.locator('dt').filter({hasText:'Текущая версия'}).locator('+ dd').innerText()).startsWith(version));
+    const about=page.locator('.legacy-about-tab');
+    assert.equal((await about.locator('dt').filter({hasText:'Текущая версия'}).locator('+ dd').innerText()).split('·')[0].trim(),version);
+    async function labels(){
+      for(const [kind,text] of JSON.parse(prepared||'[]')){
+        const element=about.locator(kind==='term'?'dt':'.about-team-role');
+        await element.and(page.getByText(text,{exact:true})).waitFor({state:'visible'});
+      }
+    }
+    await labels();
     if(pilot==='yes'){
       assert.equal(await page.locator('dt').filter({hasText:/^Commit$/i}).count(),0);
       await page.getByText('Режим работы',{exact:true}).first().waitFor();
@@ -114,6 +122,7 @@ const origin='http://127.0.0.1:8080';
     assert(loaded);
     step('return');
     await visit(origin+'/legacy?tab=about');
+    await labels();
   }
   step('done');
   console.log('PASS');
