@@ -238,6 +238,23 @@ class QueueTests(unittest.TestCase):
         files,_,tier=proposed_files(work,[{'path':'backend/app/static/view.js','old':'old();','new':'render();'}]);self.assertEqual(tier,'T2')
         with self.assertRaises(DeliveryBlocked):proposed_files(work,[{'path':'backend/app/static/view.js','old':'old();','new':'UPDATE person SET fio=1'}])
 
+    def test_only_read_probes_retry_transient_failure(self):
+        from unittest.mock import patch
+        from urllib.error import URLError
+        from scripts.sergey_preview_executor import DynamicPreviewAdapter,PreviewAdapter
+        adapter=DynamicPreviewAdapter.__new__(DynamicPreviewAdapter)
+        with patch('scripts.sergey_preview_executor.time.sleep'),patch.object(PreviewAdapter,'http') as get:
+            get.side_effect=[URLError(ConnectionRefusedError()),(503,b''),(200,b'ok'),(401,b''),(404,b'')]
+            self.assertEqual(adapter.http('/preview/identity'),(200,b'ok'))
+            self.assertEqual(adapter.http('/health',False)[0],401)
+            self.assertEqual(adapter.http('/updates/check')[0],404)
+            self.assertEqual(get.call_count,5)
+            get.reset_mock()
+            get.side_effect=TimeoutError
+            with self.assertRaisesRegex(DeliveryBlocked,'preview_probe_unavailable'):
+                adapter.http('/preview/identity')
+            self.assertEqual(get.call_count,4)
+
     def test_inferred_page_uses_only_unique_registered_get_and_retains_original(self):
         from scripts.sergey_preview_executor import resolve_plan,template_route
         work=self.root/'source'

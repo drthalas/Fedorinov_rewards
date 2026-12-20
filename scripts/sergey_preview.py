@@ -68,6 +68,8 @@ def ready_message(r):
 
 
 def stop_reason(code):
+    if code=='preview_probe_unavailable':return 'Стенд не отвечает на проверку версии или доступа. Повторная выкладка не требуется.'
+    if code=='preview_verification_failed':return 'Не удалось завершить сверку сборки на стенде. Проверим уже загруженную версию.'
     if code=='preview_page_missing':return 'Страница для проверки не найдена (404). Нужно сверить адрес с меню программы.'
     if code=='preview_page_failed':return 'Не удалось открыть страницу при проверке изменения. Заявка сохранена.'
     if code=='preview_browser_failed':return 'Браузер не подтвердил ожидаемый результат на странице. Заявка сохранена.'
@@ -489,6 +491,9 @@ class PreviewWorker:
             self.intake.set_meta('owner_preview_status','Linear временно недоступен; тот же checkpoint сохранён')
         except Exception as error:
             code=str(error) if re.fullmatch('[a-z_]+',str(error)) else 'preview_operation_failed'
+            if stage=='verifying' and code=='preview_operation_failed':
+                code='preview_verification_failed'
+                self.intake.event('preview_verify_error',job_id(r)+':'+type(error).__name__)
             if code=='paused':return
             body['blocker']=code;body['blocked_stage']=stage;need_owner=code in {'actual_diff_requires_owner_decision','protected_or_invalid_product_path','protected_or_network_change_requires_owner'}
             if not self.update(r,'needs_owner' if need_owner else 'blocked',body,active=0 if need_owner and not body.get('deployed_head') else r['active']):return

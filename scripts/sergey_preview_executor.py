@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
+import urllib.error
 
 try:
     from .sergey_delivery_railway import PreviewAdapter,FINGERPRINT,media_check_mode
@@ -169,6 +170,20 @@ def check_plan(plan,files,originals,tier):
 
 
 class DynamicPreviewAdapter(PreviewAdapter):
+    def http(self,path,authenticated=True):
+        # Only the read-only preview probes can retry. A negative guard
+        # response (401/404) is evidence and must reach the caller unchanged.
+        if path not in ('/preview/identity','/health','/updates/check'):
+            return super().http(path,authenticated)
+        for delay in (1,3,6,None):
+            try:
+                status,data=super().http(path,authenticated)
+                if status not in (502,503,504):return status,data
+            except (urllib.error.URLError,ConnectionError,TimeoutError):
+                pass
+            if delay is None:raise DeliveryBlocked('preview_probe_unavailable')
+            time.sleep(delay)
+
     def __init__(self,state,config,credentials):
         super().__init__(state,config,credentials)
         self.source_folder=self.folder/'source'
