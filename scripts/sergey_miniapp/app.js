@@ -404,11 +404,7 @@ function taskListRow(task,command) {
   return row;
 }
 function renderHeaderMenu() {
-  const release = state.view[0] === 'release';
-  const options = release
-    ? state.actions.filter(entry => entry.command==='unfreeze')
-    : state.draft_options;
-  draftMenu.querySelector('summary').setAttribute('aria-label', release ? 'Действия с релизом' : 'Действия черновика');
+  const options = state.draft_options;
   draftMenu.hidden = !options.length;
   if (draftMenu.hidden) draftMenu.open = false;
   draftMenuContent.replaceChildren();
@@ -502,6 +498,7 @@ function render() {
         line.append(el('span',item.number,'task-number'),el('p',item.title));
         panel.append(line);
       }
+      if(release.progress)panel.append(el('p',release.progress,'muted release-hint'));
       if(release.remaining && !release.pending){
         panel.append(el('p','Осталось принять или отправить в архив '+taskCount(release.remaining)+'.','muted release-hint'));
       }

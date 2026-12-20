@@ -282,6 +282,8 @@ class PreviewWorker:
             if (r['user_id']!=self.config['owner_id'] and not (self.intake.meta('mini_railway_only')=='1' and confirmed_mini(self.intake,r))) or json.loads(r['body'])['mode']!=self.config['mode_id']:raise DeliveryBlocked('preview_mode_job_mismatch')
             if r['stage'] in {'feedback','review','needs_owner','revision_sync'}:return r
             if r['owner']!=self.owner and r['lease_until']>time.time():return None
+            if not r['active'] and r['stage']=='queued':
+                bundle.extend(self.intake,r)
             self.intake.db.execute('UPDATE preview_queue SET active=1,owner=?,fence=fence+?,lease_until=? WHERE draft_id=?',
                 (self.owner,0 if r['owner']==self.owner else 1,time.time()+30,r['draft_id']))
             return row(self.intake,r['draft_id'])
@@ -291,6 +293,13 @@ class PreviewWorker:
             while not self.stop.wait(5):s.db.execute('UPDATE preview_queue SET lease_until=? WHERE owner=? AND active=1 AND lease_until>?',(time.time()+30,self.owner,time.time()))
         finally:s.db.close()
     def update(self,r,stage,body=None,active=None):
+        if active==0 and stage in ('cancelled','needs_owner'):
+            with self.intake.transaction():
+                changed=self._update(r,stage,body,active)
+                if changed:bundle.cancel_extension(self.intake,r)
+                return changed
+        return self._update(r,stage,body,active)
+    def _update(self,r,stage,body,active):
         return self.intake.db.execute('UPDATE preview_queue SET stage=?,body=?,active=?,updated=? WHERE draft_id=? AND revision=? AND fence=? AND stage=?',
             (stage,json.dumps(body if body is not None else json.loads(r['body'])),r['active'] if active is None else active,time.time(),r['draft_id'],r['revision'],r['fence'],r['stage'])).rowcount==1
     def issue(self,r):
@@ -370,6 +379,7 @@ class PreviewWorker:
                 raise DeliveryBlocked('accepted_preview_no_longer_deployed')
             if not self.update(r,'accepted',body,active=0):return
             base.update(head=req['head'],composition=body['composition'])
+            bundle.accept_extension(self.intake,r,base,body.get('preview_url'))
             self.intake.set_meta('owner_preview_base',json.dumps(base))
             self.intake.set_meta('owner_preview_status','Принято на тестовом стенде.')
             self.intake.event('mini_railway_accepted',key)

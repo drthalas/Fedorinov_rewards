@@ -69,7 +69,7 @@ class BundleTests(unittest.TestCase):
         base=dict(self.base,head='clean',current_head='clean',current_deployment='clean-dep',
                   composition=['2.0.40','ALE-101'],bundle_revision=1,bundle_head='clean')
         bundle.finish(self.s,op,base,'https://example.invalid')
-        self.assertTrue(bundle.reserved(self.s))
+        self.assertFalse(bundle.reserved(self.s))
         self.assertEqual(flow.row(self.s,'ALE-102')['stage'],'accepted')
         self.assertEqual([x['number'] for x in bundle.parts(self.s,base)],['ALE-101'])
         with self.assertRaises(DeliveryBlocked):bundle.finish(self.s,op,base,'')
@@ -79,7 +79,7 @@ class BundleTests(unittest.TestCase):
         self.assertFalse(self.send('task:ALE-102')['actions'])
         with self.assertRaises(flow.Invalid):self.send('archive:ALE-102')
 
-    def test_first_decision_reserves_whole_preview_without_manual_freeze(self):
+    def test_only_inflight_operation_reserves_preview(self):
         state=self.send('bundle')
         self.assertEqual(state['tasks'],[])
         self.assertNotIn('ALE-101',json.dumps(state))
@@ -96,7 +96,7 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(len(op['items']),2)
         self.assertIsNone(PreviewWorker.claim(self.worker))
         bundle.finish(self.s,op,self.base,'https://example.invalid')
-        self.assertIsNone(PreviewWorker.claim(self.worker))
+        self.assertFalse(bundle.reserved(self.s))
         with self.assertRaises(flow.Invalid):self.send('publish')
         with self.assertRaises(flow.Invalid):self.send('review_bundle')
         self.send('show_bugs')
@@ -118,13 +118,89 @@ class BundleTests(unittest.TestCase):
         self.assertIn(dict(label='Открыть стенд релиза',command='bundle_stand'),detail['actions'])
         with self.assertRaises(flow.Invalid):self.send('publish')
         with self.assertRaises(flow.Invalid):self.send('review_bundle')
-        self.send('unfreeze')
-        bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'')
+        with self.assertRaises(flow.Invalid):self.send('unfreeze')
         self.assertFalse(bundle.reserved(self.s))
+
+    def start_extension(self):
+        for kind,n in [('include','ALE-101'),('include','ALE-102'),('review_bundle',None)]:
+            op=bundle.request(self.s,22,kind,n)
+            bundle.finish(self.s,op,self.base,'https://example.invalid')
+        n='ALE-103'
+        text='## Описание\n\nЕщё одна задача'
+        digest=bundle.contract_hash(text)
+        self.s.save(dict(id=n,issue_id=n,user_id=22,kind='task',state='created',tier='T1',revision=1,
+                        analysis=dict(title='Ещё одна задача'),issue_url='https://example.invalid/'+n,mini=True))
+        b=dict(tier='T1',mode='demo',contract=text,history=[],confirmation_update='create')
+        self.s.db.execute("INSERT INTO preview_queue VALUES(?,22,?,?,1,1,?,'queued',0,NULL,0,0,?,0)",
+                          (n,n,n,digest,json.dumps(b)))
+        self.s.enqueue('linear:'+n,'linear',dict(mini=True,draft_id=n,id=n))
+        self.s.db.execute("UPDATE outbox SET status='sent',result=? WHERE key=?",(json.dumps(dict(id=n,identifier=n)),'linear:'+n))
+        w=PreviewWorker.__new__(PreviewWorker)
+        w.intake=self.s
+        w.config=dict(mode_id='demo',owner_id=22,linear_states=dict(review='review'))
+        w.owner='test-worker'
+        w.state=self.worker.state
+        return w
+
+    def test_reviewed_bundle_allows_next_task_and_preserves_choices_across_restart(self):
+        w=self.start_extension()
+        self.assertFalse(bundle.tick(w))
+        self.s.set_meta('bundle_release_lock','test-execution')
+        self.assertIsNone(w.claim())
+        self.s.set_meta('bundle_release_lock','')
+        r=w.claim()
+        self.assertEqual(r['identifier'],'ALE-103')
+        self.assertFalse(bundle.read(self.s,'bundle_hold').get('reviewed'))
+        self.assertEqual(self.send('bundle')['releases'][0]['label'],'Формируется')
+        self.assertEqual(self.send('release:current')['release_card']['progress'],'ALE-103 · В очереди')
+        with self.assertRaises(flow.Invalid):self.send('review_bundle')
+        self.s.db.close()
+        self.s=w.intake=Store(self.path)
+        self.assertEqual(w.claim()['fence'],r['fence'])
+        b=json.loads(r['body'])
+        b.update(source_head='new',deployed_head='new',deployment_id='dep3',verified_revision=1,
+                 review_token='r3',validated=dict(hash=r['contract_hash'],revision=1),preview_url='https://example.invalid/new',
+                 composition=self.base['composition']+['ALE-103'])
+        bundle.write(self.s,'owner_preview_base',dict(self.base,current_head='new',current_deployment='dep3'))
+        w.update(r,'review',b)
+        detail=flow.snapshot(self.s,22)
+        self.assertEqual([x['number'] for x in detail['release_card']['items']],['ALE-101','ALE-102'])
+        self.assertEqual(detail['preview'],b['preview_url'])
+        self.assertFalse(detail['release_card']['reviewed'])
+        self.send('list')
+        self.assertEqual(self.send('task:ALE-103')['task']['token'],'r3')
+        with patch.object(flow,'live_build',return_value=True):self.send('accept')
+        r=w.claim()
+        adapter=Mock()
+        adapter.status.return_value=dict(latestDeployment=dict(id='dep3',status='SUCCESS'))
+        adapter.http.return_value=(200,json.dumps(dict(source_head='new',delivery_issue='ALE-103',contract_revision=1)))
+        w.finish_mini_acceptance(r,json.loads(r['body']),dict(state=dict(id='review')),adapter)
+        result=bundle.inspect(self.s,22)
+        self.assertEqual([i['included'] for i in result['items']],[True,True,False])
+        self.assertFalse(result['reviewed'])
+        self.assertNotIn('review_bundle',dict(result['commands']).values())
+        self.send('back')
+        self.send('include:ALE-103')
+        next_base=bundle.read(self.s,'owner_preview_base')
+        bundle.finish(self.s,bundle.read(self.s,'bundle_op'),next_base,b['preview_url'])
+        self.assertEqual(self.send('back')['release_card']['label'],'Ожидает подтверждения')
+        self.send('review_bundle')
+        bundle.finish(self.s,bundle.read(self.s,'bundle_op'),next_base,b['preview_url'])
+        self.assertTrue(bundle.inspect(self.s,22)['reviewed'])
+        self.assertFalse(bundle.reserved(self.s))
+
+    def test_canceled_extension_leaves_inclusions_without_publishing(self):
+        w=self.start_extension()
+        r=w.claim()
+        w.update(r,'cancelled',active=0)
+        result=bundle.inspect(self.s,22)
+        self.assertEqual([i['included'] for i in result['items']],[True,True])
+        self.assertFalse(result['reviewed'])
+        self.assertNotIn('editing',bundle.read(self.s,'bundle_hold'))
 
     def test_decisions_are_per_item_and_cannot_release_a_subset(self):
         state=self.send('bundle')
-        self.assertEqual(state['releases'][0]['label'],'Черновик')
+        self.assertEqual(state['releases'][0]['label'],'Формируется')
         self.send('home')
         self.send('list')
         with self.assertRaises(flow.Invalid):self.send('include:ALE-102')
@@ -164,7 +240,7 @@ class BundleTests(unittest.TestCase):
         base=dict(self.base,head='clean',current_head='clean',current_deployment='clean-dep',
                   composition=['2.0.40','ALE-102'],bundle_revision=2,bundle_head='clean')
         bundle.finish(self.s,bundle.read(self.s,'bundle_op'),base,'https://example.invalid')
-        self.assertFalse(bundle.inspect(self.s,22)['items'][0]['included'])
+        self.assertTrue(bundle.inspect(self.s,22)['items'][0]['included'])
         self.assertFalse(bundle.read(self.s,'bundle_hold').get('reviewed'))
 
     def test_include_checks_actual_build_without_deployment(self):

@@ -134,7 +134,7 @@ def task_info(s,user):
             active=s.db.execute('SELECT identifier FROM preview_queue WHERE active=1 AND draft_id!=?',(d['id'],)).fetchone()
             action='Проверка заявки приостановлена. Повторно отправлять её не нужно.' if b.get('validation_error') else ('Стенд занят. Задача ожидает своей очереди.' if active else 'Проверяем постановку перед началом работы.')
         if stage=='queued' and bundle.reserved(s):
-            action='Проверяем состав выпуска. После возврата к разработке очередь продолжит работу.'
+            action='Идёт выпуск релиза.' if s.meta('bundle_release_lock') else 'Завершается проверка состава. Очередь продолжит работу автоматически.'
         bound=binding(s,user,d['id']) if d.get('mini') else None
         if stage in ('feedback','revision_sync') and d.get('mini'):
             pending=load(s,user)['drafts'].get(d['id'])
@@ -179,11 +179,13 @@ def release_cards(group,tasks):
         pending=group.get('pending')
         reviewed=group['reviewed']
         label={'include':'Добавляем задачу…','archive':'Обновляем состав…',
-               'review_bundle':'Подтверждаем состав…','unfreeze':'Возвращаемся к разработке…'}.get(pending)
+               'review_bundle':'Подтверждаем состав…','developing':'Формируется'}.get(pending)
         if not label:
-            label='Состав подтверждён и готов к публикации' if reviewed else 'Ожидает подтверждения' if len(selected)==len(items) else 'Черновик'
+            label='Состав подтверждён и готов к публикации' if reviewed else 'Ожидает подтверждения' if len(selected)==len(items) else 'Формируется'
         cards['current']=dict(title=title,base=base,label=label,items=selected,
                               remaining=len(items)-len(selected),reviewed=reviewed,pending=pending)
+        if group.get('active_number'):
+            cards['current']['progress']=group['active_number']+' · '+STAGES[group['active_stage']]
     history={}
     for task in tasks:
         if task.get('published'):
@@ -250,7 +252,8 @@ def snapshot(s,user):
                 actions=list(group_state['commands'])
                 text=group_state['text']
                 out['preview']=group_state.get('preview')
-                if cards['current']['remaining'] and not group_state.get('pending'):
+                if ((cards['current']['remaining'] and not group_state.get('pending')) or
+                        group_state.get('active_stage')=='review'):
                     actions.append(('Мои задачи','list'))
         else:
             text=group_state['text'] or 'Состав изменился. Вернитесь к списку релизов.'
@@ -258,7 +261,7 @@ def snapshot(s,user):
     elif name=='archive':
         item=members.get(v[1])
         if item and not group_state.get('pending') and group_state['version']==v[2]:
-            text=item['number']+' · '+item['title']+'\n\nИзменение уйдёт с тестового стенда и не попадёт в будущие выпуски. История сохранится. Остальной состав нужно будет проверить заново.'
+            text=item['number']+' · '+item['title']+'\n\nИзменение уйдёт с тестового стенда и не попадёт в будущие выпуски. История сохранится. Остальные выбранные задачи останутся в составе. Итоговый состав нужно будет подтвердить заново.'
             actions=[('Подтвердить перенос в архив','archive_confirm'),('Отмена','archive_cancel')]
         else:
             text='Состав изменился. Откройте его заново.'
@@ -483,6 +486,7 @@ def mutate(s,user,p,*,release_reader):
                 st['view']=['draft']
                 st.pop('feedback_files',None)
                 st['scratch'].pop(key,None)
+                bundle.extend(s,row(s,t['id']))
                 require(s.db.execute("UPDATE preview_queue SET stage='feedback',active=1,owner=NULL,lease_until=0,updated=? WHERE draft_id=? AND stage=? AND revision=?",
                         (time.time(),t['id'],checked['stage'],checked['revision'])).rowcount==1)
             else:
@@ -504,7 +508,7 @@ def mutate(s,user,p,*,release_reader):
                 st['view']=['archive',cmd.split(':')[1],bundle.inspect(s,user)['version']]
             elif cmd=='archive_cancel':
                 st['view']=st['stack'].pop()
-            elif cmd.startswith('include:') or cmd in ('unfreeze','review_bundle','archive_confirm','reconcile'):
+            elif cmd.startswith('include:') or cmd in ('review_bundle','archive_confirm','reconcile'):
                 if cmd=='reconcile':
                     op=bundle.read(s,'bundle_op')
                     require(policy.role(s,user)=='owner' and op.pop('blocked',None))
