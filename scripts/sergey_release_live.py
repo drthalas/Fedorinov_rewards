@@ -152,12 +152,17 @@ class Adapter(LiveAdapter):
         for item in run['plan']['items']:
             issue=self.linear.call('query($id:String!){issue(id:$id){id identifier description state{id type}}}',{'id':item['issue']})['issue']
             b.check(issue and issue['identifier']==item['number'],'linear_changed')
-            suffix=('\n\n## Результат выпуска '+version+'\n\nОпубликована редакция '+str(item['revision'])+
+            url='https://github.com/'+REPO+'/releases/tag/v'+version
+            prefix=('\n\n## Результат выпуска '+version+'\n\nОпубликована редакция '+str(item['revision'])+
                     '. Проверка Windows пройдена. Доставка уведомлений подтверждена обоим получателям.\n\n'+
-                    '[Релиз '+version+'](https://github.com/'+REPO+'/releases/tag/v'+version+')')
+                    '[Релиз '+version+']')
+            suffix=prefix+'('+url+')'
             text=issue['description']
-            if text.endswith(suffix) and issue['state']['type']=='completed':
-                b.check(contract_hash(text[:-len(suffix)])==item['current'],'linear_changed')
+            # Linear serializes some destinations as Markdown angle links.
+            # Never normalize or replace the accepted contract itself.
+            found=next((x for x in (suffix,prefix+'(<'+url+'>)') if text.endswith(x)),None)
+            if found and issue['state']['type']=='completed':
+                b.check(contract_hash(text[:-len(found)])==item['current'],'linear_changed')
                 complete.append(item['number'])
                 continue
             b.check(contract_hash(text)==item['current'] and issue['state']['id']==self.worker.config['linear_states']['review'],'linear_changed')

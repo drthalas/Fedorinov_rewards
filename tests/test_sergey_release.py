@@ -381,6 +381,11 @@ class ReleaseTest(unittest.TestCase):
             return dict(issue=item)
         adapter.linear=SimpleNamespace(call=call)
         with self.assertRaises(TimeoutError):adapter.linear_results(run,True)
+        first=issues['ALE-101']
+        first['description']=first['description'].replace('](https://github.com/','](<https://github.com/')[:-1]+'>)'
         self.assertIsNone(adapter.linear_results(run))
         self.assertEqual(adapter.linear_results(run,True)['completed'],['ALE-101','ALE-102'])
+        self.assertEqual(mutations,['ALE-101','ALE-102'])
+        first['description']=first['description'].replace('v2.0.41>)','v2.0.42>)')
+        with self.assertRaisesRegex(DeliveryBlocked,'linear_changed'):adapter.linear_results(run,True)
         self.assertEqual(mutations,['ALE-101','ALE-102'])
