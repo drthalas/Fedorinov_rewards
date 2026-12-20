@@ -312,6 +312,32 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(edge.call_count,2)
             self.assertEqual(json.loads(intent.read_text()),before)
 
+    def test_verify_timeout_after_install_retries_only_read_checks(self):
+        run=dict(id='a'*32,plan={'base':self.base},receipts={
+            'package':dict(version='2.0.41',filename='test.zip',sha256='sha',files={},head='head')})
+        (self.root/'apply-intent.json').write_text(json.dumps(dict(pid=42,db='data',backup='ok',version='2.0.40')))
+        (self.root/'request.json').write_text('{}')
+        after=dict(pid=43,db='data',version='2.0.41',runtime='d'*64)
+        checks=['RESTARTED','d'*64,json.dumps(after),'']
+        with patch.object(windows,'ps',side_effect=checks*2+['CLOSE','CLEAN']),patch.object(
+                windows,'edge',side_effect=[cycle.Wait('windows_verify_timeout'),None,None]) as edge:
+            with self.assertRaisesRegex(cycle.Wait,'windows_verify_timeout'):
+                windows.perform(self.root,run,{},lambda:None)
+            self.assertFalse(list(self.root.glob('windows-failed-*')))
+            self.assertTrue(windows.perform(self.root,run,{},lambda:None)['cleanup'])
+            self.assertEqual([x.args[0] for x in edge.call_args_list],['verify','verify','close'])
+
+    def test_no_relaunch_on_failed_proof_or_missing_receipt(self):
+        run=dict(id='a'*32,plan={'base':self.base},receipts={
+            'package':dict(version='2.0.41',filename='test.zip',sha256='sha',files={},head='head')})
+        fail=self.root/('windows-failed-'+run['id']+'.json')
+        fail.write_text(json.dumps(dict(execution=run['id'],request='wrong',error='windows_failed')))
+        with patch.object(windows,'edge') as edge,patch.object(windows,'ps') as ps:
+            with self.assertRaisesRegex(DeliveryBlocked,'windows_cleanup'):
+                windows.perform(self.root,run,{},lambda:None)
+            edge.assert_not_called()
+            ps.assert_not_called()
+
     def test_dynamic_tag_and_github_race(self):
         adapter=Adapter.__new__(Adapter)
         adapter.release_version='2.0.41'
@@ -337,6 +363,14 @@ class ReleaseTest(unittest.TestCase):
             run['receipts']['package']['sha256']='changed'
             with self.assertRaisesRegex(DeliveryBlocked,'windows_cleanup'):
                 windows.perform(self.root,run,{},lambda:None)
+
+    def test_cleanup_waits_for_browser_without_stopping_it(self):
+        (self.root/'request.json').write_text('{}')
+        with patch.object(windows,'ps',side_effect=['CLOSED','CLIENT_BROWSER']),patch.object(windows,'edge') as edge:
+            with self.assertRaisesRegex(cycle.Wait,'windows_cleanup_wait') as status:
+                windows.cleanup(self.root,'',{}, {},dict(runtime='c'*64,receipt={}))
+            self.assertIn('вкладку',status.exception.detail)
+            edge.assert_not_called()
 
     def test_edge_start_is_verified_before_backup_or_apply(self):
         run=dict(id='a'*32,plan={'base':self.base},receipts={

@@ -55,6 +55,9 @@ ERRORS={
     'windows_offline':'Нет связи с Windows. Ожидаем подключения.',
     'backup_failed':'Не удалось проверить резервную копию. Установка не начата.',
     'windows_uncertain':'Проверяем установку и перезапуск программы. Повторно запускать обновление не нужно.',
+    'windows_installing':'Windows принял запрос обновления. Проверяем перезапуск программы.',
+    'windows_verify_timeout':'Версия установлена. Edge не успел завершить проверку. Повторим только проверку без установки.',
+    'windows_verify_failed':'Версия установлена. Проверка версии или доступности данных в Edge не прошла.',
     'uncertain':'Нет подтверждения операции. Нужна сверка, повторная отправка запрещена.',
     'github_pending':'GitHub ещё не вернул результат. Проверяем состояние без повторной отправки.',
     'release_conflict':'В GitHub найдена другая версия или изменился main.',
@@ -180,7 +183,7 @@ def card(s,user,run):
         progress='Проверка Windows завершена. Тестовые процессы закрыты.'
     if error:
         progress+='\n'+ERRORS.get(error,'Не удалось завершить этап. Нужна проверка Александра.')
-        if user==owner(s):progress+='\n'+(run.get('detail') or error)
+        if user==owner(s) and run.get('detail'):progress+='\n'+run['detail']
     actions=[]
     if run['status']=='blocked' and user==owner(s):
         actions.append(('Повторить сверку','retry_release'))
@@ -336,8 +339,10 @@ def tick(worker,adapter):
         code=str(exc) if isinstance(exc,(DeliveryBlocked,Wait)) and re.fullmatch('[a-z_]{1,80}',str(exc)) else 'check_failed'
         retry=isinstance(exc,Wait) or type(exc).__name__ in ('ReadRetry','ApiError','TimeoutExpired','URLError')
         if retry and not isinstance(exc,Wait):code='remote_unavailable'
+        if run.get('error')!=code and code in ('windows_verify_timeout','windows_installing'):
+            run['since']=time.time()
         run.setdefault('since',time.time())
-        retry=retry and (code in ('windows_busy','windows_offline') or time.time()-run['since']<600)
+        retry=retry and (code in ('windows_busy','windows_offline','windows_cleanup_wait') or time.time()-run['since']<600)
         run.update(error=code,detail=getattr(exc,'detail',''),status='waiting' if retry else 'blocked',retry_at=time.time()+20)
         if not retry:
             run['events'].append(dict(stage=stage,at=time.time(),error=code))

@@ -112,13 +112,32 @@ def edge(mode,req,config,prepared=None,intent=None):
             try:
                 with socket.create_connection(('127.0.0.1',port),timeout=.4):break
             except OSError:time.sleep(.2)
-        r=subprocess.run(['node',str(Path(__file__).with_name('sergey_release_edge.cjs')),
-                          config['playwright_module'],str(port),mode,req['version'],req['sha256'],
-                          'yes' if req['version']==release.VERSION else 'no',
-                          *([str(prepared),str(intent)] if prepared else [])],capture_output=True,timeout=150)
-        if mode=='apply' and r.returncode:
-            stage=r.stderr.decode(errors='replace').strip().split(' ')[0]
-            if stage in ('connect','page','manifest','checksum','form','intent'):
+        args=['node',str(Path(__file__).with_name('sergey_release_edge.cjs')),
+              config['playwright_module'],str(port),mode,req['version'],req['sha256'],
+              'yes' if req['version']==release.VERSION else 'no',
+              *([str(prepared),str(intent)] if prepared else [])]
+        try:
+            r=subprocess.run(args,capture_output=True,timeout=240 if mode=='verify' else 150)
+            lines=r.stderr.decode(errors='replace').strip().splitlines()
+        except subprocess.TimeoutExpired as exc:
+            lines=(exc.stderr or b'').decode(errors='replace').strip().splitlines()
+            r=None
+        if config.get('edge_evidence'):
+            with Path(config['edge_evidence']).open('a') as log:
+                for line in lines:
+                    if re.fullmatch(r'(?:step [a-z]+|[a-z]+ (?:timeout|failed)) [0-9]+',line):
+                        log.write(f'{int(time.time())} {mode} {line}\n')
+                if r is None:log.write(f'{int(time.time())} {mode} process_timeout\n')
+        if r is None:
+            if mode=='verify':raise release.Wait('windows_verify_timeout')
+            raise DeliveryBlocked('windows_failed')
+        if mode=='verify' and r.returncode:
+            if lines and re.fullmatch('[a-z]+ timeout [0-9]+',lines[-1]):
+                raise release.Wait('windows_verify_timeout')
+            raise DeliveryBlocked('windows_verify_failed')
+        if mode=='apply' and r.returncode and lines:
+            stage=lines[-1].split(' ')[0]
+            if stage in ('connect','page','manifest','checksum','form','intent','version','rewards','person','photo','return'):
                 raise DeliveryBlocked('windows_edge_'+stage)
         b.check(not r.returncode and r.stdout.strip()==b'PASS','windows_failed')
     finally:
@@ -184,7 +203,14 @@ for($i=0;$i -lt 12;$i++){
  if(!$connections.Count -and !$debug.Count){break}
  Start-Sleep -Milliseconds 500
 }
-if($connections.Count -or $debug.Count){Busy}
+if($connections.Count){
+ $clients=@(Get-NetTCPConnection -RemotePort 8080 -State Established -ErrorAction SilentlyContinue |
+   Where-Object {$_.LocalPort -in $connections.RemotePort})
+ $names=@($all|Where-Object {$_.ProcessId -in $clients.OwningProcess}|ForEach-Object {$_.Name})
+ if($names -contains 'browser.exe'){'CLIENT_BROWSER';exit}
+ 'CLIENT';exit
+}
+if($debug.Count){Busy}
 if($listener.Count){
  Require-Runtime
  Check-Idle
@@ -224,6 +250,11 @@ if(Get-CimInstance Win32_Process|Where-Object {
  ($_.Name -like 'python*' -and $_.CommandLine -like ('*'+$root+'*runtime_server.py*'))}){Busy}
 'CLEAN'
 """.replace('RUNTIME_HASH',runtime),timeout=90)
+        if result in ('CLIENT','CLIENT_BROWSER'):
+            wait=release.Wait('windows_cleanup_wait')
+            wait.detail=('Закройте вкладку приложения в браузере на Windows.' if result=='CLIENT_BROWSER'
+                         else 'Есть подключение к приложению на Windows. Ожидаем отключения.')
+            raise wait
         b.check(result=='CLEAN','windows_cleanup')
     except release.Wait as exc:
         if str(exc)=='windows_busy':raise release.Wait('windows_cleanup_wait') from None
@@ -259,13 +290,8 @@ def apply_record(root,key,req):
     return recovered
 
 
-def perform(root,run,config,guard):
-    package=run['receipts']['package']
-    key=run['id']
-    b.check(re.fullmatch('[a-f0-9]{32}',key))
-    folder='ALE528-'+key
-    req=dict(files=package['files'],version=package['version'],sha256=package['sha256'],
-             previous=run['plan']['base']['composition'][0],url=candidate.LAN+'/artifacts/'+package['filename'])
+def execution_paths(folder):
+    b.check(re.fullmatch(r'ALE528-[a-f0-9]{32}',folder),'windows_failed')
     remote=r'C:\FedorinovGate\Evidence'+'\\'+folder
     header="$dir='"+remote+"'\n$name='"+folder+"'\n"+r'''
 $work=Join-Path $env:LOCALAPPDATA ('FedorinovRewards\'+$name)
@@ -281,6 +307,52 @@ function Require-Edge {
     $browser[0].CommandLine -notlike ('*--user-data-dir='+$edgeProfile+' *')){throw 'foreign_edge'}
 }
 '''
+    return remote,header
+
+
+def checked_relaunch(root,run,req,failure):
+    """Validate a separate read-only BAT/Edge check after an evidenced update and cleanup."""
+    key=run['id']
+    failed=json.loads(failure.read_text())
+    sub=b.fingerprint([key,'post-install-recheck'])[:32]
+    path=root/('post-'+sub)
+    evidence=path/'post-result.json'
+    if not evidence.exists():return None
+    data=json.loads(evidence.read_text())
+    local=json.loads((path/'request.json').read_text())
+    previous=json.loads(apply_record(root,key,req).read_text())
+    after=data['post']
+    actual=data['actual_update']
+    log=path/'edge-steps.log'
+    b.check(key=='229de575eaf249ecb2f3b75113c1474f' and failed['execution']==data['execution']==key
+            and failed['request']==data['request']==b.fingerprint(req)
+            and failed['error']=='windows_failed' and failed['runtime']==(root/'updated-runtime').read_text()
+            and data['failure']==candidate.sha(failure) and data['verification']==candidate.sha(log)
+            and ' verify step done ' in log.read_text().splitlines()[-1]
+            and data['runtime']==after['runtime']==(path/'original-runtime').read_text()
+            and actual['ok'] and actual['count']==1 and actual['pid']!=previous['pid']
+            and previous['pid'] in actual['old'] and actual['zip']==req['sha256']
+            and data['previous']==previous and previous['backup'] and previous['db']==after['db']
+            and previous['version']==req['previous'] and after['version']==req['version']
+            and local==dict(req,prior_execution=key,prior_request=candidate.sha(root/'request.json'),
+                            verified_backup=previous['backup'],verified_db=previous['db'],
+                            replacement_pid=actual['pid'],verified_update_log=actual['log']),'windows_failed')
+    receipt=dict(previous=previous['version'],version=after['version'],sha256=req['sha256'],
+                 package_head=run['receipts']['package']['head'],backup_sha=previous['backup'],
+                 backup=True,writers=True,restart=True,parity=True,data=True,ui=True,success=True,
+                 recheck=candidate.sha(evidence))
+    return path,execution_paths('ALE528-'+sub)[1],local,dict(runtime=after['runtime'],receipt=receipt)
+
+
+def perform(root,run,config,guard):
+    config=dict(config,edge_evidence=root/'edge-steps.log')
+    package=run['receipts']['package']
+    key=run['id']
+    b.check(re.fullmatch('[a-f0-9]{32}',key))
+    folder='ALE528-'+key
+    req=dict(files=package['files'],version=package['version'],sha256=package['sha256'],
+             previous=run['plan']['base']['composition'][0],url=candidate.LAN+'/artifacts/'+package['filename'])
+    remote,header=execution_paths(folder)
     intent=apply_record(root,key,req)
     ready=root/'bat-intent.json'
     finished=root/('windows-verified-'+key+'.json')
@@ -288,6 +360,11 @@ function Require-Edge {
     if failure.exists():
         proof=json.loads(failure.read_text())
         b.check(proof['execution']==key and proof['request']==b.fingerprint(req),'windows_cleanup')
+        recheck=checked_relaunch(root,run,req,failure)
+        if recheck:
+            guard()
+            path,session,request,checked=recheck
+            return cleanup(path,session+"$post=$true\n",request,config,checked)
         cleanup(root,header+"$post=$true\n",req,config,proof)
         raise DeliveryBlocked(proof['error'])
     if finished.exists():
@@ -300,7 +377,7 @@ function Require-Edge {
         # A known failed check can be cleaned up, never an update in flight.
         # Keep the error durable so a restart cannot turn cleanup into a PASS.
         marker=root/('updated-runtime' if intent.exists() else 'original-runtime')
-        if finished.exists() or not marker.exists() or str(error) not in ('backup_failed','windows_failed'):
+        if finished.exists() or not marker.exists() or str(error) not in ('backup_failed','windows_failed','windows_verify_failed'):
             raise
         proof=dict(execution=key,request=b.fingerprint(req),runtime=marker.read_text(),
                    receipt={},error=str(error))
@@ -309,32 +386,31 @@ function Require-Edge {
         raise
 
 
-def verify(root,run,config,guard,req,header,intent,ready,finished):
+def start_session(root,run,guard,req,header,ready,expected_version,capture):
     key=run['id']
     folder='ALE528-'+key
-    package=run['receipts']['package']
-    if not intent.exists():
-        if not ready.exists():
-            check=probe()
-            ensure_idle(check)
-            b.check(check['bat']==run['receipts']['preflight']['bat'] and check['version']=='APP_VERSION = "'+req['previous']+'"','windows_failed')
-            guard()
-            ps(header+r"""
+    b.check(capture in ('capture','verify_launch'),'windows_failed')
+    if not ready.exists():
+        check=probe()
+        ensure_idle(check)
+        b.check(check['bat']==run['receipts']['preflight']['bat'] and check['version']=='APP_VERSION = "'+expected_version+'"','windows_failed')
+        guard()
+        ps(header+r"""
 if($writers.Count -or $listener.Count -or $session.Count -ne 1){Busy}
 if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){Busy}
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 if((Get-Item $dir).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'path'}
 """)
-            request=root/'request.json'
-            candidate.atomic(request,candidate.encode(req),True)
-            script=Path(__file__).with_name('sergey_windows_probe.py')
-            for local in (request,script):
-                r=subprocess.run(['scp',*SSH[1:],str(local),HOST+':C:/FedorinovGate/Evidence/'+folder+'/'+local.name],
-                                 capture_output=True,timeout=40)
-                b.check(not r.returncode,'windows_failed')
-            guard()
-            candidate.atomic(ready,candidate.encode(dict(at=time.time(),task=check['task'])),True)
-            ps(header+r"""
+        request=root/'request.json'
+        candidate.atomic(request,candidate.encode(req),True)
+        script=Path(__file__).with_name('sergey_windows_probe.py')
+        for local in (request,script):
+            r=subprocess.run(['scp',*SSH[1:],str(local),HOST+':C:/FedorinovGate/Evidence/'+folder+'/'+local.name],
+                             capture_output=True,timeout=40)
+            b.check(not r.returncode,'windows_failed')
+        guard()
+        candidate.atomic(ready,candidate.encode(dict(at=time.time(),task=check['task'])),True)
+        ps(header+r"""
 if($writers.Count -or $listener.Count -or $session.Count -ne 1){Busy}
 if((Get-FileHash $bat).Hash -ne 'BAT_HASH'){throw 'bat_changed'}
 if(@(Bat-Instances).Count -or (Test-Path (Join-Path $dir 'launch.json'))){Busy}
@@ -346,8 +422,8 @@ if(!$instance.InstanceGuid){throw 'missing_instance'}
 $launch=[pscustomobject]@{name=$name;guid=[string]$instance.InstanceGuid;start=[string]$start.Ticks;cmd=0;born=''}
 $launch|ConvertTo-Json -Compress|Set-Content (Join-Path $dir 'launch.json') -Encoding UTF8
 """.replace('BAT_HASH',check['bat']))
-        # Do not relaunch the user installation on restart.
-        if ps(header+r"""
+    # Do not relaunch the user installation on restart.
+    if ps(header+r"""
 if(!$listener.Count){'STARTING';exit}
 Require-Runtime
 $launch=Get-Content (Join-Path $dir 'launch.json') -Raw|ConvertFrom-Json
@@ -376,11 +452,11 @@ if(!(Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)){
 }
 'READY'
 """)=='STARTING':
-            if time.time()-json.loads(ready.read_text())['at']<180:raise release.Wait('windows_busy')
-            raise DeliveryBlocked('windows_failed')
-        secure=header+checked_files(root)+"\nRequire-Runtime\nRequire-Edge\n"
-        for attempt in range(5):
-            state=ps(header+r"""
+        if time.time()-json.loads(ready.read_text())['at']<180:raise release.Wait('windows_busy')
+        raise DeliveryBlocked('windows_failed')
+    secure=header+checked_files(root)+"\nRequire-Runtime\nRequire-Edge\n"
+    for attempt in range(5):
+        state=ps(header+r"""
 $t=Get-ScheduledTask -TaskName $name
 if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){
  Require-Edge
@@ -389,20 +465,29 @@ if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyCont
  [string](Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
 }else{'STARTING'}
 """)
-            if state=='READY':break
-            if state=='21':raise DeliveryBlocked('windows_edge_profile')
-            if state!='STARTING':raise DeliveryBlocked('windows_edge_start')
-            time.sleep(2)
-        else:raise DeliveryBlocked('windows_edge_start')
-        guard()
-        original=ps(secure+r"""
+        if state=='READY':break
+        if state=='21':raise DeliveryBlocked('windows_edge_profile')
+        if state!='STARTING':raise DeliveryBlocked('windows_edge_start')
+        time.sleep(2)
+    else:raise DeliveryBlocked('windows_edge_start')
+    guard()
+    original=ps(secure+r"""
 $prior=@($writers|Where-Object {$_.CommandLine -like '*runtime_bootstrap.py*--wait*'}|ForEach-Object {[pscustomobject]@{pid=$_.ProcessId;born=$_.CreationDate.Ticks}})
 ConvertTo-Json -InputObject $prior -Compress|Set-Content (Join-Path $dir 'bootstrap.json') -Encoding UTF8
-& $exe -B (Join-Path $dir 'sergey_windows_probe.py') capture
+& $exe -B (Join-Path $dir 'sergey_windows_probe.py') CAPTURE_MODE
 if($LASTEXITCODE -ne 0){throw 'capture'}
-""")
-        b.check(re.fullmatch('[a-f0-9]{64}',original),'windows_failed')
-        candidate.atomic(root/'original-runtime',original.encode(),True)
+""".replace('CAPTURE_MODE',capture))
+    b.check(re.fullmatch('[a-f0-9]{64}',original),'windows_failed')
+    candidate.atomic(root/'original-runtime',original.encode(),True)
+    return secure,original
+
+
+def verify(root,run,config,guard,req,header,intent,ready,finished):
+    key=run['id']
+    folder='ALE528-'+key
+    package=run['receipts']['package']
+    if not intent.exists():
+        secure,original=start_session(root,run,guard,req,header,ready,req['previous'],'capture')
         try:
             before=json.loads(ps(secure+r"""
 & $exe -B (Join-Path $dir 'sergey_windows_probe.py') backup
@@ -422,7 +507,7 @@ if($LASTEXITCODE -ne 0){throw 'backup'}
                 raise release.Wait(code) from None
             raise DeliveryBlocked(code) from None
         b.check(intent.exists(),'windows_edge_intent')
-        raise release.Wait('windows_uncertain')
+        raise release.Wait('windows_installing')
     before=json.loads(intent.read_text())
     header+="$post=$true\n"
     # After an apply intent, only read evidence. Never click Update twice.

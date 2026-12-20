@@ -80,29 +80,40 @@ def main():
     directory=Path(__file__).resolve().parent
     request=json.loads((directory/'request.json').read_text(encoding='utf-8'))
     stage=sys.argv[1]
-    require(stage in ('backup','post','capture','stop','replacement'))
+    require(stage in ('backup','post','capture','stop','replacement','verify_launch','recheck'))
     def get(path):
         with urllib.request.urlopen('http://127.0.0.1:8080/'+path,timeout=12) as response:
             return json.load(response)
     identity=get('runtime/identity')
     require(identity['managed'] and Path(identity['install_root']).resolve()==root and identity['version']==APP_VERSION)
     token=runtime_fingerprint(identity,root)
-    if stage=='capture':
-        require(APP_VERSION==request['previous'] and get('updates/status')['status']!='running')
+    if stage in ('capture','verify_launch'):
+        require(APP_VERSION==request['previous' if stage=='capture' else 'version'] and get('updates/status')['status']!='running')
         print(token)
         return
     if stage=='stop':
         stop_verified(root,request,identity,sys.argv[2],get)
         return
-    if stage in ('replacement','post'):
-        before=json.loads((directory/'before.json').read_text(encoding='utf-8'))
+    if stage in ('replacement','post','recheck'):
+        source=directory
+        if stage=='recheck':
+            source=directory.parent/('ALE528-'+request['prior_execution'])
+            require(source.parent==directory.parent and source.is_dir() and not source.is_symlink())
+            require(sha(source/'request.json')==request['prior_request'])
+        before=json.loads((source/'before.json').read_text(encoding='utf-8'))
         require(before['version']==request['previous'] and APP_VERSION==request['version'] and identity['pid']!=before['pid'])
         require(get('updates/status')['status']=='success')
         last=json.loads((root/'updates/update_log.jsonl').read_text(encoding='utf-8').splitlines()[-1])
-        require(last['ok'] and last['new_pid']==identity['pid'] and before['pid'] in last['old_pids']
-                and last['instance_token']==identity['instance_token'] and Path(last['install_root']).resolve()==root
+        require(last['ok'] and before['pid'] in last['old_pids'] and Path(last['install_root']).resolve()==root
                 and last['sha256']==request['sha256'] and last['current_version']==before['version']
                 and last['latest_version']==APP_VERSION)
+        if stage=='recheck':
+            require(sha(root/'updates/update_log.jsonl')==request['verified_update_log']
+                    and before['backup']==request['verified_backup']
+                    and before['logical']==request['verified_db']
+                    and last['new_pid']!=before['pid'] and last['new_pid']==request['replacement_pid'])
+        else:
+            require(last['new_pid']==identity['pid'] and last['instance_token']==identity['instance_token'])
         if stage=='replacement':
             print(token)
             return
