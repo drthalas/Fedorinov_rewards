@@ -2,9 +2,9 @@
 import base64
 import hashlib
 try:
-    from . import sergey_policy as policy
+    from . import sergey_policy as policy, sergey_bundle as bundle
 except ImportError:
-    import sergey_policy as policy
+    import sergey_policy as policy, sergey_bundle as bundle
 import json
 import re
 import time
@@ -101,8 +101,16 @@ LATE_ACTIONS={
 }
 
 
+def accepted_analysis(contract_text):
+    fields=dict(line.split(' — ',1) for line in contract_text.splitlines() if ' — ' in line)
+    return dict(title=contract_text.splitlines()[2],screen=fields.get('Где меняется',''),
+                scope=[fields.get('Объём','')],acceptance=[fields.get('Как проверить','')],
+                frozen=[fields.get('Сохранить','')])
+
+
 def task_info(s,user):
     tasks=[]
+    pins=bundle.read(s,'owner_preview_base').get('pins',{})
     for rec in s.db.execute('SELECT body FROM drafts WHERE user_id=? AND json_extract(body,\'$.issue_id\') IS NOT NULL ORDER BY rowid DESC',(user,)):
         d=json.loads(rec[0])
         r=row(s,d['id'])
@@ -112,11 +120,17 @@ def task_info(s,user):
         number=r['identifier'] if r else (remote or {}).get('identifier') or re.search(r'ALE-\d+',d['issue_url'])[0]
         label,action,_,_=local_stage(s,d,remote)
         stage=r['stage'] if r else 'history'
+        archived=bundle.read(s,'archive:'+d['id'])
+        if archived:
+            if archived['item']['revision']!=r['revision']:pins[number]=archived['item']['revision']
+            stage,label,action='archived','В архиве','Снято со стенда. В следующие выпуски не войдёт.'
         if stage=='history' and label.startswith('Выпущено '):stage='published'
         if stage=='review':label='Готово к проверке'
         if stage=='queued' and d.get('mini'):
             active=s.db.execute('SELECT identifier FROM preview_queue WHERE active=1 AND draft_id!=?',(d['id'],)).fetchone()
             action='Проверка заявки приостановлена. Повторно отправлять её не нужно.' if b.get('validation_error') else ('Стенд занят. Задача ожидает своей очереди.' if active else 'Проверяем постановку перед началом работы.')
+        if stage=='queued' and bundle.reserved(s):
+            action='Проверяем состав выпуска. После возврата к разработке очередь продолжит работу.'
         bound=binding(s,user,d['id']) if d.get('mini') else None
         if stage in ('feedback','revision_sync') and d.get('mini'):
             pending=load(s,user)['drafts'].get(d['id'])
@@ -130,6 +144,10 @@ def task_info(s,user):
                     action='Замечание сохранено. Проверяем, что изменения записаны. Повторно отправлять не нужно.' if err else 'Проверяем изменения.'
                     if err and 'mismatch' in (err[0] or ''):action='Описание изменилось. Работа приостановлена до сверки.'
         a=d.get('analysis') or {}
+        if number in pins:
+            prior=next(h for h in b['history'] if h['revision']==pins[number])
+            a=accepted_analysis(prior['contract'])
+            d=dict(d,feedback=[])
         tasks.append(dict(id=d['id'],number=number,kind=d.get('kind','task'),steps=a.get('steps',[]),
             actual=a.get('actual',''),expected=a.get('expected',''),stage=stage,label=label,next=action,
             title=a.get('title') or (remote or {}).get('title') or d['request'][:110],
@@ -168,23 +186,41 @@ def snapshot(s,user):
         out['correction']=d['feedback_binding']['number']
     saved=[dict(id=k,kind=x.get('kind','task'),title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
            for k,x in reversed(st['drafts'].items()) if x.get('saved') and x['phase']!='creating']
+    group_state=bundle.inspect(s,user) if name in ('card','bundle','archive') else {}
+    members={i['number']:i for i in group_state.get('items',[])}
     if name=='root':
-        actions=[('Создать задачу','new'),('Завести баг','bug'),('Мои задачи','list')]
+        actions=[('Следующий выпуск','bundle'),('Создать задачу','new'),('Завести баг','bug'),('Мои задачи','list')]
         if owner:actions.append(('Управление разработкой','manage'))
         elif not opened:text=policy.PAUSED
+    elif name=='bundle':
+        text=group_state['text']
+        out['bundle']=group_state
+        actions=group_state['commands']+[(i['title'],'archive:'+i['number']) for i in members.values()]
+    elif name=='archive':
+        item=members.get(v[1])
+        if item and group_state['version']==v[2]:
+            text=item['number']+' · '+item['title']+'\n\nИзменение уйдёт с тестового стенда и не попадёт в будущие выпуски. История сохранится. Остальной состав нужно будет проверить заново.'
+            actions=[('Подтвердить перенос в архив','archive_confirm'),('Отмена','archive_cancel')]
+        else:
+            text='Состав изменился. Откройте его заново.'
+            actions=[('Следующий выпуск','bundle')]
     elif name=='manage' and owner:
         text=('Сергей может создавать новые задачи.' if opened else 'Приём новых задач Сергея приостановлен.')+' Уже отправленные задачи и ваши заявки продолжают обрабатываться.'
         actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
     elif name=='list':
         group=st.get('list_kind','task')
-        counts={kind:sum(x['kind']==kind for x in saved+tasks) for kind in ('task','bug')}
+        def category(x):return 'archive' if x.get('stage')=='archived' else x['kind']
+        counts={kind:sum(category(x)==kind for x in saved+tasks) for kind in ('task','bug')}
+        archived=sum(category(x)=='archive' for x in tasks)
+        if archived:counts['archive']=archived
         out.update(list_kind=group,counts=counts)
         saved=[x for x in saved if x['kind']==group]
-        tasks=[x for x in tasks if x['kind']==group]
+        tasks=[x for x in tasks if category(x)==group]
         items=[(x['title'],'resume_saved:'+x['id']) for x in saved]+[(x['title'],'task:'+x['number']) for x in tasks]
         page=min(v[1],max(0,(len(items)-1)//5))
         v=['list',page]
         actions=items[page*5:page*5+5]+[('Доработки','show_tasks'),('Баги','show_bugs')]
+        if archived:actions.append(('Архив','show_archive'))
         if page:actions.append(('Предыдущая страница','prev'))
         if (page+1)*5<len(items):actions.append(('Следующая страница','next'))
     elif name=='draft_choice':
@@ -225,12 +261,14 @@ def snapshot(s,user):
             actions=[('Продолжить замечание','resume_feedback')]
         elif t['stage'] in LATE_ACTIONS:
             if t['stage']=='accepted' and t['token']:actions=[('Есть замечания','changes')]
-            out['locked']=LATE_ACTIONS[t['stage']]
+            if t['stage']=='accepted' and t['number'] in members:
+                actions.append(('В архив','archive:'+t['number']))
+            elif t['stage']!='accepted':out['locked']=LATE_ACTIONS[t['stage']]
     elif name=='feedback' and t:
         key='feedback:'+t['id']+':'+str(t['revision'])+':'+st.get('feedback_form','')
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
-    version=hashlib.sha256(json.dumps([st['seq'],v,t,tasks if name=='list' else None,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
+    version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
                 drafts=saved,input_key=key,input=st['scratch'].get(key,''),draft_key=st['current'],
@@ -378,7 +416,25 @@ def mutate(s,user,p,*,release_reader):
         else:
             require(cmd in choices,'Это действие недоступно для текущего экрана или сборки.')
             if cmd in ('keep_draft','discard_draft','reset_draft'):require(p.get('draft_key')==st['current'])
-            if cmd=='manage':
+            if cmd=='bundle':
+                st.update(view=['bundle'],stack=[['root']])
+            elif cmd.startswith('archive:'):
+                st['stack'].append(st['view'])
+                st['view']=['archive',cmd.split(':')[1],bundle.inspect(s,user)['version']]
+            elif cmd=='archive_cancel':
+                st['view']=st['stack'].pop()
+            elif cmd in ('freeze','unfreeze','review_bundle','archive_confirm','reconcile'):
+                if cmd=='reconcile':
+                    op=bundle.read(s,'bundle_op')
+                    require(policy.role(s,user)=='owner' and op.pop('blocked',None))
+                    bundle.write(s,'bundle_op',op)
+                else:
+                    try:
+                        if cmd=='archive_confirm':bundle.request(s,user,'archive',st['view'][1])
+                        else:bundle.request(s,user,cmd)
+                    except DeliveryBlocked:raise Invalid(409,'Состав изменился. Проверьте его заново.') from None
+                st.update(view=['bundle'],stack=[['root']])
+            elif cmd=='manage':
                 require(policy.role(s,user)=='owner')
                 st.update(view=['manage'],stack=[['root']])
             elif cmd in ('pause_intake','resume_intake'):
@@ -395,8 +451,8 @@ def mutate(s,user,p,*,release_reader):
                 require(d and not d.get('feedback_submit'))
                 d['saved']=True
                 fresh(st,st.pop('next_kind'))
-            elif cmd in ('list','show_tasks','show_bugs'):
-                if cmd!='list':st['list_kind']='bug' if cmd=='show_bugs' else 'task'
+            elif cmd in ('list','show_tasks','show_bugs','show_archive'):
+                if cmd!='list':st['list_kind']={'show_tasks':'task','show_bugs':'bug','show_archive':'archive'}[cmd]
                 elif name=='created':st['list_kind']=screen['task']['kind']
                 st.update(view=['list',0],stack=[['root']])
             elif cmd in ('prev','next'):st['view']=['list',screen['view'][1]+(1 if cmd=='next' else -1)]
@@ -406,7 +462,7 @@ def mutate(s,user,p,*,release_reader):
                 st['view']=[draft(st).get('saved_view','draft')]
             elif cmd.startswith('task:') or cmd=='open':
                 t=screen['task'] if cmd=='open' else next(x for x in screen['tasks'] if x['number']==cmd[5:])
-                st['list_kind']=t['kind']
+                st['list_kind']='archive' if t['stage']=='archived' else t['kind']
                 st['stack']=[['root'],screen['view'] if name=='list' else ['list',0]]
                 st['view']=['card',t['id']]
             elif cmd in ('keep_draft','discard_draft'):

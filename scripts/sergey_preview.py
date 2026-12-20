@@ -2,9 +2,9 @@
 from __future__ import annotations
 import copy
 try:
-    from . import sergey_policy as policy
+    from . import sergey_policy as policy, sergey_bundle as bundle
 except ImportError:
-    import sergey_policy as policy
+    import sergey_policy as policy, sergey_bundle as bundle
 import json
 import os
 from pathlib import Path
@@ -99,6 +99,7 @@ def card(s,d):
         candidates=json.loads(s.meta('owner_preview_adoptions','{}'))
         if d['id'] in candidates:return 'Ожидает выбора Owner','Включите ранее подтверждённую задачу в текущий preview-пилот.',False,{},[[{'text':'Включить в Owner-пилот','callback_data':'p:adopt:'+d['id']}]],''
         return None
+    if s.meta('archive:'+d['id']):return 'В архиве','Снято со стенда. В следующие выпуски не войдёт.',True,{},[],''
     b=json.loads(r['body']);title=STAGES[r['stage']];action='Мы сообщим, когда результат будет готов.'
     cached=s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],d['user_id'])).fetchone()
     cancelled=cached and json.loads(cached[0])['state']['type']=='canceled'
@@ -267,6 +268,7 @@ class PreviewWorker:
         for adapter in self.adapters.values():adapter.cancel()
     def claim(self):
         with self.intake.transaction():
+            if bundle.reserved(self.intake):return None
             r=self.intake.db.execute('SELECT * FROM preview_queue WHERE active=1').fetchone()
             if not r:
                 candidates=self.intake.db.execute("""SELECT * FROM preview_queue
@@ -394,6 +396,7 @@ class PreviewWorker:
         self.intake.set_meta('delivery_status','Owner preview pilot. '+(active['identifier']+' · '+STAGES[active['stage']] if active else 'Активного delivery нет.')+f" В очереди: {counts.get('queued',0)}. Приём Сергея: {'открыт' if policy.accepting(self.intake) else 'на паузе'}. Выпуск отключён.")
         if self.intake.meta('paused')=='1' or self.intake.meta('delivery_paused')=='1':return
         if time.time()<getattr(self,'retry_after',0):return
+        if bundle.tick(self):return
         r=self.claim()
         if not r:return
         body=json.loads(r['body']);stage=r['stage']
@@ -428,6 +431,12 @@ class PreviewWorker:
             if issue['state']['type']=='completed' and stage=='queued':self.update(r,'cancelled',active=0);return
             if stage=='queued':
                 base=json.loads(self.intake.meta('owner_preview_base'))
+                if base.get('production_head'):
+                    bundle.baseline(base)
+                    if not body.get('history'):
+                        try:from .sergey_recheck import live_build
+                        except ImportError:from sergey_recheck import live_build
+                        bundle.check(live_build(bundle.identity(base,bundle.parts(self.intake,base))),'bundle_preview_changed')
                 if not body.get('deployed_head') and not body.get('history'):body['base_head']=base['head'];body['original_base']=base['head']
                 body['composition']=list(dict.fromkeys(base['composition']+[r['identifier']]))
                 if not self.update(r,'planning',body):return
@@ -437,6 +446,8 @@ class PreviewWorker:
                 self.sync(r,'working')
                 body.update(a.implement(job));self.update(r,'deploying',body)
             elif stage=='deploying':
+                base=json.loads(self.intake.meta('owner_preview_base'))
+                if base.get('production_head') and not self.state.operation(job['id'],'deployment'):bundle.baseline(base)
                 result=a.deploy(job)
                 if result:body.update(result);self.update(r,'verifying',body)
             elif stage=='verifying':

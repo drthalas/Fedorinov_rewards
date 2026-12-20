@@ -22,7 +22,7 @@ const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
 let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
-const titles = {manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+const titles = {bundle:'Следующий выпуск',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -199,10 +199,11 @@ function actionButton(label, command, variant = 'primary') {
   const button = el('button', label, 'action ' + variant);
   button.onclick = () => {
     draftMenu.open = false;
-    if(command==='stand'){
-      if(!state.task?.preview)return;
-      if(tg?.isVersionAtLeast('6.1'))tg.openLink(state.task.preview);
-      else window.open(state.task.preview,'_blank','noopener');
+    if(command==='stand'||command==='bundle_stand'){
+      const preview=command==='stand'?state.task?.preview:state.bundle?.preview;
+      if(!preview)return;
+      if(tg?.isVersionAtLeast('6.1'))tg.openLink(preview);
+      else window.open(preview,'_blank','noopener');
     }else act(command);
   };
   return button;
@@ -388,6 +389,7 @@ function render() {
       ['Создать задачу', 'Расскажите голосом или текстом', '+', 'new', 'primary'],
       ['Завести баг', 'Сообщите, что работает неправильно', '!', 'bug', 'bug'],
       ['Мои задачи', 'Статусы и проверка', '≡', 'list', ''],
+      ['Следующий выпуск', 'Состав и проверка на стенде', '↗', 'bundle', ''],
       ...(state.owner ? [['Управление разработкой', state.admission ? 'Приём задач Сергея открыт' : 'Приём задач Сергея на паузе', '⚙', 'manage', '']] : []),
     ]) {
       const button = el('button', undefined, 'home-action ' + variant);
@@ -400,12 +402,32 @@ function render() {
     }
     if (!state.owner && !state.admission) root.prepend(el('p',state.text,'panel'));
     screen.append(root);
+  } else if (name === 'bundle') {
+    const group=state.bundle;
+    const summary=el('section',undefined,'panel');
+    if(group.release)summary.append(el('div','После версии '+group.release,'eyebrow'));
+    if(group.items.length)summary.append(el('h2','Принято на стенде · '+group.items.length));
+    summary.append(el('div',state.text,'body-copy'));
+    screen.append(summary);
+    const controls=el('div',undefined,'actions');
+    for (const action of state.actions) {
+      if(!action.command.startsWith('archive:'))controls.append(actionButton(action.label,action.command,
+        ['unfreeze','bundle_stand'].includes(action.command)?'secondary':'primary'));
+    }
+    screen.append(controls);
+    for(const item of group.items){
+      const row=el('section',undefined,'panel bundle-row');
+      const header=el('div',undefined,'task-header');
+      header.append(el('span',item.number,'task-number'),el('span',item.tier,'tier'));
+      row.append(header,el('h2',item.title),actionButton('В архив','archive:'+item.number,'secondary'));
+      screen.append(row);
+    }
   } else if (name === 'list') {
     screen.append(el('h1', 'Мои задачи'));
     const groups=el('div', undefined, 'task-groups');
     groups.setAttribute('role','group');
     groups.setAttribute('aria-label','Тип заявки');
-    for (const [kind,label,command] of [['task','Доработки','show_tasks'],['bug','Баги','show_bugs']]) {
+    for (const [kind,label,command] of [['task','Доработки','show_tasks'],['bug','Баги','show_bugs'],...(state.counts.archive?[['archive','Архив','show_archive']]:[])]) {
       const current=state.list_kind===kind;
       const tab=el('button',undefined,'task-group');
       tab.setAttribute('aria-pressed',String(current));
@@ -419,7 +441,7 @@ function render() {
     }
     const actions = el('div');
     for (const entry of state.actions) {
-      if (['show_tasks','show_bugs'].includes(entry.command)) continue;
+      if (['show_tasks','show_bugs','show_archive'].includes(entry.command)) continue;
       if (entry.command.startsWith('resume_saved:')) {
         const draft = state.drafts.find(draft => draft.id === entry.command.slice(13));
         const button = el('button', undefined, 'task-row draft-row');
@@ -489,10 +511,10 @@ function render() {
   const canInput = ['details','feedback','problem'].includes(name) ||
     (name === 'draft' && ['empty','question'].includes(state.phase));
   if (canInput) screen.append(inputForm());
-  if (!['root','list'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
+  if (!['root','list','bundle'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
     state.actions.forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
-      ['details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
+      ['archive_cancel','details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
     screen.append(actions);
   }
   if (focus && canInput) {

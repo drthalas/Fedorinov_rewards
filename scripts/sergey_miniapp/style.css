@@ -51,3 +51,7 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 .task-group[aria-pressed=true]{color:var(--ink);background:var(--surface);box-shadow:0 1px 5px #0001}
 .group-count{font-size:.82rem;font-variant-numeric:tabular-nums;color:var(--muted)}
 .task-group[aria-pressed=true] .group-count{color:var(--accent)}
+.bundle-row{margin-top:16px}
+.bundle-row h2{font-size:1.12rem;overflow-wrap:anywhere}
+.task-groups:has(> :nth-child(3)) .task-group{flex:1 0 auto;gap:4px;padding:4px;font-size:.88rem}
+@media(max-width:375px){.task-groups:has(> :nth-child(3)) .task-group{flex-direction:column;gap:2px}}

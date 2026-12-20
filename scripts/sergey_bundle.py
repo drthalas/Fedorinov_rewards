@@ -1,0 +1,404 @@
+"""One cumulative preview. Archives change the product tree, never the acceptance ledger."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+import uuid
+
+try:
+    from . import sergey_policy as policy
+    from .sergey_delivery import ROOT, DeliveryBlocked, contract_hash, private_json
+except ImportError:
+    import sergey_policy as policy
+    from sergey_delivery import ROOT, DeliveryBlocked, contract_hash, private_json
+
+PRODUCT = 'af5783809e67b73232c1fef277a98ccf7cf83594'
+FIRST = '1b7f7d68f0b3a90f206d0dc3cda8faaa0557956e'
+OLD = 'bf0a389f222cc1710e241f34fe546b395a933b9a'
+BUNDLE = 'ALE-528-bundle'
+
+
+def check(ok, reason='bundle_changed'):
+    if not ok:
+        raise DeliveryBlocked(reason)
+
+
+def read(s, key):
+    return json.loads(s.meta(key) or '{}')
+
+
+def write(s, key, value):
+    s.set_meta(key, json.dumps(value, sort_keys=True) if value else '')
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def reserved(s):
+    return bool(s.meta('bundle_op') or s.meta('bundle_hold'))
+
+
+def busy(s):
+    return bool(s.db.execute('SELECT 1 FROM preview_queue WHERE active=1').fetchone())
+
+
+def parts(s, base):
+    numbers = base['composition'][1:]
+    rows = {r['identifier']: dict(r) for r in s.db.execute("SELECT * FROM preview_queue WHERE stage='accepted'")
+            if not s.meta('archive:'+r['draft_id'])}
+    check(len(set(numbers)) == len(numbers) and set(numbers) == set(rows))
+    result = []
+    for n in numbers:
+        r = rows[n]
+        b = json.loads(r['body'])
+        rev = base.get('pins', {}).get(n, r['revision'])
+        if rev == r['revision']:
+            h = dict(b, head=b['source_head'], contract_hash=r['contract_hash'],
+                     contract_revision=r['contract_revision'], revision=rev)
+            check(h['head'] == b['deployed_head'] and b['verified_revision'] == rev)
+        else:
+            h = next((h for h in b['history'] if h['revision'] == rev), None)
+            check(h and n == 'ALE-549' and rev == 1 and h['head'] == 'a75551a9bd6009f3b68a61ab6a693a4735b76290')
+        req = h['acceptance_request']
+        check(h['accepted_at'] and h['railway_only_acceptance'] and req['preview_revision'] == rev
+              and req['deployment_id'] == h['deployment_id'] and req['head'] == h['head']
+              and s.meta(f"mini-action:{r['user_id']}:"+req['update_id']) == 'accept'
+              and h['validated']['hash'] == h['contract_hash'] == contract_hash(h['contract'])
+              and h['validated']['revision'] == h['contract_revision']
+              and policy.role(s,r['user_id']) and b['mode'] == s.meta('owner_preview_mode')
+              and not any(b.get(k) for k in ('published','candidate','production','release_requested')))
+        result.append(dict(number=n, key=r['draft_id'], user=r['user_id'], revision=rev,
+                           issue=r['issue_id'], head=h['head'], deployment=h['deployment_id'],
+                           tier=max(b['tier'], b.get('actual_tier','')), title=h['contract'].splitlines()[2],
+                           hash=h['contract_hash'], receipt=fingerprint(req), current=r['contract_hash']))
+    return result
+
+
+def permitted(s, user, items):
+    role = policy.role(s, user)
+    return role == 'owner' or (role == 'sergey' and bool(items) and all(
+        i['user'] == user and i['tier'] in ('T1','T2') for i in items))
+
+
+def identity(base, items):
+    if base.get('bundle_head') == base['head']:
+        number, revision = BUNDLE, base['bundle_revision']
+    else:
+        check(items and items[-1]['head'] == base['head'] and items[-1]['deployment'] == base['current_deployment'])
+        number, revision = items[-1]['number'], items[-1]['revision']
+    return dict(number=number, revision=revision, head=base['head'], deployment=base['current_deployment'])
+
+
+def inspect(s, user):
+    base = read(s,'owner_preview_base')
+    op, hold = read(s,'bundle_op'), read(s,'bundle_hold')
+    result = dict(items=[], commands=[], version=fingerprint([base,op,hold]), text='')
+    if op:
+        if op.get('blocked'):
+            result['text']='Не удалось подтвердить обновление стенда. Архив и состав сохранены без изменений. Требуется сверка.'
+            if policy.role(s,user)=='owner':
+                result['commands']=[('Повторить сверку','reconcile')]
+        else:
+            result['text']='Проверяем состав и тестовый стенд. Новые задачи пока ждут в очереди.'
+        return result
+    if busy(s):
+        result['text']='Стенд занят. Завершите проверку текущей задачи, чтобы изменить состав.'
+        return result
+    if not base.get('production_head'):
+        result['text']='Подготовка общего стенда ещё не завершена.'
+        return result
+    try:
+        items = parts(s,base)
+        check(base['head']==base['current_head'])
+        identity(base,items)
+        stamp=fingerprint([base,items])
+        check(not hold or hold['stamp']==stamp)
+    except (KeyError,DeliveryBlocked,IndexError,TypeError):
+        result['text']='Данные стенда изменились. Сначала нужна сверка.'
+        return result
+    result.update(version=fingerprint([stamp,hold,s.meta('bundle_error')]), release=base['composition'][0])
+    if not items:
+        result['text']='Принятых изменений пока нет.'
+        return result
+    if not permitted(s,user,items):
+        result['text']='В составе есть изменения, для которых нужно решение Александра.'
+        return result
+    result['items']=[{k:i[k] for k in ('number','title','tier')} for i in items]
+    if hold:
+        result['text']='Состав зафиксирован для проверки. Новые задачи ждут в очереди. Выпуск отключён.'
+        result['commands']=[('Открыть тестовый стенд','bundle_stand')]
+        if hold.get('reviewed'):
+            result['text']='Состав проверен. Выпуск отключён. Новые задачи ждут возврата к разработке.'
+        else:
+            result['commands'].append(('Подтвердить состав','review_bundle'))
+        result['commands'].append(('Вернуться к разработке','unfreeze'))
+        result['preview']=hold['preview']
+    else:
+        result['text']='Войдут все принятые изменения. Пока вы проверяете состав, новые задачи будут ждать в очереди.'
+        result['commands']=[('Зафиксировать для проверки','freeze')]
+    if s.meta('bundle_error'):
+        result['text']=s.meta('bundle_error')+' '+result['text']
+    return result
+
+
+def request(s, user, kind, number=None):
+    """Called under BEGIN IMMEDIATE. No client-supplied list or revision."""
+    base=read(s,'owner_preview_base')
+    check(not busy(s) and not s.meta('bundle_op') and base['head']==base['current_head'])
+    original=parts(s,base)
+    check(original and permitted(s,user,original) and s.meta('mini_railway_only')=='1')
+    pins=base.get('pins',{}).copy()
+    if kind=='seed':
+        check(policy.role(s,user)=='owner' and base['head']==OLD and not reserved(s)
+              and base['composition']==['2.0.40','ALE-549','ALE-550','ALE-551','ALE-552'])
+        pins={'ALE-549':1}
+        removed=['ALE-550','ALE-552']
+    else:
+        check(base.get('production_head') and kind in ('freeze','archive','unfreeze','review_bundle'))
+        check(kind!='freeze' or not reserved(s))
+        hold=read(s,'bundle_hold')
+        check(kind not in ('unfreeze','review_bundle') or hold)
+        check(not hold or hold['stamp']==fingerprint([base,original]))
+        check(kind!='review_bundle' or not hold.get('reviewed'))
+        removed=[number] if kind=='archive' else []
+        check(not removed or number in base['composition'][1:])
+    chosen=parts(s,dict(base,pins=pins))
+    serial=int(s.meta('bundle_serial','0'))+1
+    op=dict(id=uuid.uuid4().hex,serial=serial,kind=kind,user=user,base=base,original=original,
+            pins={k:v for k,v in pins.items() if k not in removed},removed=removed,
+            items=[i for i in chosen if i['number'] not in removed],at=time.time())
+    s.set_meta('bundle_serial',str(serial))
+    s.set_meta('bundle_error','')
+    write(s,'bundle_op',op)
+    s.event('bundle_requested',op['id']+':'+kind)
+    return op
+
+
+def guard(s,op):
+    check(read(s,'bundle_op')==op and not busy(s) and read(s,'owner_preview_base')==op['base']
+          and s.meta('owner_preview_only')=='1' and s.meta('mini_railway_only')=='1'
+          and s.meta('paused')!='1' and s.meta('delivery_paused')!='1'
+          and parts(s,op['base'])==op['original'] and permitted(s,op['user'],op['original']))
+
+
+def git(*args, data=None, env=None, cwd=ROOT):
+    p=subprocess.run(['git',*args],cwd=cwd,env=env,input=data,capture_output=True,timeout=90)
+    check(p.returncode==0,'bundle_dependency' if args[0]=='apply' else 'bundle_git_'+args[0])
+    return p.stdout
+
+
+def baseline(base):
+    try:from .sergey_miniapp import published_version
+    except ImportError:from sergey_miniapp import published_version
+    version=base['composition'][0]
+    check(published_version()==version,'bundle_production_changed')
+    tag='refs/tags/v'+version
+    refs={ref:sha for sha,ref in (line.split() for line in git('ls-remote','origin','refs/heads/main',tag).decode().splitlines())}
+    check(refs.get('refs/heads/main')==refs.get(tag)==base.get('production_head',PRODUCT),'bundle_production_changed')
+
+
+def validate(worker, op, check_live=True):
+    try:from .sergey_recheck import live_build
+    except ImportError:from sergey_recheck import live_build
+    guard(worker.intake,op)
+    baseline(op['base'])
+    if check_live:
+        check(live_build(identity(op['base'],op['original'])),'bundle_preview_changed')
+    for item in op['original']:
+        r=dict(worker.intake.db.execute('SELECT * FROM preview_queue WHERE draft_id=?',(item['key'],)).fetchone())
+        check(worker.issue(r)['state']['id']==worker.config['linear_states']['review'],'bundle_linear_changed')
+
+
+def replay(worker,items,product):
+    """Reapply only each accepted task's own commits to a throwaway Git index."""
+    plans=[]
+    with tempfile.TemporaryDirectory() as tmp:
+        env=dict(os.environ,GIT_INDEX_FILE=str(Path(tmp)/'index'))
+        git('read-tree',product,env=env)
+        for i in items:
+            r=worker.intake.db.execute('SELECT body FROM preview_queue WHERE draft_id=?',(i['key'],)).fetchone()
+            b=json.loads(r[0])
+            first=b['history'][0]['head'] if b['history'] else i['head']
+            parent=git('rev-parse',first+'^').decode().strip()
+            for rev in range(1,i['revision']+1):
+                key=f"owner-preview:{i['key']}:r{rev}"
+                def receipt(name,status='sent'):
+                    op=worker.state.operation(key,name)
+                    check(op and op['status']==status,'bundle_receipt_missing')
+                    return op['body']
+                head=receipt('implementation')['source_head']
+                focused=receipt('focused','done')['files']
+                check(git('rev-list','--parents','-1',head).decode().split()==[head,parent])
+                check(set(git('diff','--name-only',parent,head).decode().splitlines())==set(focused))
+                for path,sha in focused.items():
+                    check(hashlib.sha256(git('show',head+':'+path)).hexdigest()==sha)
+                if rev==i['revision']:
+                    after=receipt('verification')['after']
+                    check(head==i['head']==after['source_head'] and after['code_matches_manifest']
+                          and receipt('deployment')['id']==i['deployment'])
+                    plans.append((i, list(focused)))
+                parent=head
+            patch=git('diff','--binary',first+'^',i['head'])
+            check(patch,'bundle_dependency')
+            git('apply','--cached','--whitespace=nowarn','-',data=patch,env=env)
+        return git('write-tree',env=env).decode().strip(),plans
+
+
+class Fence:
+    def __init__(self,worker,op):
+        self.worker,self.op=worker,op
+        self.operation=worker.state.operation
+        self.event=worker.state.event
+
+    def guard(self,job):
+        guard(self.worker.intake,self.op)
+        check(job['id']=='bundle:'+self.op['id'] and not self.worker.stop.is_set())
+
+
+def adapter(worker,op):
+    try:from .sergey_preview_executor import DynamicPreviewAdapter
+    except ImportError:from sergey_preview_executor import DynamicPreviewAdapter
+    key='bundle:'+op['id']
+    if key not in worker.adapters:
+        c=private_json(Path(worker.config['template_config']))
+        c.update({k:worker.config[k] for k in ('origin','test_python','playwright_module','dependency_dir')})
+        c.update(expected_deployment=op['base']['current_deployment'],pilot=dict(issue_id=BUNDLE,
+                 revision=op['serial'],draft_id=op['id'],base_head=op['base'].get('production_head',PRODUCT),
+                 contract_hash=fingerprint(op['items']),tier=max([i['tier'] for i in op['items']] or ['T1'])))
+        class BundleAdapter(DynamicPreviewAdapter):
+            def package(self,job,body):
+                check(self.config['before_fingerprint'].get('source_head')==op['base']['head']
+                      and self.config['before_fingerprint'].get('code_matches_manifest'),'bundle_preview_changed')
+                staging=super().package(job,body)
+                check((staging/'delivery_identity.json').is_file() and
+                      json.loads((staging/'delivery_identity.json').read_text())['source_head']==body['source_head'])
+                baseline(op['base'])
+                latest=self.status()['latestDeployment']
+                check(latest['id']==c['expected_deployment'] and latest['status']=='SUCCESS','bundle_preview_changed')
+                return staging
+        worker.adapters[key]=BundleAdapter(Fence(worker,op),c,worker.credentials)
+    return worker.adapters[key]
+
+
+def build(worker,op,a):
+    product=a.pilot['base_head']
+    tree,plans=replay(worker,op['items'],product)
+    if op['kind']=='seed':
+        head=FIRST
+        work=a.source_folder
+        branch='preview/release-ale549-r1-ale551'
+        check(git('rev-parse',head+'~2').decode().strip()==product)
+    else:
+        work=a.folder/'source'
+        branch='preview/bundle-'+op['id']
+        env=dict(os.environ,GIT_AUTHOR_DATE=str(int(op['at']))+' +0000',GIT_COMMITTER_DATE=str(int(op['at']))+' +0000')
+        head=git('commit-tree',tree,'-p',product,'-m','preview(ALE-528): '+', '.join(i['number'] for i in op['items'])+' '+op['id'],env=env).decode().strip() if plans else product
+        if not work.exists():
+            git('worktree','add','--detach',str(work),head)
+    check(git('rev-parse',head+'^{tree}').decode().strip()==tree and a.git(work,'rev-parse','HEAD')==head
+          and not a.git(work,'status','--porcelain'),'bundle_dependency')
+    if not plans:
+        (a.folder/f"plan-r{op['serial']}.json").write_text(json.dumps(dict(
+            tests=['tests.test_about_settings'],browser_path='/legacy?tab=about',
+            browser_actions=[],expect_text='Команда проекта')))
+        a.focused(work,dict(tests=['tests.test_about_settings'],browser_path='/legacy?tab=about'),{},'T1')
+    for i,paths in plans:
+        rev=i['revision']
+        plan=json.loads((Path(a.config['work_root'])/i['number']/f'build-r{rev}'/f'plan-r{rev}.json').read_text())
+        if op['kind']=='seed' and i['number']=='ALE-549':
+            plan['tests']=['tests.test_about_settings']
+        (a.folder/f"plan-r{op['serial']}.json").write_text(json.dumps(plan))
+        a.focused(work,plan,{p:(work/p).read_text() for p in paths},i['tier'])
+    check(not a.git(work,'status','--porcelain'))
+    guard(worker.intake,op)
+    remote=a.git(work,'ls-remote','origin','refs/heads/'+branch)
+    if not remote:
+        a.git(work,'push','origin',head+':refs/heads/'+branch)
+    else:
+        check(remote.split()[0]==head)
+    return dict(source_head=head,worktree=str(work),preview_path='/legacy?tab=about',branch=branch)
+
+
+def finish(s,op,base,preview):
+    with s.transaction():
+        guard(s,op)
+        for item in op['original']:
+            if item['number'] in op['removed']:
+                write(s,'archive:'+item['key'],dict(item=item,actor=op['user'],at=time.time(),operation=op['id']))
+        check(parts(s,base)==op['items'])
+        write(s,'owner_preview_base',base)
+        hold={} if op['kind']=='unfreeze' or not op['items'] else dict(
+            stamp=fingerprint([base,op['items']]),preview=preview,operation=op['id'],at=time.time())
+        if op['kind']=='review_bundle':
+            hold['reviewed']=dict(user=op['user'],at=time.time(),stamp=hold['stamp'])
+        write(s,'bundle_hold',hold)
+        write(s,'bundle_history:'+op['id'],dict(op,result=base))
+        write(s,'bundle_op',{})
+        s.set_meta('bundle_error','')
+        s.event('bundle_complete',op['id'])
+
+
+def run(worker,op):
+    s=worker.intake
+    key='bundle:'+op['id']
+    base=op['base'].copy()
+    preview=worker.config['origin']+'/legacy?tab=about'
+    if op['kind'] in ('freeze','unfreeze','review_bundle'):
+        validate(worker,op)
+        tree,_=replay(worker,op['items'],base['production_head'])
+        check(git('rev-parse',base['head']+'^{tree}').decode().strip()==tree)
+    else:
+        a=adapter(worker,op)
+        built=worker.state.operation(key,'implementation')
+        if not built:
+            validate(worker,op)
+            body=build(worker,op,a)
+            worker.state.operation(key,'implementation','sent',body)
+        else:
+            body=built['body']
+        if not worker.state.operation(key,'deployment'):
+            validate(worker,op)
+            expected,_=replay(worker,op['items'],a.pilot['base_head'])
+            check(git('rev-parse',body['source_head']+'^{tree}').decode().strip()==expected,'bundle_dependency')
+        job=dict(id=key,body=json.dumps(body))
+        deployment=a.deploy(job)
+        if not deployment:return
+        body.update(deployment)
+        job['body']=json.dumps(body)
+        a.verify(job)
+        validate(worker,op,False)
+        try:from .sergey_recheck import live_build
+        except ImportError:from sergey_recheck import live_build
+        base.update(head=body['source_head'],current_head=body['source_head'],bundle_head=body['source_head'],
+                    bundle_revision=op['serial'],current_deployment=body['deployment_id'],pins=op['pins'],
+                    production_head=a.pilot['base_head'],composition=[base['composition'][0]]+[i['number'] for i in op['items']])
+        check(live_build(identity(base,op['items'])),'bundle_preview_changed')
+    finish(s,op,base,preview)
+
+
+def tick(worker):
+    s=worker.intake
+    op=read(s,'bundle_op')
+    if not op or op.get('blocked'):return reserved(s)
+    try:
+        run(worker,op)
+    except Exception as error:
+        code=str(error) if isinstance(error,DeliveryBlocked) and re.fullmatch('[a-z0-9_-]+',str(error)) else type(error).__name__
+        with s.transaction():
+            if read(s,'bundle_op')!=op:return True
+            s.event('bundle_failed',op['id']+':'+code)
+            if worker.state.operation('bundle:'+op['id'],'deployment') or op['kind']=='seed':
+                write(s,'bundle_op',dict(op,blocked=code))
+            else:
+                write(s,'bundle_op',{})
+                s.set_meta('bundle_error',{
+                    'bundle_dependency':'Изменения зависят друг от друга. Чтобы снять задачу, нужна доработка.',
+                    'bundle_production_changed':'Выпущенная версия изменилась. Нужна сверка с новой версией.',
+                    'bundle_preview_changed':'Стенд изменился. Нужна повторная проверка.'
+                }.get(code,'Проверка не прошла. Состав остался прежним.'))
+    return True
