@@ -158,9 +158,7 @@ $status=Get-Content (Join-Path $root 'updates\update_status.json') -Raw|ConvertF
 if($status.status -eq 'running'){Busy}
 $debug=@(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue)
 if($debug.Count){
- $browser=@($all|Where-Object {$_.ProcessId -eq $debug[0].OwningProcess})
- if($debug.Count -ne 1 -or $debug[0].LocalAddress -ne '127.0.0.1' -or $browser.Count -ne 1 -or
-    $browser[0].ExecutablePath -ne $edge -or $browser[0].CommandLine -notlike ('*--user-data-dir='+$dir+'\Edge *')){throw 'foreign_edge'}
+ Require-Edge
  'CLOSE'
 }else{'CLOSED'}
 """)
@@ -211,13 +209,13 @@ foreach($instance in @(Bat-Instances)){
 }
 $t=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
 if($t){
- if($t.Actions.Execute -ne $edge -or $t.Actions.Arguments -notlike ('*--user-data-dir='+$dir+'\Edge *')){throw 'foreign_task'}
+ if($t.Actions.Execute -ne $edge -or $t.Actions.Arguments -notlike ('*--user-data-dir='+$edgeProfile+' *')){throw 'foreign_task'}
  Unregister-ScheduledTask -TaskName $name -Confirm:$false
 }
 if(@(Bat-Instances).Count -or (Get-NetTCPConnection -State Listen -LocalPort 8080,19241 -ErrorAction SilentlyContinue)){Busy}
 if(Get-CimInstance Win32_Process|Where-Object {
  ($_.ProcessId -eq $launch.cmd -and [string]$_.CreationDate.Ticks -eq $launch.born) -or
- ($_.Name -eq 'msedge.exe' -and $_.CommandLine -like ('*'+$dir+'\Edge*')) -or
+ ($_.Name -eq 'msedge.exe' -and $_.CommandLine -like ('*'+$edgeProfile+'*')) -or
  ($_.Name -like 'python*' -and $_.CommandLine -like ('*'+$root+'*runtime_server.py*'))}){Busy}
 'CLEAN'
 """.replace('RUNTIME_HASH',runtime),timeout=90)
@@ -238,7 +236,20 @@ def perform(root,run,config,guard):
     req=dict(files=package['files'],version=package['version'],sha256=package['sha256'],
              previous=run['plan']['base']['composition'][0],url=candidate.LAN+'/artifacts/'+package['filename'])
     remote=r'C:\FedorinovGate\Evidence'+'\\'+folder
-    header="$dir='"+remote+"'\n$name='"+folder+"'\n"
+    header="$dir='"+remote+"'\n$name='"+folder+"'\n"+r'''
+$work=Join-Path $env:LOCALAPPDATA ('FedorinovRewards\'+$name)
+$edgeProfile=Join-Path $work 'Edge'
+function Require-Edge {
+ $debug=@(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue)
+ $browser=@($all|Where-Object {$_.ProcessId -eq $debug[0].OwningProcess})
+ $t=Get-ScheduledTask -TaskName $name
+ if($t.Actions.Execute -ne $edge -or $t.Actions.WorkingDirectory -ne $work -or
+    $t.Actions.Arguments -notlike ('*--user-data-dir='+$edgeProfile+' *') -or
+    $debug.Count -ne 1 -or $debug[0].LocalAddress -ne '127.0.0.1' -or $browser.Count -ne 1 -or
+    $browser[0].SessionId -ne $session[0] -or $browser[0].ExecutablePath -ne $edge -or
+    $browser[0].CommandLine -notlike ('*--user-data-dir='+$edgeProfile+' *')){throw 'foreign_edge'}
+}
+'''
     intent=root/'apply-intent.json'
     ready=root/'bat-intent.json'
     finished=root/('windows-verified-'+key+'.json')
@@ -323,8 +334,11 @@ $launch.born=[string]$cur.CreationDate.Ticks
 $launch|ConvertTo-Json -Compress|Set-Content (Join-Path $dir 'launch.json') -Encoding UTF8
 if(!(Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)){
  if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){Busy}
- $argsEdge='--user-data-dir='+$dir+'\Edge --remote-debugging-address=127.0.0.1 --remote-debugging-port=19241 --no-first-run --no-default-browser-check --new-window http://127.0.0.1:8080/legacy?tab=about'
- $action=New-ScheduledTaskAction -Execute $edge -Argument $argsEdge
+ if(Test-Path $work){throw 'profile_exists'}
+ New-Item -ItemType Directory -Path $work -Force | Out-Null
+ if((Get-Item $work).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'profile_path'}
+ $argsEdge='--user-data-dir='+$edgeProfile+' --remote-debugging-address=127.0.0.1 --remote-debugging-port=19241 --no-first-run --disable-features=msEdgeFirstRunExperience --new-window http://127.0.0.1:8080/legacy?tab=about'
+ $action=New-ScheduledTaskAction -Execute $edge -Argument $argsEdge -WorkingDirectory $work
  $principal=New-ScheduledTaskPrincipal -UserId 'codex' -LogonType Interactive -RunLevel Limited
  Register-ScheduledTask -TaskName $name -Action $action -Principal $principal|Out-Null
  Start-ScheduledTask -TaskName $name
@@ -333,14 +347,22 @@ if(!(Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)){
 """)=='STARTING':
             if time.time()-json.loads(ready.read_text())['at']<180:raise release.Wait('windows_busy')
             raise DeliveryBlocked('windows_failed')
-        secure=header+r"""
-Require-Runtime
-$debug=Get-NetTCPConnection -LocalPort 19241 -State Listen
-$browser=$all|Where-Object {$_.ProcessId -eq $debug.OwningProcess}
-if($debug.LocalAddress -ne '127.0.0.1' -or $browser.ExecutablePath -ne $edge -or $browser.CommandLine -notlike ('*'+$dir+'\Edge*')){throw 'wrong_browser'}
-if((Get-FileHash (Join-Path $dir 'request.json')).Hash -ne 'REQHASH' -or (Get-FileHash (Join-Path $dir 'sergey_windows_probe.py')).Hash -ne 'TOOLHASH'){throw 'changed'}
-""".replace('REQHASH',candidate.sha(root/'request.json')).replace('TOOLHASH',candidate.sha(Path(__file__).with_name('sergey_windows_probe.py')))
-        time.sleep(3)
+        secure=header+checked_files(root)+"\nRequire-Runtime\nRequire-Edge\n"
+        for attempt in range(5):
+            state=ps(header+r"""
+$t=Get-ScheduledTask -TaskName $name
+if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){
+ Require-Edge
+ 'READY'
+}elseif($t.State.ToString() -eq 'Ready'){
+ [string](Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
+}else{'STARTING'}
+""")
+            if state=='READY':break
+            if state=='21':raise DeliveryBlocked('windows_edge_profile')
+            if state!='STARTING':raise DeliveryBlocked('windows_edge_start')
+            time.sleep(2)
+        else:raise DeliveryBlocked('windows_edge_start')
         guard()
         original=ps(secure+r"""
 $prior=@($writers|Where-Object {$_.CommandLine -like '*runtime_bootstrap.py*--wait*'}|ForEach-Object {[pscustomobject]@{pid=$_.ProcessId;born=$_.CreationDate.Ticks}})
@@ -391,11 +413,7 @@ if($LASTEXITCODE -ne 0){throw 'post'}
     b.check(before['backup'] and before['db']==after['db'] and before['pid']!=after['pid']
             and before['version']==req['previous'] and after['version']==req['version'],'windows_failed')
     b.check(after['runtime']==replacement,'windows_failed')
-    ps(header+r"""
-$debug=Get-NetTCPConnection -LocalPort 19241 -State Listen
-$browser=$all|Where-Object {$_.ProcessId -eq $debug.OwningProcess}
-if($debug.LocalAddress -ne '127.0.0.1' -or $browser.ExecutablePath -ne $edge -or $browser.CommandLine -notlike ('*'+$dir+'\Edge*')){throw 'wrong_browser'}
-""")
+    ps(header+"Require-Edge\n")
     edge('verify',req,config)
     receipt=dict(previous=before['version'],version=after['version'],sha256=req['sha256'],package_head=package['head'],
                 backup_sha=before['backup'],backup=True,writers=True,restart=True,parity=True,data=True,ui=True,success=True)

@@ -279,6 +279,19 @@ class ReleaseTest(unittest.TestCase):
             with self.assertRaisesRegex(DeliveryBlocked,'windows_cleanup'):
                 windows.perform(self.root,run,{},lambda:None)
 
+    def test_edge_start_is_verified_before_backup_or_apply(self):
+        run=dict(id='a'*32,plan={'base':self.base},receipts={
+            'package':dict(version='2.0.41',filename='test.zip',sha256='sha',files={},head='head')})
+        (self.root/'bat-intent.json').write_text(json.dumps(dict(at=time.time())))
+        (self.root/'request.json').write_text('{}')
+        with patch.object(windows,'ps',side_effect=['READY','21']) as ps,patch.object(windows,'edge') as edge:
+            with self.assertRaisesRegex(DeliveryBlocked,'windows_edge_profile'):
+                windows.perform(self.root,run,{},lambda:None)
+            self.assertIn('LOCALAPPDATA',ps.call_args_list[0].args[0])
+            self.assertIn('Require-Edge',ps.call_args_list[1].args[0])
+            edge.assert_not_called()
+        self.assertFalse((self.root/'apply-intent.json').exists())
+
     def test_cleanup_refuses_reused_pid_or_running_updater(self):
         identity=dict(managed=True,application_id='fedorinov-rewards-backend',port=8080,host='127.0.0.1',
                       install_root=str(self.root.resolve()),version='2.0.41',pid=45,build_id='a'*64,
