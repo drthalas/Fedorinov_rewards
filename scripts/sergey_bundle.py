@@ -137,7 +137,7 @@ def inspect(s, user):
         result['pending_number']=op.get('number') or next(iter(op['removed']),None)
         return result
     if hold:
-        result['commands']=[('Открыть тестовый стенд','bundle_stand')]
+        result['commands']=[('Открыть стенд релиза','bundle_stand')]
         if not hold.get('reviewed') and all(i['included'] for i in result['items']):
             result['commands'].append(('Подтвердить состав','review_bundle'))
         result['commands'].append(('Вернуться к разработке','unfreeze'))

@@ -170,14 +170,19 @@ def release_cards(group,tasks):
     cards={}
     items=group['items']
     if items:
+        # A display-only plan for this exact base. Never renumber a reviewed
+        # composition when the public manifest changes independently.
+        base=group['release']
+        version=re.fullmatch(r'(\d+\.\d+)\.(\d+)',base)
+        title=f'Релиз {version[1]}.{int(version[2])+1}' if version else 'Планируемый релиз'
         selected=[dict(number=i['number'],title=i['title']) for i in items if i['included']]
         pending=group.get('pending')
         reviewed=group['reviewed']
         label={'include':'Добавляем задачу…','archive':'Обновляем состав…',
                'review_bundle':'Подтверждаем состав…','unfreeze':'Возвращаемся к разработке…'}.get(pending)
         if not label:
-            label='Состав подтверждён' if reviewed else 'Ожидает подтверждения' if len(selected)==len(items) else 'Черновик'
-        cards['current']=dict(title='Релиз после '+group['release'],label=label,items=selected,
+            label='Состав подтверждён и готов к публикации' if reviewed else 'Ожидает подтверждения' if len(selected)==len(items) else 'Черновик'
+        cards['current']=dict(title=title,base=base,label=label,items=selected,
                               remaining=len(items)-len(selected),reviewed=reviewed,pending=pending)
     history={}
     for task in tasks:
@@ -232,7 +237,7 @@ def snapshot(s,user):
         tasks=[]
         t=None
         if name=='bundle':
-            out['releases']=[dict(key=k,title=c['title'],label=c['label'],count=len(c['items']),
+            out['releases']=[dict(key=k,title=c['title'],base=c.get('base'),label=c['label'],count=len(c['items']),
                                   published=bool(c.get('published')),reviewed=bool(c.get('reviewed')))
                              for k,c in cards.items()]
             actions=[(c['title'],'release:'+k) for k,c in cards.items()]

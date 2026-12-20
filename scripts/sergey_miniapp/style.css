@@ -19,7 +19,7 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 .at-home main {display:flex;align-items:center}
 .at-home .home {width:100%;min-height:0;padding:12px 0}
 .at-home .home-action:last-child {margin-bottom:0}
-.at-home .published-release {
+.published-release {
   margin:0;
   padding:18px 0 6px;
   border:0;
@@ -29,13 +29,6 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
   line-height:1.45;
 }
 .locked-action:disabled {margin-top:24px;cursor:not-allowed}
-.published-release {
-  margin: 0 0 12px;
-  padding: 10px 14px;
-  border-left: 3px solid var(--accent);
-  background: var(--soft);
-  border-radius: 8px;
-}
 
 .input-tools{display:flex;flex-wrap:wrap}.input-tools .tool{flex:1 1 124px}
 .action[aria-pressed=true]{border:2px solid currentColor;background:#d6ede5;color:#13493d}
@@ -60,6 +53,8 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 .release-count{display:block;margin-top:8px;font-size:.92rem;color:var(--muted)}
 .release-hint{margin:16px 0 0}
 .release-card .field p{line-height:1.5}
+.release-card .status:before,.release-row .status:before{flex-shrink:0}
+.release-card~.action+.locked-action:disabled{margin-top:10px}
 .release-card+.locked-action:disabled{margin-top:0}
 .task-entry .task-header{align-items:center;margin-bottom:4px}
 .bundle-toggle{padding:10px 12px;min-height:44px;background:var(--soft);border:0;border-radius:12px;color:var(--accent);font-weight:600;font-size:.92rem}

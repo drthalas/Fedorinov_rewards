@@ -63,17 +63,19 @@ async function request(path, data) {
   } finally { clearTimeout(timeout); }
 }
 function showRelease() {
-  const name = state?.view[0];
-  const confirming = name === 'draft' && state.phase === 'ready';
-  releaseIndicator.hidden = name !== 'root' && !confirming;
-  // Keep the version visible before confirming a draft, below the menu on the home screen.
-  if (confirming) screen.before(releaseIndicator);
-  else if (name === 'root') screen.after(releaseIndicator);
-  if (releaseStatus === 'checking') releaseIndicator.textContent = 'Проверяем текущий релиз…';
-  else if (releaseStatus === 'confirmed') releaseIndicator.textContent = 'Текущий релиз продукта · ' + releaseVersion;
+  if (releaseStatus === 'checking' && !releaseVersion) releaseIndicator.textContent = 'Проверяем текущий релиз…';
+  else if (releaseStatus !== 'unavailable') releaseIndicator.textContent = 'Текущий релиз продукта · ' + releaseVersion;
   else releaseIndicator.textContent = releaseVersion
     ? 'Последняя проверенная версия · ' + releaseVersion + '. Сейчас проверка недоступна.'
     : 'Не удалось проверить текущий релиз.';
+  const plan=screen.querySelector('[data-release-base]');
+  if(plan){
+    const changed=releaseVersion && plan.dataset.releaseBase!==releaseVersion;
+    const warning=changed ? 'Текущий релиз изменился. Нужно сверить состав.'
+      : releaseStatus==='unavailable' ? 'Не удалось сверить текущий релиз.' : '';
+    plan.textContent=warning || plan.dataset.label;
+    plan.className='status '+(warning?'decision':plan.dataset.status);
+  }
 }
 async function refreshRelease() {
   const generation = ++releaseRequest;
@@ -346,7 +348,9 @@ function taskCount(count,nominative=false) {
   return count+' '+form;
 }
 function releaseStatusLine(release) {
-  const line=el('span',release.label,'status '+(release.published || release.reviewed ? 'accepted' : 'decision'));
+  const status=release.published || release.reviewed ? 'accepted' : 'decision';
+  const line=el('span',release.label,'status '+status);
+  if(release.base)Object.assign(line.dataset,{releaseBase:release.base,label:release.label,status});
   line.setAttribute('role','status');
   return line;
 }
@@ -402,7 +406,7 @@ function taskListRow(task,command) {
 function renderHeaderMenu() {
   const release = state.view[0] === 'release';
   const options = release
-    ? state.actions.filter(entry => ['bundle_stand','unfreeze'].includes(entry.command))
+    ? state.actions.filter(entry => entry.command==='unfreeze')
     : state.draft_options;
   draftMenu.querySelector('summary').setAttribute('aria-label', release ? 'Действия с релизом' : 'Действия черновика');
   draftMenu.hidden = !options.length;
@@ -502,6 +506,8 @@ function render() {
         panel.append(el('p','Осталось принять или отправить в архив '+taskCount(release.remaining)+'.','muted release-hint'));
       }
       screen.append(panel);
+      const stand=state.actions.find(entry=>entry.command==='bundle_stand');
+      if(stand && state.preview)screen.append(actionButton(stand.label,stand.command));
       if(release.reviewed && !release.pending){
         const locked=el('button','Выпустить релиз','action secondary locked-action');
         locked.disabled=true;
@@ -637,7 +643,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden && recorder) stopRecording(true);
   if (!document.hidden) {
     refresh();
-    if (state?.view[0] === 'root') refreshRelease();
+    refreshRelease();
   }
 });
 window.addEventListener('pagehide', () => { if(recorder) stopRecording(true); });
