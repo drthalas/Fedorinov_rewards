@@ -216,6 +216,22 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.api.calls.count('notify_primary'),1)
         self.assertEqual(self.api.calls.count('publish'),1)
 
+    def test_slow_github_draft_discovery_never_creates_a_second_release(self):
+        self.start()
+        read=self.api.reconcile
+        execute=self.api.execute
+        def delayed(stage,run):
+            receipt=execute(stage,run)
+            return None if stage=='record' else receipt
+        with patch.object(self.api,'execute',side_effect=delayed),patch.object(
+                self.api,'reconcile',side_effect=lambda stage,run:None if stage=='record' else read(stage,run)):
+            result=self.advance()
+            self.assertEqual(result['error'],'github_pending')
+        result['retry_at']=0
+        b.write(self.s,cycle.KEY+'2.0.41',result)
+        self.assertEqual(self.advance()['status'],'complete')
+        self.assertEqual(self.api.calls.count('record'),1)
+
     def test_backup_is_verified_and_read_only(self):
         db=self.root/'synthetic.sqlite3'
         with sqlite3.connect(db) as c:

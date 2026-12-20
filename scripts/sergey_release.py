@@ -50,6 +50,7 @@ ERRORS={
     'backup_failed':'Не удалось проверить резервную копию. Установка не начата.',
     'windows_uncertain':'Установка могла начаться. Сначала проверим её результат без повторного запуска.',
     'uncertain':'Нет подтверждения операции. Нужна сверка, повторная отправка запрещена.',
+    'github_pending':'GitHub ещё не вернул результат. Проверяем состояние без повторной отправки.',
     'release_conflict':'В GitHub найдена другая версия или изменился main.',
     'linear_changed':'Изменились постановка или статус задачи в Linear.',
     'knowledge_missing':'Нет проверенного описания изменений для выпуска.',
@@ -298,6 +299,8 @@ def tick(worker,adapter):
             receipt=adapter.reconcile(stage,run)
             if receipt is None:
                 active(s,run)
+                if stage in ('record','archive','manifest','publish') and stage in run['intent']:
+                    if time.time()-run['intent'][stage]<120:raise Wait('github_pending')
                 if stage in run['intent'] and stage in ('record','notify_primary','notify_copy'):
                     raise DeliveryBlocked('uncertain')
                 if stage not in run['intent']:
@@ -305,6 +308,8 @@ def tick(worker,adapter):
                     save()
                 receipt=adapter.execute(stage,run)
                 if receipt is None:receipt=adapter.reconcile(stage,run)
+                if receipt is None and stage in ('record','archive','manifest','publish'):
+                    raise Wait('github_pending')
             b.check(receipt,'uncertain')
             if stage in ('notify_primary','notify_copy'):b.check(receipt.get('message_id'),'notification_uncertain')
         with s.transaction():
