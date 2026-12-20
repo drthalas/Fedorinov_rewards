@@ -52,7 +52,7 @@ def busy(s):
 def parts(s, base):
     numbers = base['composition'][1:]
     rows = {r['identifier']: dict(r) for r in s.db.execute("SELECT * FROM preview_queue WHERE stage='accepted'")
-            if not s.meta('archive:'+r['draft_id'])}
+            if not s.meta('archive:'+r['draft_id']) and not s.meta('released:'+r['draft_id'])}
     check(len(set(numbers)) == len(numbers) and set(numbers) == set(rows))
     result = []
     for n in numbers:
@@ -81,13 +81,33 @@ def parts(s, base):
     return result
 
 
+def approval(s,item):
+    if item['tier'] not in ('T3','T4') or policy.role(s,item['user'])!='sergey':
+        return 'not_required'
+    receipt=read(s,'inclusion:'+fingerprint(item))
+    if receipt.get('status')=='approved' and policy.role(s,receipt.get('actor'))!='owner':
+        return 'missing'
+    return receipt.get('status','missing')
+
+
 def permitted(s, user, items):
     role = policy.role(s, user)
     return role == 'owner' or (role == 'sergey' and bool(items) and all(
-        i['user'] == user and i['tier'] in ('T1','T2') for i in items))
+        i['user'] == user and i['tier'] in policy.TIERS for i in items))
+
+
+def can_include(s,item):
+    return approval(s,item) in ('not_required','approved')
+
+
+def can_review(s,user,items):
+    return (permitted(s,user,items) and all(can_include(s,i) for i in items)
+            and (policy.role(s,user)=='owner' or max(i['tier'] for i in items)<='T2'))
 
 
 def identity(base, items):
+    if not items and base.get('released_preview'):
+        return base['released_preview']
     if base.get('bundle_head') == base['head']:
         number, revision = BUNDLE, base['bundle_revision']
     else:
@@ -178,14 +198,15 @@ def inspect(s, user):
             stamp=fingerprint([previous,items])
         else:
             items = parts(s,base)
-            check(base['head']==base['current_head'])
+            check(base['head']==base['current_head'] or
+                  (not items and base.get('released_preview',{}).get('head')==base['current_head']))
             identity(base,items)
             stamp=fingerprint([base,items])
         check(not hold or hold['stamp']==stamp)
     except (KeyError,DeliveryBlocked,IndexError,TypeError):
         result['text']='Данные стенда изменились. Сначала нужна сверка.'
         return result
-    result.update(version=fingerprint([stamp,hold,op,s.meta('bundle_error'),s.meta('bundle_error_number')]),
+    result.update(version=fingerprint([stamp,hold,op,[approval(s,i) for i in items],s.meta('bundle_error'),s.meta('bundle_error_number')]),
                   release=base['composition'][0])
     if not items:
         result['text']='Принятых изменений пока нет.'
@@ -195,7 +216,7 @@ def inspect(s, user):
         return result
     decisions=hold.get('decisions',{})
     result['reviewed']=bool(hold.get('reviewed'))
-    result['items']=[dict(number=i['number'],title=i['title'],
+    result['items']=[dict(number=i['number'],title=i['title'],approval=approval(s,i),tier=i['tier'],
                           delegated=i['user']!=user,
                           included=bool(hold.get('reviewed') or i['number'] in decisions)) for i in items]
     if active:
@@ -217,7 +238,7 @@ def inspect(s, user):
         return result
     if hold:
         result['commands']=[('Открыть стенд релиза','bundle_stand')]
-        if not hold.get('reviewed') and all(i['included'] for i in result['items']):
+        if not hold.get('reviewed') and all(i['included'] for i in result['items']) and can_review(s,user,items):
             result['commands'].append(('Подтвердить состав','review_bundle'))
         result['preview']=hold['preview']
     result['text']=s.meta('bundle_error')
@@ -248,7 +269,9 @@ def request(s, user, kind, number=None):
             decisions=hold.get('decisions',{})
             if kind=='include':
                 check(number in base['composition'][1:] and number not in decisions)
+                check(can_include(s,next(i for i in original if i['number']==number)))
             else:
+                check(can_review(s,user,original))
                 check(set(decisions)==set(base['composition'][1:]))
         removed=[number] if kind=='archive' else []
         check(not removed or number in base['composition'][1:])
@@ -268,6 +291,8 @@ def request(s, user, kind, number=None):
 
 
 def guard(s,op):
+    if op['kind']=='review_bundle':check(can_review(s,op['user'],op['original']))
+    if op['kind']=='include':check(can_include(s,next(i for i in op['items'] if i['number']==op['number'])))
     if 'prior_hold' in op:
         check(read(s,'bundle_hold')==op['prior_hold'])
     check(not s.meta('bundle_release_lock') and read(s,'bundle_op')==op and not busy(s) and read(s,'owner_preview_base')==op['base']

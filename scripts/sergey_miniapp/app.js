@@ -22,7 +22,7 @@ const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
 let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
-const titles = {release:'Состав релиза',bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+const titles = {launch:'Подтверждение выпуска',consent:'Согласование',release:'Состав релиза',bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -75,6 +75,11 @@ function showRelease() {
       : releaseStatus==='unavailable' ? 'Не удалось сверить текущий релиз.' : '';
     plan.textContent=warning || plan.dataset.label;
     plan.className='status '+(warning?'decision':plan.dataset.status);
+    const launch=screen.querySelector('[data-launch]');
+    if(launch){
+      launch.setAttribute('aria-disabled',String(Boolean(warning)));
+      launch.disabled=busy||Boolean(warning);
+    }
   }
 }
 async function refreshRelease() {
@@ -356,7 +361,11 @@ function releaseStatusLine(release) {
 }
 function renderReleaseActions(){
   for(const entry of state.actions){
-    if(['review_bundle','reconcile','list'].includes(entry.command))screen.append(actionButton(entry.label,entry.command));
+    if(['review_bundle','reconcile','list','launch','retry_release','authorize_public','verified_release','report_release'].includes(entry.command)){
+      const button=actionButton(entry.label,entry.command,entry.command==='report_release'?'secondary':'primary');
+      if(entry.command==='launch')button.dataset.launch='true';
+      screen.append(button);
+    }
   }
 }
 function taskListRow(task,command) {
@@ -367,12 +376,14 @@ function taskListRow(task,command) {
   const label=el('div',title,'task-number');
   const mark=el('span',task.waiting?'Ожидайте…':task.included?'✓ В составе':'','decision-mark');
   mark.setAttribute('role','status');
+  const consent={pending:'На согласовании',approved:'Согласовано',returned:'На доработку',rejected:'Отклонено',missing:'Нужно согласование'};
+  if(!mark.textContent && consent[task.consent])mark.textContent=consent[task.consent];
   label.append(mark);
   header.append(label);
   const options=el('div',undefined,'actions');
   options.id='options-'+task.number;
   options.hidden=true;
-  const commands=state.actions.filter(e=>e.command==='include:'+task.number || e.command==='archive:'+task.number);
+  const commands=state.actions.filter(e=>e.command==='include:'+task.number || e.command==='archive:'+task.number || e.command==='ask:'+task.number || e.command==='consent:'+task.number);
   if(commands.length || task.included!==undefined){
     const toggle=el('button','Действия','bundle-toggle');
     toggle.setAttribute('aria-controls',options.id);
@@ -392,7 +403,7 @@ function taskListRow(task,command) {
     };
     header.append(toggle);
     for(const entry of commands){
-      options.append(actionButton(entry.label,entry.command,entry.command.startsWith('include:')?'primary':'secondary'));
+      options.append(actionButton(entry.label,entry.command,/^(include|ask|consent):/.test(entry.command)?'primary':'secondary'));
     }
   }
   const link=el(task.kind==='delegated'?'div':'button',undefined,'task-link');
@@ -481,7 +492,7 @@ function render() {
     for(const release of state.releases){
       const button=el('button',undefined,'task-row release-row');
       const current=release.key==='current';
-      button.append(el('span',current?'В подготовке':'История бота','task-number'),
+      button.append(el('span',current?'В подготовке':release.execution&&!release.published?'Выпуск':'История бота','task-number'),
         el('strong',release.title),releaseStatusLine(release),el('span',taskCount(release.count,true),'release-count'));
       button.onclick=()=>act('release:'+release.key);
       screen.append(button);
@@ -498,18 +509,24 @@ function render() {
         line.append(el('span',item.number,'task-number'),el('p',item.title));
         panel.append(line);
       }
-      if(release.progress)panel.append(el('p',release.progress,'muted release-hint'));
+      if(release.progress)panel.append(el('p',release.progress,'body-copy release-hint'));
+      if(release.completed?.length){
+        const history=el('details');
+        history.append(el('summary','Выполненные этапы'));
+        for(const label of release.completed)history.append(el('p','✓ '+label));
+        panel.append(history);
+      }
       if(release.remaining && !release.pending){
         panel.append(el('p','Осталось принять или отправить в архив '+taskCount(release.remaining)+'.','muted release-hint'));
       }
       screen.append(panel);
       const stand=state.actions.find(entry=>entry.command==='bundle_stand');
       if(stand && state.preview)screen.append(actionButton(stand.label,stand.command));
-      if(release.reviewed && !release.pending){
+      if(release.reviewed && !release.pending && !state.can_launch){
         const locked=el('button','Выпустить релиз','action secondary locked-action');
         locked.disabled=true;
         locked.setAttribute('aria-disabled','true');
-        screen.append(locked,el('p','Публикация пока отключена.','muted release-hint'));
+        screen.append(locked,el('p','Запуск недоступен до проверки условий выпуска.','muted release-hint'));
       }
     }
     if(state.text)screen.append(el('p',state.text,'body-copy'));
@@ -539,7 +556,7 @@ function render() {
     const actions = el('div');
     for (const entry of state.actions) {
       if (['show_tasks','show_bugs','show_archive','show_delegated'].includes(entry.command) ||
-          entry.command.startsWith('include:') || entry.command.startsWith('archive:')) continue;
+          /^(include|archive|ask|consent):/.test(entry.command)) continue;
       if (entry.command.startsWith('resume_saved:')) {
         const draft = state.drafts.find(draft => draft.id === entry.command.slice(13));
         const button = el('button', undefined, 'task-row draft-row');
@@ -609,7 +626,7 @@ function render() {
   if (!['root','list','bundle','release'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
     state.actions.forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
-      ['archive_cancel','details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
+      index>0 && ['consent','launch'].includes(name) || ['cancel_launch','archive_cancel','details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
     screen.append(actions);
   }
   if (focus && canInput) {

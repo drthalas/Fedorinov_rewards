@@ -116,6 +116,9 @@ def callback(store, update, actor, role):
 
 
 class LiveAdapter:
+    # The legacy runner remains pinned. The bundle adapter overrides this per execution.
+    release_version = "2.0.33"
+
     def __init__(self, config):
         self.config=config;self.work=Path(config['worktree']);self.root=Path(config['directory'])
         self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
@@ -169,14 +172,14 @@ class LiveAdapter:
         raw=self.command(args,binary=binary,not_found=not_found)
         return raw if binary or raw is None else json.loads(raw)
     def refs(self):
-        lines=self.git('ls-remote','origin','refs/heads/main','refs/tags/v2.0.33','refs/tags/v2.0.33^{}').splitlines()
+        lines=self.git('ls-remote','origin','refs/heads/main','refs/tags/v'+self.release_version,'refs/tags/v'+self.release_version+'^{}').splitlines()
         return {line.split()[1]:line.split()[0] for line in lines}
     def release(self):
         # The tag endpoint returns published releases, not the draft we just created.
         matches=[]
         for page in range(1,101):
             releases=self.api(f'releases?per_page=100&page={page}')
-            matches.extend(r for r in releases if r['tag_name']=='v2.0.33')
+            matches.extend(r for r in releases if r['tag_name']=='v'+self.release_version)
             if len(releases)<100:break
         else:raise ReadRetry('release_list_pagination_incomplete')
         if len(matches)>1:raise DeliveryBlocked('duplicate_release_records')
@@ -300,12 +303,12 @@ class LiveAdapter:
             if main!=b['expected_main']:raise DeliveryBlocked('production_main_shifted')
             return None
         if stage=='tag':
-            refs=self.refs();tag=refs.get('refs/tags/v2.0.33^{}',refs.get('refs/tags/v2.0.33'))
+            refs=self.refs();tag=refs.get('refs/tags/v'+self.release_version+'^{}',refs.get('refs/tags/v'+self.release_version))
             if tag and tag!=b['package_head']:raise DeliveryBlocked('production_tag_conflict')
             return {'head':tag} if tag else None
         if stage.startswith('notify_'):
-            role=stage.removeprefix('notify_');message=sender.build_message('2.0.33',self.config['manifest'],str(self.work/'release_notes/2.0.33.md'))
-            record=sender.delivery_record(self.journal,'2.0.33',role,self.recipients[role],message)
+            role=stage.removeprefix('notify_');message=sender.build_message(self.release_version,self.config['manifest'],str(self.work/f'release_notes/{self.release_version}.md'))
+            record=sender.delivery_record(self.journal,self.release_version,role,self.recipients[role],message)
             if record and record['status']!='sent':raise DeliveryBlocked('notification_'+role+'_uncertain_no_retry')
             return record
         if stage=='close_issue':
@@ -327,7 +330,7 @@ class LiveAdapter:
         if not release:
             if stage!='record':raise DeliveryBlocked('production_release_record_missing')
             return None
-        if release['tag_name']!='v2.0.33':raise DeliveryBlocked('release_version_conflict')
+        if release['tag_name']!='v'+self.release_version:raise DeliveryBlocked('release_version_conflict')
         if release['draft'] and ('ALE-528 artifact '+fingerprint(b)) not in (release.get('body') or ''):
             raise DeliveryBlocked('foreign_draft_release')
         if stage=='record':
@@ -347,14 +350,14 @@ class LiveAdapter:
             # Exact CAS plus proved ancestry: this update is a fast-forward, never a history rewrite.
             self.git('push','--porcelain','--force-with-lease=refs/heads/main:'+b['expected_main'],
                      'origin',b['package_head']+':refs/heads/main')
-        elif stage=='tag':self.git('push','origin',b['package_head']+':refs/tags/v2.0.33')
-        elif stage=='record':self.gh(*publisher.staged_release_command('2.0.33',self.root/'release-notes.md'))
+        elif stage=='tag':self.git('push','origin',b['package_head']+':refs/tags/v'+self.release_version)
+        elif stage=='record':self.gh(*publisher.staged_release_command(self.release_version,self.root/'release-notes.md'))
         elif stage in {'archive','manifest'}:
             release=self.release()
             if not release or not release['draft'] or ('ALE-528 artifact '+fingerprint(b)) not in (release.get('body') or ''):
                 raise DeliveryBlocked('release_not_owned_draft_for_upload')
             path=Path(self.config['artifact'] if stage=='archive' else self.config['manifest'])
-            self.gh(*publisher.staged_upload_command('2.0.33',path))
+            self.gh(*publisher.staged_upload_command(self.release_version,path))
         elif stage=='publish':
             release=self.release()
             if not release or not release['draft'] or ('ALE-528 artifact '+fingerprint(b)) not in (release.get('body') or ''):
@@ -362,10 +365,10 @@ class LiveAdapter:
             if (not self.asset(release,b['filename'],b['zip_sha256'],b['size'])
                     or not self.asset(release,'latest.json',b['manifest_sha256'])):
                 raise DeliveryBlocked('release_assets_missing_before_stable')
-            self.gh(*publisher.staged_publish_command('2.0.33'))
+            self.gh(*publisher.staged_publish_command(self.release_version))
         elif stage.startswith('notify_'):
-            role=stage.removeprefix('notify_');message=sender.build_message('2.0.33',self.config['manifest'],str(self.work/'release_notes/2.0.33.md'))
-            return sender.send_one_durable('2.0.33',role,self.recipients[role],message,self.token,self.journal,confirmed=True)
+            role=stage.removeprefix('notify_');message=sender.build_message(self.release_version,self.config['manifest'],str(self.work/f'release_notes/{self.release_version}.md'))
+            return sender.send_one_durable(self.release_version,role,self.recipients[role],message,self.token,self.journal,confirmed=True)
         elif stage=='close_issue':
             self.linear.call('mutation($id:String!,$state:String!){issueUpdate(id:$id,input:{stateId:$state}){success}}',
                              {'id':'5f29d200-a8aa-4c44-94b8-812abbb6eaf0','state':b['completed_state_id']})

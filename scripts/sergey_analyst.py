@@ -75,6 +75,15 @@ def context_snapshot(root: Path) -> str:
                         for name in names)
 
 
+def product_context(root,head):
+    """Read the released product commit, never the isolated bot's worktree."""
+    if not re.fullmatch('[a-f0-9]{40}',head):raise AnalysisError('invalid_product_head')
+    files=['PROJECT_CONTEXT','ARCHITECTURE','DECISIONS','QA_NOTES','CHANGELOG','RELEASES']
+    return '\n'.join('--- '+name+' ---\n'+subprocess.check_output(
+        ['git','show',head+':docs/context/'+name+'.md'],cwd=root,text=True,
+        stderr=subprocess.DEVNULL,timeout=10)[:10000] for name in files)
+
+
 class CodexAnalyst:
     def __init__(self, root: Path, private_dir: Path, telegram, *, model: str | None = None,
                  whisper_model: Path | None = None, redactor=None):

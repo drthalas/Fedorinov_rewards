@@ -403,9 +403,13 @@ class PreviewWorker:
         self.reconcile_notifications()
         counts={x['stage']:x['n'] for x in self.intake.db.execute('SELECT stage,count(*) n FROM preview_queue WHERE user_id=? GROUP BY stage',(self.config['owner_id'],))}
         active=self.intake.db.execute('SELECT identifier,stage FROM preview_queue WHERE active=1').fetchone()
-        self.intake.set_meta('delivery_status','Owner preview pilot. '+(active['identifier']+' · '+STAGES[active['stage']] if active else 'Активного delivery нет.')+f" В очереди: {counts.get('queued',0)}. Приём Сергея: {'открыт' if policy.accepting(self.intake) else 'на паузе'}. Выпуск отключён.")
+        self.intake.set_meta('delivery_status',(active['identifier']+' · '+STAGES[active['stage']] if active else 'Нет активных задач.')+f" В очереди: {counts.get('queued',0)}. Приём Сергея: {'открыт' if policy.accepting(self.intake) else 'на паузе'}.")
         if self.intake.meta('paused')=='1' or self.intake.meta('delivery_paused')=='1':return
         if time.time()<getattr(self,'retry_after',0):return
+        if self.intake.meta('telegram_release_enabled'):
+            try:from .sergey_release_live import service
+            except ImportError:from sergey_release_live import service
+            if service(self):return
         if bundle.tick(self):return
         r=self.claim()
         if not r:return

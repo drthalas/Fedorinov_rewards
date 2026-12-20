@@ -2,9 +2,9 @@
 import base64
 import hashlib
 try:
-    from . import sergey_policy as policy, sergey_bundle as bundle
+    from . import sergey_policy as policy, sergey_bundle as bundle, sergey_release as releases
 except ImportError:
-    import sergey_policy as policy, sergey_bundle as bundle
+    import sergey_policy as policy, sergey_bundle as bundle, sergey_release as releases
 import json
 import re
 import time
@@ -85,6 +85,11 @@ def contract(d):
         prior=d['feedback_binding']
         desc+='\n\n## Замечание к сборке r'+str(prior['revision'])+'\n\n'+d['feedback'][-1]
         desc+=f"\n\nПредыдущая редакция {d['previous_revision']}, HEAD `{prior['head']}`. Новая сборка r{prior['revision']+1} требует отдельной приёмки."
+    if d.get('release_problem'):
+        desc+='\n\n## Проблема после релиза '+d['release_problem']
+    if d.get('release_flow'):
+        desc=desc.replace('Разрешена только проверка на закрытом Railway. Выпуск запрещён.',
+                          'Сначала проверка на закрытом стенде. Выпуск только по отдельному решению в карточке релиза.')
     return dict(id=str(uuid.UUID(d['id'])),draft_id=d['id'],tier=d['tier'],title=a['title'],
                 description=desc,test_only=d.get('test_only',False),mini=True,kind=d.get('kind','task'))
 
@@ -124,7 +129,12 @@ def task_info(s,user):
         if archived:
             if archived['item']['revision']!=r['revision']:pins[number]=archived['item']['revision']
             stage,label,action='archived','В архиве','Снято со стенда. В следующие выпуски не войдёт.'
-        published=None
+        published=s.meta('released:'+d['id']) or None
+        if published:
+            stage,label,action='published','Выпущено '+published,'Откройте «Управление релизами» для проверки версии.'
+            published_revision=s.meta('released_revision:'+d['id'])
+            if published_revision and r and int(published_revision)!=r['revision']:
+                pins[number]=int(published_revision)
         if stage=='history' and label.startswith('Выпущено '):
             stage='published'
             tag=re.fullmatch(r'Выпущено (\d+\.\d+\.\d+)',label)
@@ -220,12 +230,27 @@ def snapshot(s,user):
         out['correction']=d['feedback_binding']['number']
     saved=[dict(id=k,kind=x.get('kind','task'),title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
            for k,x in reversed(st['drafts'].items()) if x.get('saved') and x['phase']!='creating']
-    group_state=bundle.inspect(s,user) if name in ('card','list','bundle','release','archive') else {}
+    group_state=bundle.inspect(s,user) if name in ('card','list','bundle','release','archive','launch','manage','consent') else {}
+    if name in ('release','launch') and v[1]=='current':
+        plan=releases.launchable(s,user)
+        out['can_launch']=bool(plan)
+        if plan:out['plan_id']=bundle.fingerprint(plan)
     members={i['number']:i for i in group_state.get('items',[])}
+    # On a mixed stand Sergey may request approval for his own high-risk task.
+    # The owner still controls the entire composition; never expose other drafts.
+    own_requests={}
+    if name=='list' and not owner and not members and not bundle.reserved(s) and not bundle.busy(s):
+        base=bundle.read(s,'owner_preview_base')
+        if base.get('production_head') and base['head']==base.get('current_head'):
+            try:own_requests={i['number']:bundle.approval(s,i) for i in bundle.parts(s,base)
+                              if i['user']==user and i['tier'] in ('T3','T4')}
+            except (KeyError,DeliveryBlocked):pass
     for task in tasks:
         item=members.get(task['number'])
+        if task['number'] in own_requests:task['consent']=own_requests[task['number']]
         if item and task['stage']=='accepted':
             task['included']=item['included']
+            task['consent']=item['approval']
             if group_state.get('pending_number')==task['number']:
                 task['waiting']=True
             if group_state.get('error_number')==task['number']:
@@ -236,21 +261,33 @@ def snapshot(s,user):
         elif not opened:text=policy.PAUSED
     elif name in ('bundle','release'):
         cards=release_cards(group_state,tasks)
+        for run in releases.runs(s):
+            entry=releases.card(s,user,run)
+            if entry:
+                cards[run['plan']['version']]=entry
+        cards=dict(sorted(cards.items(),key=lambda x:(x[0]=='current',tuple(int(i) for i in x[0].split('.')) if x[0]!='current' else ()),reverse=True))
         tasks=[]
         t=None
         if name=='bundle':
-            out['releases']=[dict(key=k,title=c['title'],base=c.get('base'),label=c['label'],count=len(c['items']),
+            out['releases']=[dict(key=k,title=c['title'],base=c.get('base'),label=c['label'],count=len(c['items']),execution=c.get('execution'),
                                   published=bool(c.get('published')),reviewed=bool(c.get('reviewed')))
                              for k,c in cards.items()]
             actions=[(c['title'],'release:'+k) for k,c in cards.items()]
-            if 'current' not in cards:
+            if 'current' not in cards and not s.meta('bundle_release_lock'):
                 text=group_state['text']
                 actions.extend(group_state['commands'])
         elif v[1] in cards:
             out['release_card']=cards[v[1]]
+            if cards[v[1]].get('execution'):
+                actions=cards[v[1]].pop('actions')
             if v[1]=='current':
                 actions=list(group_state['commands'])
+                if plan:actions.append(('Выпустить релиз' if plan['risk']<='T2' else 'Подготовить кандидата','launch'))
                 text=group_state['text']
+                if group_state.get('reviewed') and not plan and owner:
+                    text=s.meta('telegram_release_hint')
+                if plan and s.meta('telegram_windows_busy')=='1':
+                    text='Windows занят. После запуска бот дождётся освобождения компьютера.'
                 out['preview']=group_state.get('preview')
                 if ((cards['current']['remaining'] and not group_state.get('pending')) or
                         group_state.get('active_stage')=='review'):
@@ -258,6 +295,25 @@ def snapshot(s,user):
         else:
             text=group_state['text'] or 'Состав изменился. Вернитесь к списку релизов.'
             actions=[a for a in group_state['commands'] if a[1]=='reconcile']
+    elif name=='launch':
+        ticket=st.get('launch_ticket',{})
+        if plan and ticket.get('plan')==out['plan_id'] and ticket.get('scope')==s.meta('telegram_release_enabled') and ticket.get('expires',0)>time.time():
+            lines=['Релиз '+plan['version']+' · '+plan['risk']]+[i['number']+' · '+i['title'] for i in plan['items']]
+            lines.append('Бот зарезервирует стенд и соберёт кандидат. На свободном компьютере COPEW-04C68047F он проверит резервную копию и установит обновление через штатную программу.')
+            auto=plan['risk']<='T2'
+            lines.append('При успешной проверке бот автоматически обновит main, опубликует эту версию в GitHub и уведомит Сергея и Александра.' if auto
+                         else 'После проверки Windows для публикации потребуется отдельное решение Александра.')
+            text='\n\n'.join(lines)
+            actions=[('Подтвердить выпуск '+plan['version'] if auto else 'Подтвердить подготовку RC','confirm_launch'),('Отмена','cancel_launch')]
+        else:text='Состав изменился или время подтверждения истекло. Вернитесь в карточку.'
+    elif name=='consent' and owner:
+        item=releases.requests(s).get(v[1])
+        if item and bundle.fingerprint(item)==v[2]:
+            body=json.loads(row(s,item['key'])['body'])
+            text=item['number']+' · '+item['tier']+'\n\n'+body['contract'].split('## Происхождение')[0].strip()
+            text+='\n\nРазрешение действует только для этой редакции. Запуск кандидата и публикацию вы подтвердите отдельно.'
+            actions=[('Разрешить включение','allow:'+v[1]),('Вернуть на доработку','return:'+v[1]),('Отклонить','reject:'+v[1])]
+        else:text='Запрос больше не актуален.'
     elif name=='archive':
         item=members.get(v[1])
         if item and not group_state.get('pending') and group_state['version']==v[2]:
@@ -269,12 +325,14 @@ def snapshot(s,user):
     elif name=='manage' and owner:
         text=('Сергей может создавать новые задачи.' if opened else 'Приём новых задач Сергея приостановлен.')+' Уже отправленные задачи и ваши заявки продолжают обрабатываться.'
         actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
+        for n,i in releases.requests(s).items():
+            actions.insert(0,('На согласовании · '+n+' · '+i['title'],'consent:'+n))
     elif name=='list':
         group=st.get('list_kind','task')
         # In a mixed bundle only the owner can decide for the whole stand. Expose
         # only the already shared release summaries, never somebody else's draft.
         delegated=[dict(number=i['number'],title=i['title'],kind='delegated',stage='accepted',
-                        label='Принято на тестовом стенде',included=i['included'],
+                        label='Принято на тестовом стенде',included=i['included'],consent=i['approval'],
                         waiting=group_state.get('pending_number')==i['number'],
                         decision_error=group_state['text'] if group_state.get('error_number')==i['number'] else '')
                    for i in members.values() if owner and i['delegated']]
@@ -296,8 +354,14 @@ def snapshot(s,user):
         for _,cmd in items[page*5:page*5+5]:
             if not cmd.startswith('task:'):continue
             number=cmd[5:]
+            if own_requests.get(number)=='missing':
+                actions.append(('Запросить согласование','ask:'+number))
             if number in members and not group_state.get('pending'):
-                if not members[number]['included']:actions.append(('Принять в релиз','include:'+number))
+                item=members[number]
+                if not item['included']:
+                    if item['approval'] in ('not_required','approved'):actions.append(('Принять в релиз','include:'+number))
+                    elif item['approval']=='missing' and not owner:actions.append(('Запросить согласование','ask:'+number))
+                    elif item['approval']=='pending' and owner:actions.append(('Рассмотреть запрос','consent:'+number))
                 actions.append(('Добавить в архив','archive:'+number))
         if any(c=='reconcile' for _,c in group_state.get('commands',[])):
             text=group_state['text']
@@ -344,13 +408,13 @@ def snapshot(s,user):
             if t['stage']=='accepted' and t['token']:actions=[('Есть замечания','changes')]
             if t['stage']=='accepted' and t['number'] in members and not group_state.get('pending'):
                 actions.append(('В архив','archive:'+t['number']))
-            elif t['stage']!='accepted':out['locked']=LATE_ACTIONS[t['stage']]
+            elif t['stage'] not in ('accepted','published'):out['locked']=LATE_ACTIONS[t['stage']]
     elif name=='feedback' and t:
         key='feedback:'+t['id']+':'+str(t['revision'])+':'+st.get('feedback_form','')
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
     version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
-                                      out.get('releases'),out.get('release_card'),opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
+                                      out.get('releases'),out.get('release_card'),out.get('plan_id'),actions,text,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
                 drafts=saved,input_key=key,input=st['scratch'].get(key,''),draft_key=st['current'],
@@ -501,6 +565,39 @@ def mutate(s,user,p,*,release_reader):
             if cmd in ('keep_draft','discard_draft','reset_draft'):require(p.get('draft_key')==st['current'])
             if cmd=='bundle':
                 st.update(view=['bundle'],stack=[['root']])
+            elif cmd.startswith('consent:'):
+                n=cmd.split(':')[1]
+                item=releases.requests(s).get(n)
+                require(item and policy.role(s,user)=='owner')
+                st['stack'].append(st['view'])
+                st['view']=['consent',n,bundle.fingerprint(item)]
+            elif cmd.startswith(('ask:','allow:','return:','reject:')):
+                try:releases.decide(s,user,cmd,request_id)
+                except DeliveryBlocked:raise Invalid(409,'Запрос изменился.') from None
+                if name=='consent':st['view']=st['stack'].pop()
+            elif cmd=='launch':
+                st['launch_ticket']=dict(plan=screen['plan_id'],scope=s.meta('telegram_release_enabled'),expires=time.time()+300)
+                st['stack'].append(st['view'])
+                st['view']=['launch','current']
+            elif cmd=='cancel_launch':
+                st.pop('launch_ticket',None)
+                st['view']=st['stack'].pop()
+            elif cmd=='confirm_launch':
+                try:releases.start(s,user,st.pop('launch_ticket'),request_id)
+                except DeliveryBlocked:raise Invalid(409,'Проверка состава устарела. Откройте релиз заново.') from None
+                st.update(view=['release',s.meta('bundle_release_lock')],stack=[['root'],['bundle']])
+            elif cmd in ('retry_release','authorize_public','verified_release','report_release'):
+                version=st['view'][1]
+                if cmd=='report_release':
+                    require(policy.accepting(s),policy.PAUSED)
+                    if d and d.get('phase')!='creating' and not d.get('saved'):
+                        d.update(saved=True,saved_view='draft')
+                try:releases.respond(s,user,version,cmd,request_id)
+                except DeliveryBlocked:raise Invalid(409,'Результат уже изменился.') from None
+                if cmd=='report_release':
+                    st['stack'].append(st['view'])
+                    fresh(st,'bug')
+                    draft(st)['release_problem']=version
             elif cmd.startswith('release:'):
                 st.update(view=['release',cmd.split(':')[1]],stack=[['root'],['bundle']])
             elif cmd.startswith('archive:'):
@@ -582,7 +679,7 @@ def mutate(s,user,p,*,release_reader):
                         'Эта заявка уже подтверждена. Проверьте её в «Моих задачах».')
                 require(not d.get('test_only') and not d.get('feedback_submit') and d['phase']=='ready')
                 require(s.meta('paused')!='1','Приём задач приостановлен.')
-                d.update(phase='creating',state='confirmed',user_id=user,role=policy.role(s,user),mini=True,
+                d.update(phase='creating',state='confirmed',user_id=user,role=policy.role(s,user),mini=True,release_flow=True,
                          confirmation_update=request_id,ui_version=2,owner_preview_mode=s.meta('owner_preview_mode'),
                          analyst_transfer_update=d['sources'][-1]['action'],base_release=latest)
                 s.save(d)
@@ -648,6 +745,12 @@ def analyze_next(s,user,engine):
                 if 'TEST/ALE-528' in src['text']:d['test_only']=True
         d['mini']=True
         d['user_id']=user
+        head=bundle.read(s,'owner_preview_base').get('production_head')
+        if head and hasattr(engine,'root') and getattr(engine,'product_head',None)!=head:
+            try:from .sergey_analyst import product_context
+            except ImportError:from sergey_analyst import product_context
+            engine.context=product_context(engine.root,head)
+            engine.product_head=head
         _,a=engine.analyze(d)
         if d.get('kind')=='bug' and a['ready'] and not a.get('steps'):
             a.update(ready=False,questions=['Какие действия приводят к ошибке? Опишите их по порядку.'],choices=[])
