@@ -429,6 +429,12 @@ def build(worker,op,a):
     for i,paths in plans:
         rev=i['revision']
         plan=json.loads((Path(a.config['work_root'])/i['number']/f'build-r{rev}'/f'plan-r{rev}.json').read_text())
+        key=f"owner-preview:{i['key']}:r{rev}"
+        verified=worker.state.operation(key,'codex_verified')
+        if verified or plan.get('engine')=='codex-v1':
+            try:from .sergey_runtime.patch import digest
+            except ImportError:from sergey_runtime.patch import digest
+            check(verified and verified['status']=='done' and verified['body']['digest']==digest(plan),'bundle_receipt_missing')
         if op['kind']=='seed' and i['number']=='ALE-549':
             plan['tests']=['tests.test_about_settings']
         (a.folder/f"plan-r{op['serial']}.json").write_text(json.dumps(plan))

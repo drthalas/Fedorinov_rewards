@@ -147,9 +147,9 @@ def failures(cases):
 
 def compare(current,baseline):
     # A missing test, new skip or changed failure is never a clean baseline.
-    if current.keys()!=baseline.keys():raise RuntimeError('preview_suite_changed')
+    if not baseline.keys()<=current.keys():raise RuntimeError('preview_suite_changed')
     for test,status in current.items():
-        if status!='passed' and status!=baseline[test]:raise RuntimeError('preview_regression')
+        if status!='passed' and status!=baseline.get(test):raise RuntimeError('preview_regression')
 
 
 def tests(work,original,root,dependency_dir,plan,tier,base):
@@ -186,51 +186,7 @@ def browser(work,env,root,plan,module,number):
         port=sock.getsockname()[1]
     env=dict(env,APP_PORT=str(port))
     startup=root/'server.py'
-    startup.write_text('''import sys,sqlite3,urllib.parse
-from pathlib import Path
-sys.path.insert(0,str(Path.cwd()))
-from tests.test_ale546_workspace import create_fixture
-from tests.test_ale475_person_import import xlsx,row
-from backend.app.config import get_base_settings
-from backend.app.main import app
-from backend.app.services import workspace
-import uvicorn
-cfg=get_base_settings()
-r=cfg.rewards_data_dir
-db=create_fixture(r,'Альфа','navy',count=2)
-for n in ['SourceMark','default','GuideImages']:(r/n).mkdir(exist_ok=True)
-(r/'default/nofoto.jpg').write_bytes((r/'Source/portrait-1.jpg').read_bytes())
-with sqlite3.connect(db) as con:
- con.execute("ALTER TABLE person ADD COLUMN biography TEXT")
- con.execute("INSERT INTO guide(id,name) VALUES (10,'Красноармеец')")
- con.execute("INSERT INTO guide_lev_3 VALUES (4,1,'Тестовый орден')")
- for ident in (1,2):
-  directory=r/'Source'/str(ident)
-  (directory/str(ident)).mkdir(parents=True)
-  (r/'Source'/f'portrait-{ident}.jpg').rename(directory/'portrait.jpg')
-  (r/'Source'/f'medal-{ident}.jpg').rename(directory/str(ident)/'medal.jpg')
-  con.execute('UPDATE person SET main_foto=? WHERE id=?',(f'Source/{ident}/portrait.jpg',ident))
-  con.execute('UPDATE rewards SET front_foto=? WHERE id=?',(f'Source/{ident}/{ident}/medal.jpg',ident))
-(root:=r.parent).joinpath('persons.xlsx').write_bytes(xlsx([row(777,surname='Пробный')]))
-assert cfg.rewards_db_path.resolve()==db.resolve() and db.resolve().is_relative_to(root.resolve())
-assert not cfg.update_check_enabled and cfg.app_install_dir.resolve().is_relative_to(root.resolve())
-workspace.current=workspace.Workspace(cfg)
-async def local(scope,receive,send):
- if scope['type']=='http':
-  path=scope['path'].lower()
-  if path.startswith(('/updates/apply','/runtime/','/legacy/about/workspace')) or path.rstrip('/').endswith('/open-folder'):
-   from starlette.responses import Response
-   return await Response(status_code=403)(scope,receive,send)
- async def safe_send(message):
-  if message['type']=='http.response.start':
-   location=dict(message['headers']).get(b'location',b'').decode('latin1')
-   url=urllib.parse.urlsplit(location)
-   if (url.scheme and url.scheme!='http') or (url.netloc and url.netloc!='127.0.0.1:'+str(cfg.app_port)) or chr(92) in location or location.startswith('//'):
-    raise RuntimeError('preview_isolation_failed')
-  await send(message)
- await app(scope,receive,safe_send)
-uvicorn.run(local,host='127.0.0.1',port=cfg.app_port,log_level='error',access_log=False)
-''')
+    shutil.copyfile(Path(__file__).parent/'sergey_runtime/preview_server.py',startup)
     origin=f'http://127.0.0.1:{port}'
     logpath=root/'server.log'
     with logpath.open('w') as log:
@@ -283,7 +239,7 @@ def main():
         base=a.base or subprocess.check_output(['git','rev-parse','HEAD'],cwd=work,text=True).strip()
         if not re.fullmatch('[a-f0-9]{40}',base):raise RuntimeError('preview_snapshot_invalid')
         summary=tests(source,work,root,a.dependency_dir,plan,a.tier,base)
-        if not plan['browser_path']:
+        if not plan['browser_path'] or plan.get('interactive'):
             print(json.dumps(summary))
             return
     # No suite can alter the code, browser profile or database of another run.

@@ -134,8 +134,13 @@ class AboutReleaseTests(unittest.TestCase):
                 path=ROOT/'data/sergey-delivery/tasks'/item['number']/f"build-r{rev}"/f"plan-r{rev}.json"
                 proof=json.loads(path.read_text())
                 if TEMPLATE in paths:edits.extend(proof['edits'])
-            checks.append(item['number']+' · '+str(len(proof['browser_actions']))+' действий в браузере, '+
-                          str(len(proof['tests']))+' модулей проверок.')
+            if proof.get('engine')=='codex-v1':
+                browser=('интерактивная проверка в Chromium' if proof.get('interactive') else
+                         'проверка страницы в Chrome' if proof['browser_path'] else 'серверная проверка')
+                checks.append(f"{item['number']} · {browser}, модулей целевой проверки — {len(proof['tests'])+len(proof['new_tests'])}.")
+            else:
+                checks.append(item['number']+' · '+str(len(proof['browser_actions']))+' действий в браузере, '+
+                              str(len(proof['tests']))+' модулей проверок.')
         source=plan['base']['head']
         if TEMPLATE in paths and b.git('ls-tree',source,'--',ABOUT_TEST):
             test=b.git('show',source+':'+ABOUT_TEST).decode()

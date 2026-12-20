@@ -73,6 +73,12 @@ def ready_message(r):
 
 
 def stop_reason(code):
+    if code=='codex_workspace_failed':return 'Не удалось подготовить изолированную среду Codex на Mac mini. Заявка сохранена.'
+    if code in ('codex_terminal_unused','codex_failed','processing_timeout'):return 'Сессия Codex не смогла завершить работу. Заявка сохранена.'
+    if code in ('codex_task_incomplete','codex_empty_change'):return 'Codex не подтвердил выполнение задачи после повторной проверки. Заявка сохранена.'
+    if code=='codex_browser_failed':return 'Не удалось повторить сценарий в чистом браузере. Выкладка остановлена.'
+    if code=='codex_tests_failed':return 'Новые или изменённые тесты не прошли повторную проверку. Выкладка остановлена.'
+    if code in ('codex_invalid_tree','codex_receipt_changed'):return 'Состав изменений не совпадает с проверенным результатом Codex. Нужна сверка.'
     if code=='unsafe_browser_route':return 'Проверка остановлена до открытия страницы. Для этого раздела нужен безопасный сценарий проверки.'
     if code=='unsafe_browser_action':return 'Не удалось составить безопасный сценарий для браузера. Заявка сохранена.'
     if code=='preview_browser_timeout':return 'После двух попыток браузер не дождался нужного элемента или результата действия.'
