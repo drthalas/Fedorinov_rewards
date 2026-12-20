@@ -100,7 +100,7 @@ elseif($writers.Count){
 """))
 
 
-def edge(mode,req,config):
+def edge(mode,req,config,prepared=None,intent=None):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
         port=sock.getsockname()[1]
@@ -114,7 +114,12 @@ def edge(mode,req,config):
             except OSError:time.sleep(.2)
         r=subprocess.run(['node',str(Path(__file__).with_name('sergey_release_edge.cjs')),
                           config['playwright_module'],str(port),mode,req['version'],req['sha256'],
-                          'yes' if req['version']==release.VERSION else 'no'],capture_output=True,timeout=100)
+                          'yes' if req['version']==release.VERSION else 'no',
+                          *([str(prepared),str(intent)] if prepared else [])],capture_output=True,timeout=150)
+        if mode=='apply' and r.returncode:
+            stage=r.stderr.decode(errors='replace').strip().split(' ')[0]
+            if stage in ('connect','page','manifest','checksum','form','intent'):
+                raise DeliveryBlocked('windows_edge_'+stage)
         b.check(not r.returncode and r.stdout.strip()==b'PASS','windows_failed')
     finally:
         tunnel.terminate()
@@ -228,6 +233,32 @@ if(Get-CimInstance Win32_Process|Where-Object {
     return dict(proof['receipt'],cleanup=True,ports_released=[8080,19241])
 
 
+def apply_record(root,key,req):
+    intent=root/'apply-intent.json'
+    resolution=root/'legacy-not-submitted.json'
+    recovered=root/'apply-recovered-intent.json'
+    if not resolution.exists():
+        b.check(not recovered.exists(),'windows_uncertain')
+        return intent
+    # One operator-reviewed legacy case only. New attempts always use the
+    # exclusive marker in Edge. Never reset or replace either intent.
+    proof=json.loads(resolution.read_text())
+    before=json.loads(intent.read_text())
+    observed=proof['observed']
+    browser=proof['edge']
+    b.check(key==proof['execution']=='229de575eaf249ecb2f3b75113c1474f'
+            and req['sha256']==proof['sha256']=='f8882966b2001392c10b04cdbff7eaade78f3bc372e9f833eb72c27e301ce29c'
+            and proof['original']==candidate.sha(intent) and proof['request']==b.fingerprint(req)
+            and observed['runtime']==proof['runtime']==before['runtime']==(root/'original-runtime').read_text()
+            and observed['pid']==proof['pid']==before['pid']
+            and not observed['zip'] and not observed['updating']
+            and all(0<observed[k]<before['at'] for k in ('last','log','boot'))
+            and not browser['apply_requests'] and not browser['checked'] and browser['progress_hidden']
+            and proof['no_submit'] is True and proof['no_bootstrap'] is True
+            and proof['no_download'] is True,'windows_uncertain')
+    return recovered
+
+
 def perform(root,run,config,guard):
     package=run['receipts']['package']
     key=run['id']
@@ -250,7 +281,7 @@ function Require-Edge {
     $browser[0].CommandLine -notlike ('*--user-data-dir='+$edgeProfile+' *')){throw 'foreign_edge'}
 }
 '''
-    intent=root/'apply-intent.json'
+    intent=apply_record(root,key,req)
     ready=root/'bat-intent.json'
     finished=root/('windows-verified-'+key+'.json')
     failure=root/('windows-failed-'+key+'.json')
@@ -381,9 +412,16 @@ if($LASTEXITCODE -ne 0){throw 'backup'}
         guard()
         ps(secure+"if($listener[0].OwningProcess -ne "+str(int(before['pid']))+"){throw 'server_changed'}")
         b.check(before['runtime']==original and before['backup'] and abs(time.time()-before['at'])<180,'backup_failed')
-        candidate.atomic(intent,candidate.encode(before),True)
-        try:edge('apply',req,config)
-        except Exception:raise release.Wait('windows_uncertain') from None
+        prepared=root/'apply-prepared.json'
+        candidate.atomic(prepared,candidate.encode(before))
+        try:edge('apply',req,config,prepared,intent)
+        except Exception as error:
+            if intent.exists():raise release.Wait('windows_uncertain') from None
+            code=str(error) if isinstance(error,DeliveryBlocked) and str(error).startswith('windows_edge_') else 'windows_edge_page'
+            if code in ('windows_edge_connect','windows_edge_page','windows_edge_manifest','windows_edge_form'):
+                raise release.Wait(code) from None
+            raise DeliveryBlocked(code) from None
+        b.check(intent.exists(),'windows_edge_intent')
         raise release.Wait('windows_uncertain')
     before=json.loads(intent.read_text())
     header+="$post=$true\n"

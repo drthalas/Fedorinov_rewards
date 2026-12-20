@@ -286,6 +286,32 @@ class ReleaseTest(unittest.TestCase):
             self.assertTrue(result['cleanup'])
             self.assertEqual([x.args[0] for x in edge.call_args_list],['verify','close'])
 
+    def test_edge_pre_submit_failure_rechecks_backup_but_intent_prevents_replay(self):
+        run=dict(id='a'*32,plan={'base':self.base},receipts={
+            'package':dict(version='2.0.41',filename='test.zip',sha256='sha',files={},head='head')})
+        (self.root/'bat-intent.json').write_text(json.dumps(dict(at=time.time())))
+        (self.root/'request.json').write_text('{}')
+        before=dict(pid=42,db='data',backup='ok',version='2.0.40',runtime='d'*64,at=time.time())
+        setup=['READY','READY',before['runtime'],json.dumps(before),'']
+        intent=self.root/'apply-intent.json'
+        def disconnected(mode,req,config,prepared,record):
+            self.assertEqual(record,intent)
+            self.assertEqual(mode,'apply')
+            self.assertFalse(intent.exists())
+            intent.hardlink_to(prepared)
+            raise TimeoutError
+        with patch.object(windows,'ps',side_effect=setup*2+['PENDING']),patch.object(windows,'edge') as edge:
+            edge.side_effect=DeliveryBlocked('windows_edge_form')
+            with self.assertRaisesRegex(cycle.Wait,'windows_edge_form'):
+                windows.perform(self.root,run,{},lambda:None)
+            self.assertFalse(intent.exists())
+            edge.side_effect=disconnected
+            for _ in range(2):
+                with self.assertRaisesRegex(cycle.Wait,'windows_uncertain'):
+                    windows.perform(self.root,run,{},lambda:None)
+            self.assertEqual(edge.call_count,2)
+            self.assertEqual(json.loads(intent.read_text()),before)
+
     def test_dynamic_tag_and_github_race(self):
         adapter=Adapter.__new__(Adapter)
         adapter.release_version='2.0.41'
