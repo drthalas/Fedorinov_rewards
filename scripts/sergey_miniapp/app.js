@@ -212,11 +212,22 @@ function field(parent, label, value) {
   section.append(el('span', label, 'field-label'), el('p', value));
   parent.append(section);
 }
+function bugDetails(panel, report) {
+  field(panel, 'Где возникает', report.path);
+  const section=el('div', undefined, 'field');
+  const steps=el('ol', undefined, 'repro-steps');
+  for(const step of report.steps)steps.append(el('li',step));
+  section.append(el('span','Как воспроизвести','field-label'),steps);
+  panel.append(section);
+  field(panel, 'Фактически', report.actual);
+  field(panel, 'Ожидается', report.expected);
+  field(panel, 'Что исправить', report.change);
+}
 function taskPanel(task) {
 
   const panel = el('section', undefined, 'panel');
   const head = el('div', undefined, 'task-header');
-  head.append(el('span', task.number, 'task-number'), el('span', task.tier, 'tier'));
+  head.append(el('span', task.kind==='bug' ? 'Баг · '+task.number : task.number, 'task-number'), el('span', task.tier, 'tier'));
   panel.append(head, el('h1', task.title), status(task));
   if (task.tier_reason) field(panel,'Сложность',task.tier_reason);
   if (task.base_release) field(panel, 'Релиз при создании', task.base_release);
@@ -233,8 +244,11 @@ function taskPanel(task) {
   if (task.version) field(panel, 'Версия', task.version);
   if (task.feedback.length) field(panel, 'Последнее замечание', task.feedback.at(-1));
   if (task.problem) field(panel, 'Проблема после релиза', task.problem);
-  field(panel, 'Где меняется', task.path);
-  field(panel, 'Что меняется', task.change);
+  if(task.kind==='bug')bugDetails(panel,task);
+  else {
+    field(panel, 'Где меняется', task.path);
+    field(panel, 'Что меняется', task.change);
+  }
   field(panel, 'Как проверить', task.check);
   if (task.details.length) field(panel, task.feedback.length ? 'На приложенном снимке' : 'Дополнительные детали', task.details.join('\n'));
   if (task.frozen) field(panel,'Сохранить',task.frozen);
@@ -260,7 +274,7 @@ function inputForm() {
   field.setAttribute('aria-label', 'Описание');
   const question = state.phase === 'question';
   field.placeholder = ['feedback','problem'].includes(state.view[0]) ? 'Напишите замечание…'
-    : question ? 'Ваш ответ…' : 'Что нужно изменить?';
+    : question ? 'Ваш ответ…' : state.bug ? 'Что вы сделали и что пошло не так?' : 'Что нужно изменить?';
   let deviceInput;
   try { deviceInput = localStorage.getItem('tasks-input:' + state.input_key); } catch {}
   field.value = inputCache.get(state.input_key) ?? deviceInput ?? state.input ?? '';
@@ -353,7 +367,10 @@ function render() {
   const caret = selection?.selectionStart;
   pageTitle.textContent = name === 'draft' && state.phase === 'ready' ? 'Проверьте описание'
     : name === 'draft' && state.phase === 'question' ? 'Уточнение'
-    : state.correction ? 'Замечание · '+state.correction : titles[name] || 'Задачи';
+    : state.correction ? 'Замечание · '+state.correction
+    : name==='draft' && state.bug ? 'Новый баг'
+    : name==='created' && state.task.kind==='bug' ? 'Баг зарегистрирован'
+    : name==='card' && state.task.kind==='bug' ? 'Баг' : titles[name] || 'Задачи';
   renderDraftMenu();
   back.hidden = !state.back || ['problem','reset_draft'].includes(name);
   back.textContent = name === 'leave_draft' ? 'Продолжить' : 'Назад';
@@ -366,41 +383,52 @@ function render() {
     const root = el('section', undefined, 'home');
     for (const [title, subtitle, symbol, command, variant] of [
       ['Создать задачу', 'Расскажите голосом или текстом', '+', 'new', 'primary'],
+      ['Завести баг', 'Сообщите, что работает неправильно', '!', 'bug', 'bug'],
       ['Мои задачи', 'Статусы и проверка', '≡', 'list', ''],
       ...(state.owner ? [['Управление разработкой', state.admission ? 'Приём задач Сергея открыт' : 'Приём задач Сергея на паузе', '⚙', 'manage', '']] : []),
     ]) {
       const button = el('button', undefined, 'home-action ' + variant);
       const copy = el('div');
       copy.append(el('strong', title), el('span', subtitle));
+      button.setAttribute('aria-label',title);
       button.append(el('div', symbol, 'symbol'), copy);
-      button.onclick = () => {
-    draftMenu.open = false;
-    if(command==='stand'){
-      if(!state.task?.preview)return;
-      if(tg?.isVersionAtLeast('6.1'))tg.openLink(state.task.preview);
-      else window.open(state.task.preview,'_blank','noopener');
-    }else act(command);
-  };
+      button.onclick = () => { draftMenu.open=false; act(command); };
       root.append(button);
     }
     if (!state.owner && !state.admission) root.prepend(el('p',state.text,'panel'));
     screen.append(root);
   } else if (name === 'list') {
     screen.append(el('h1', 'Мои задачи'));
-    if (!state.tasks.length && !state.drafts.length) screen.append(el('p', 'Здесь появятся задачи и сохранённые черновики.', 'muted'));
+    const groups=el('div', undefined, 'task-groups');
+    groups.setAttribute('role','group');
+    groups.setAttribute('aria-label','Тип заявки');
+    for (const [kind,label,command] of [['task','Доработки','show_tasks'],['bug','Баги','show_bugs']]) {
+      const current=state.list_kind===kind;
+      const tab=el('button',undefined,'task-group');
+      tab.setAttribute('aria-pressed',String(current));
+      tab.append(el('span',label),el('span',String(state.counts[kind]),'group-count'));
+      tab.onclick=()=>{if(!current)act(command);};
+      groups.append(tab);
+    }
+    screen.append(groups);
+    if (!state.tasks.length && !state.drafts.length) {
+      screen.append(el('p', state.list_kind==='bug' ? 'Пока нет багов или сохранённых черновиков.' : 'Пока нет доработок или сохранённых черновиков.', 'muted'));
+    }
     const actions = el('div');
     for (const entry of state.actions) {
+      if (['show_tasks','show_bugs'].includes(entry.command)) continue;
       if (entry.command.startsWith('resume_saved:')) {
         const draft = state.drafts.find(draft => draft.id === entry.command.slice(13));
         const button = el('button', undefined, 'task-row draft-row');
-        button.append(el('span', 'Черновик', 'task-number'), el('strong', draft.title),
+        button.setAttribute('aria-label',(draft.kind==='bug' ? 'Черновик бага ' : 'Черновик ')+draft.title);
+        button.append(el('span', draft.kind==='bug' ? 'Черновик бага' : 'Черновик', 'task-number'), el('strong', draft.title),
                       el('span', 'Продолжить описание', 'status'));
         button.onclick = () => act(entry.command);
         actions.append(button);
       } else if (entry.command.startsWith('task:')) {
         const task = state.tasks.find(task => task.number === entry.command.slice(5));
         const button = el('button', undefined, 'task-row');
-        button.append(el('span', task.number, 'task-number'), el('strong', task.title), status(task));
+        button.append(el('span', task.kind==='bug' ? 'Баг · '+task.number : task.number, 'task-number'), el('strong', task.title), status(task));
         button.onclick = () => act(entry.command);
         actions.append(button);
       } else actions.append(actionButton(entry.label, entry.command, 'secondary'));
@@ -415,14 +443,20 @@ function render() {
   } else {
     const panel = el('section', undefined, 'panel');
     if (name === 'draft' && state.phase === 'empty') {
-      panel.append(el('h1', 'Расскажите о задаче'), el('p', 'Что нужно изменить? Можно голосом или текстом.', 'muted'));
+      if(state.bug)panel.append(el('h1','Опишите ошибку'),
+        el('p','Где возникла ошибка? Что вы сделали, что произошло и чего вы ожидали?', 'muted'),
+        el('p','Можно записать голос, написать текст или приложить скриншот.', 'hint'));
+      else panel.append(el('h1', 'Расскажите о задаче'), el('p', 'Что нужно изменить? Можно голосом или текстом.', 'muted'));
     } else if (name === 'draft' && state.phase === 'ready') {
       const description = state.draft_summary;
       panel.append(el('h1', description.title));
-      field(panel, 'Где меняется', description.path);
-      field(panel, 'Сейчас', description.actual);
-      field(panel, 'Что меняется', description.change);
-      field(panel, 'Ожидается', description.expected);
+      if(state.bug)bugDetails(panel,description);
+      else {
+        field(panel, 'Где меняется', description.path);
+        field(panel, 'Сейчас', description.actual);
+        field(panel, 'Что меняется', description.change);
+        field(panel, 'Ожидается', description.expected);
+      }
       field(panel, 'Сохранить', description.frozen);
       field(panel, 'Как проверить', description.check);
       field(panel, 'Сложность', description.tier);
@@ -441,7 +475,7 @@ function render() {
         panel.append(option);
       }
     } else if (name === 'created') {
-      panel.append(el('p', state.task.number, 'eyebrow'), el('h1', 'Задача создана'),
+      panel.append(el('p', state.task.number, 'eyebrow'), el('h1', state.task.kind==='bug' ? 'Баг зарегистрирован' : 'Задача создана'),
                    el('p', state.task.title), status(state.task));
     } else if(name==='manage'){
       panel.append(el('h1',state.admission?'Приём открыт':'Приём на паузе'),el('p',state.text,'muted'));

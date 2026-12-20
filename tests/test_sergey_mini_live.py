@@ -448,3 +448,77 @@ class MiniTests(unittest.TestCase):
                           ('Убрать кнопку удаления','T2'),('Изменить схему данных','T4')]:
             with self.subTest(text=text):
                 self.assertEqual(classify(dict(request=text,mini=True,answers=dict(expected=text,surface='локальный интерфейс')))[0],tier)
+
+    def test_bug_draft_questions_resume_and_separate_lists(self):
+        from tests.test_sergey_analyst import FakeEngine,ready
+        self.send('bug')
+        self.send('input',kind='text',text='Опечатка в справке')
+        engine=FakeEngine(ready())
+        engine.private_dir=self.path.parent
+        flow.analyze_next(self.s,22,engine)
+        current=flow.snapshot(self.s,22)
+        self.assertEqual(current['phase'],'question')
+        self.assertFalse(self.s.db.execute("SELECT 1 FROM outbox").fetchone())
+        self.send('input',kind='text',text='Открыть справку')
+        engine.result.update(steps=['Открыть справку'])
+        flow.analyze_next(self.s,22,engine)
+        self.send('home')
+        self.send('keep_draft')
+        self.restart()
+        self.ready()
+        self.send('home')
+        self.send('keep_draft')
+        tasks=self.send('list')
+        self.assertEqual(tasks['counts'],{'task':1,'bug':1})
+        self.assertEqual([x['kind'] for x in tasks['drafts']],['task'])
+        bugs=self.send('show_bugs')
+        self.assertEqual([x['kind'] for x in bugs['drafts']],['bug'])
+        key=bugs['drafts'][0]['id']
+        resumed=self.send('resume_saved:'+key)
+        self.assertEqual(resumed['draft_summary']['steps'],['Открыть справку'])
+        self.send('confirm')
+        flow.mutate(self.s,22,self.last,release_reader=None)
+        items=self.s.db.execute("SELECT * FROM outbox WHERE kind='linear'").fetchall()
+        self.assertEqual(len(items),1)
+        payload=json.loads(items[0]['payload'])
+        self.assertIn('## Шаги воспроизведения',payload['description'])
+        self.assertEqual(payload['kind'],'bug')
+        from scripts.sergey_intake import Linear,LABEL_IDS,BUG_LABEL_ID
+        from unittest.mock import Mock
+        client=Linear('temp',LABEL_IDS)
+        result=dict(id=payload['id'],identifier='ALE-991',url='https://linear.app/drthalas/issue/ALE-991/bug')
+        client.call=Mock(return_value={'issueCreate':dict(success=True,issue=result)})
+        client.create(payload)
+        self.assertEqual(client.call.call_args.args[1]['input']['labelIds'],[LABEL_IDS['origin'],LABEL_IDS['T1'],BUG_LABEL_ID])
+        complete_linear(self.s,items[0],result)
+        self.assertEqual(flow.row(self.s,key)['stage'],'queued')
+        self.assertEqual(self.send('open')['task']['kind'],'bug')
+        self.assertEqual(self.send('back')['list_kind'],'bug')
+        self.assertEqual(self.send('show_tasks')['tasks'],[])
+        with self.assertRaises(flow.Invalid):self.send('task:ALE-991')
+        self.assertEqual(self.send('show_bugs')['tasks'][0]['number'],'ALE-991')
+        self.restart()
+        self.assertEqual(flow.snapshot(self.s,22)['list_kind'],'bug')
+        d=json.loads(self.s.db.execute('SELECT body FROM drafts WHERE id=?',(key,)).fetchone()[0])
+        remote=dict(result,title=payload['title'],description=payload['description'],team=dict(id=flow.TEAM_ID),
+            project=dict(id=flow.PROJECT_ID),parent=dict(id=flow.PARENT_ID),creator=dict(id=flow.OWNER_LINEAR_ID),
+            state=dict(id='queue'),labels=dict(nodes=[dict(id=LABEL_IDS['T1'],name='T1'),dict(id=LABEL_IDS['origin'],name='Telegram ALE-528')]))
+        with self.assertRaisesRegex(DeliveryBlocked,'mini_bug_label_missing'):
+            flow.verify_binding(remote,flow.row(self.s,key),d,'queue')
+        remote['labels']['nodes'].append(dict(id=BUG_LABEL_ID,name='Bug'))
+        flow.verify_binding(remote,flow.row(self.s,key),d,'queue')
+
+    def test_bug_admission_and_reset_preserve_kind(self):
+        self.s.set_meta('identity',json.dumps([900,11,22]))
+        def sergey(cmd):
+            screen=flow.snapshot(self.s,11)
+            return flow.mutate(self.s,11,dict(command=cmd,id=str(uuid.uuid4()),version=screen['version'],draft_key=screen['draft_key']),release_reader=None)
+        with self.assertRaisesRegex(flow.Invalid,'приостановлена'):sergey('bug')
+        self.send('manage')
+        self.send('resume_intake')
+        self.assertTrue(sergey('bug')['bug'])
+        sergey('restart')
+        self.assertTrue(sergey('reset_draft')['bug'])
+        self.assertFalse(flow.snapshot(self.s,22)['drafts'])
+        self.send('pause_intake')
+        with self.assertRaisesRegex(flow.Invalid,'приостановлена'):sergey('confirm')

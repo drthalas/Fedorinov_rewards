@@ -45,6 +45,7 @@ TEAM_ID = "cc0f1982-1457-48af-967b-d56a672ee8ae"
 PROJECT_ID = "d7ae5979-8aa5-4bc9-a6ee-479c898e15c2"
 PARENT_ID = "d05f2c4e-b1be-4ab3-a1bb-98ddd7a2c205"
 OWNER_LINEAR_ID = "0b34be60-67c7-46a0-925c-607afdc3180d"
+BUG_LABEL_ID = "3040bb39-c2f4-4b52-b8db-41d68514f9ab"
 LABEL_IDS = {
     "origin": "eaa83323-49ce-444c-8318-269629aa1f79",
     "T1": "6d2b7221-d983-465b-a152-90e9bcab715a",
@@ -756,11 +757,14 @@ class Linear:
     def create(self, payload: dict) -> dict:
         if uuid.UUID(payload["id"]).version != 4:
             raise ApiError("Linear create requires a persisted UUID v4; request not sent")
+        labels = [self.labels["origin"], self.labels[payload["tier"]]]
+        if payload.get("kind") == "bug":
+            labels.append(BUG_LABEL_ID)
         result = self.call("mutation($input:IssueCreateInput!){issueCreate(input:$input){success issue{id identifier url}}}",
                            {"input": {"id": payload["id"], "title": payload["title"],
                                       "description": payload["description"], "teamId": TEAM_ID,
                                       "projectId": PROJECT_ID, "parentId": PARENT_ID,
-                                      "labelIds": [self.labels["origin"], self.labels[payload["tier"]]]}})["issueCreate"]
+                                      "labelIds": labels}})["issueCreate"]
         if not result.get("success") or not result.get("issue"):
             raise ApiError("Linear create unconfirmed")
         return result["issue"]

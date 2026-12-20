@@ -12,13 +12,13 @@ import uuid
 from pathlib import Path
 
 try:
-    from .sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS
+    from .sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS, BUG_LABEL_ID
     from .sergey_delivery import contract_hash, DeliveryBlocked
     from .sergey_preview import row, STAGES
     from .sergey_recheck import binding, live_build
     from .sergey_ui import local_stage
 except ImportError:
-    from sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS
+    from sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS, BUG_LABEL_ID
     from sergey_delivery import contract_hash, DeliveryBlocked
     from sergey_preview import row, STAGES
     from sergey_recheck import binding, live_build
@@ -52,25 +52,30 @@ def draft(state):
     return state['drafts'].get(state['current'])
 
 
-def fresh(state):
+def fresh(state,kind="task"):
     key=uuid.uuid4().hex
     state['current']=key
-    state['drafts'][key]={'id':key,'phase':'empty','revision':0,'sources':[],'files':[]}
+    state['drafts'][key]={'id':key,'kind':kind,'phase':'empty','revision':0,'sources':[],'files':[]}
     state['view']=['draft']
 
 
 def summary(d):
     a=d['analysis']
-    return dict(title=a['title'], tier=d['tier'], path=a['screen'], change='\n'.join(a['scope']),
+    return dict(title=a['title'], tier=d['tier'],steps=a.get('steps',[]), path=a['screen'], change='\n'.join(a['scope']),
                 actual=a['actual'], expected=a['expected'], check='\n'.join(a['acceptance']),
                 frozen='\n'.join(a['frozen']), details=a['image_observations'])
 
 
 def contract(d):
     a=summary(d)
-    desc='\n\n'.join([
-        '## Подтверждённая постановка', a['title'], 'Где меняется — '+a['path'],
-        'Сейчас — '+a['actual'], 'Ожидается — '+a['expected'], 'Объём — '+a['change'],
+    bug=d.get('kind')=='bug'
+    intro=['## Подтверждённая постановка', a['title'], 'Где меняется — '+a['path'], 'Сейчас — '+a['actual']]
+    if bug:
+        require(a['steps'],'Уточните шаги воспроизведения.')
+        steps='\n'.join(f'{i}. {step}' for i,step in enumerate(a['steps'],1))
+        intro=['## Баг',a['title'],'Где возникает — '+a['path'],'## Шаги воспроизведения',steps,'Фактически — '+a['actual']]
+    desc='\n\n'.join([*intro,
+        'Ожидается — '+a['expected'], 'Объём — '+a['change'],
         'Сохранить — '+a['frozen'], 'Как проверить — '+a['check'],
         '## Происхождение', 'Telegram ALE-528 · @dev_rewards_bot · Mini App · '+('Сергей' if d.get('role')=='sergey' else 'Александр (Owner)'),
         f"Диалог `{d['id']}` · ревизия {d['revision']} · {d['tier']} · релиз {d['base_release']}",
@@ -81,7 +86,7 @@ def contract(d):
         desc+='\n\n## Замечание к сборке r'+str(prior['revision'])+'\n\n'+d['feedback'][-1]
         desc+=f"\n\nПредыдущая редакция {d['previous_revision']}, HEAD `{prior['head']}`. Новая сборка r{prior['revision']+1} требует отдельной приёмки."
     return dict(id=str(uuid.UUID(d['id'])),draft_id=d['id'],tier=d['tier'],title=a['title'],
-                description=desc,test_only=d.get('test_only',False),mini=True)
+                description=desc,test_only=d.get('test_only',False),mini=True,kind=d.get('kind','task'))
 
 
 # Late actions are display-only in the Railway pilot. Never add them to the action allowlist.
@@ -125,7 +130,8 @@ def task_info(s,user):
                     action='Замечание сохранено. Сверяем запись Linear, повторно отправлять не нужно.' if err else 'Сверяем новую редакцию с Linear.'
                     if err and 'mismatch' in (err[0] or ''):action='Обнаружено расхождение в Linear. Запуск остановлен до сверки постановки.'
         a=d.get('analysis') or {}
-        tasks.append(dict(id=d['id'],number=number,stage=stage,label=label,next=action,
+        tasks.append(dict(id=d['id'],number=number,kind=d.get('kind','task'),steps=a.get('steps',[]),
+            actual=a.get('actual',''),expected=a.get('expected',''),stage=stage,label=label,next=action,
             title=a.get('title') or (remote or {}).get('title') or d['request'][:110],
             tier=max(d.get('tier','—'),b.get('actual_tier') or ''),tier_reason=d.get('tier_reason',''),path=a.get('screen',''),change='\n'.join(a.get('scope',[])),
             check='\n'.join(a.get('acceptance',[])),frozen='\n'.join(a.get('frozen',[])),
@@ -156,27 +162,34 @@ def snapshot(s,user):
     text=''
     owner=policy.role(s,user)=='owner'
     opened=policy.accepting(s)
-    out={'owner':owner,'admission':opened}
+    bug=bool(d and d.get('kind')=='bug' and name in ('draft','details','reset_draft','leave_draft'))
+    out={'owner':owner,'admission':opened,'bug':bug}
     if name in ('draft','details') and d and d.get('feedback_submit'):
         out['correction']=d['feedback_binding']['number']
-    saved=[dict(id=k,title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
+    saved=[dict(id=k,kind=x.get('kind','task'),title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
            for k,x in reversed(st['drafts'].items()) if x.get('saved') and x['phase']!='creating']
     if name=='root':
-        actions=[('Создать задачу','new'),('Мои задачи','list')]
+        actions=[('Создать задачу','new'),('Завести баг','bug'),('Мои задачи','list')]
         if owner:actions.append(('Управление разработкой','manage'))
         elif not opened:text=policy.PAUSED
     elif name=='manage' and owner:
         text=('Сергей может создавать новые задачи.' if opened else 'Приём новых задач Сергея приостановлен.')+' Уже отправленные задачи и ваши заявки продолжают обрабатываться.'
         actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
     elif name=='list':
+        group=st.get('list_kind','task')
+        counts={kind:sum(x['kind']==kind for x in saved+tasks) for kind in ('task','bug')}
+        out.update(list_kind=group,counts=counts)
+        saved=[x for x in saved if x['kind']==group]
+        tasks=[x for x in tasks if x['kind']==group]
         items=[(x['title'],'resume_saved:'+x['id']) for x in saved]+[(x['title'],'task:'+x['number']) for x in tasks]
-        page=v[1]
-        actions=items[page*5:page*5+5]
+        page=min(v[1],max(0,(len(items)-1)//5))
+        v=['list',page]
+        actions=items[page*5:page*5+5]+[('Доработки','show_tasks'),('Баги','show_bugs')]
         if page:actions.append(('Предыдущая страница','prev'))
         if (page+1)*5<len(items):actions.append(('Следующая страница','next'))
     elif name=='draft_choice':
-        text='Есть незавершённый черновик. Продолжите его или начните новую задачу.'
-        actions=[('Новая задача','reset_draft'),('Продолжить черновик','resume_draft')]
+        text='Есть незавершённый черновик. Продолжите его или сохраните и начните новое описание.'
+        actions=[('Сохранить и начать новый баг' if st.get('next_kind')=='bug' else 'Сохранить и начать новую задачу','save_and_start'),('Продолжить черновик','resume_draft')]
     elif name=='leave_draft':
         text='Сохранить описание как черновик перед выходом?'
         actions=[('Сохранить черновик и выйти','keep_draft'),('Выйти без сохранения','discard_draft')]
@@ -188,7 +201,7 @@ def snapshot(s,user):
         if name=='details':text='Что нужно изменить или добавить?'
         elif phase=='ready':
             out['draft_summary']=summary(d)
-            actions=[('Принять и создать задачу','confirm'),('Внести изменения','details')]
+            actions=[('Подтвердить и завести баг' if bug else 'Принять и создать задачу','confirm'),('Внести изменения','details')]
         elif phase=='question':
             out['clarification']=dict(question='\n'.join(d['analysis']['questions']),choices=d.get('choices',[]))
         elif phase=='error':
@@ -196,6 +209,8 @@ def snapshot(s,user):
             actions=[('Повторить','retry'),('Добавить детали','details')]
         elif phase in ('transcribing','analyzing','creating'):
             text={'transcribing':'Расшифровываю голос…','analyzing':'Анализирую описание…','creating':'Создаю задачу в Linear…'}[phase]
+            if bug and phase=='creating':text='Регистрирую баг в Linear…'
+            if bug and phase=='analyzing':text='Проверяю описание ошибки…'
             if d.get('feedback_submit') and phase=='analyzing':text='Анализирую замечание…'
             if phase=='creating' and s.db.execute("SELECT 1 FROM outbox WHERE key=? AND status='uncertain'",('linear:'+d['id'],)).fetchone():
                 text='Linear не подтвердил создание. Сверяем запись по сохранённому ID.'
@@ -271,7 +286,7 @@ def mutate(s,user,p,*,release_reader):
             try:valid=live_build(checked)
             except Exception:raise Invalid(503,'Стенд не отвечает. Ввод сохранён, повторите проверку.') from None
             require(valid,'Сборка стенда изменилась. Откройте актуальную карточку.')
-    if cmd in ('new','confirm','reset_draft') and policy.role(s,user)=='sergey' and not policy.accepting(s):
+    if cmd in ('new','bug','confirm','reset_draft','save_and_start') and policy.role(s,user)=='sergey' and not policy.accepting(s):
         raise Invalid(403,policy.PAUSED)
     if cmd=='confirm':
         require(snapshot(s,user)['version']==p.get('version'))
@@ -282,7 +297,7 @@ def mutate(s,user,p,*,release_reader):
         if request_id and s.meta(receipt):return snapshot(s,user)
         st=load(s,user)
         screen=snapshot(s,user)
-        if cmd in ('new','confirm','reset_draft') and policy.role(s,user)=='sergey' and not policy.accepting(s):
+        if cmd in ('new','bug','confirm','reset_draft','save_and_start') and policy.role(s,user)=='sergey' and not policy.accepting(s):
             raise Invalid(403,policy.PAUSED)
         require(p.get('version')==screen['version'])
         name=screen['view'][0]
@@ -371,25 +386,34 @@ def mutate(s,user,p,*,release_reader):
                 s.set_meta('sergey_admission','open' if cmd=='resume_intake' else 'paused')
                 s.set_meta('admission_epoch',request_id)
                 s.event('sergey_admission',cmd)
-            elif cmd=='new':
+            elif cmd in ('new','bug'):
                 st['stack']=[['root']]
+                st['next_kind']='bug' if cmd=='bug' else 'task'
                 if d and not d.get('feedback_submit') and d['phase']!='creating' and not d.get('saved') and (d['sources'] or d['files'] or any(k.startswith(d['id']) and v for k,v in st['scratch'].items())):st['view']=['draft_choice']
-                else:fresh(st)
-            elif cmd=='list':
+                else:fresh(st,st.pop('next_kind'))
+            elif cmd=='save_and_start':
+                require(d and not d.get('feedback_submit'))
+                d['saved']=True
+                fresh(st,st.pop('next_kind'))
+            elif cmd in ('list','show_tasks','show_bugs'):
+                if cmd!='list':st['list_kind']='bug' if cmd=='show_bugs' else 'task'
+                elif name=='created':st['list_kind']=screen['task']['kind']
                 st.update(view=['list',0],stack=[['root']])
-            elif cmd in ('prev','next'):st['view'][1]+=1 if cmd=='next' else -1
+            elif cmd in ('prev','next'):st['view']=['list',screen['view'][1]+(1 if cmd=='next' else -1)]
             elif cmd.startswith('resume_saved:'):
                 st['stack'].append(st['view'])
                 st.update(current=cmd.split(':')[1],view=['draft'])
-                draft(st)['saved']=False
                 st['view']=[draft(st).get('saved_view','draft')]
             elif cmd.startswith('task:') or cmd=='open':
                 t=screen['task'] if cmd=='open' else next(x for x in screen['tasks'] if x['number']==cmd[5:])
-                st['stack']=[['root'],st['view'] if name=='list' else ['list',0]]
+                st['list_kind']=t['kind']
+                st['stack']=[['root'],screen['view'] if name=='list' else ['list',0]]
                 st['view']=['card',t['id']]
             elif cmd in ('keep_draft','discard_draft'):
                 require(not d.get('feedback_submit'))
-                if cmd=='keep_draft':d['saved']=True
+                if cmd=='keep_draft':
+                    d['saved']=True
+                    st['list_kind']=d.get('kind','task')
                 else:del st['drafts'][d['id']]
                 st.update(current=None,view=st['leave_to'],stack=[['root']] if st['leave_to'][0]=='list' else [])
             elif cmd=='restart':
@@ -397,7 +421,7 @@ def mutate(s,user,p,*,release_reader):
             elif cmd=='reset_draft':
                 require(not d.get('feedback_submit'))
                 del st['drafts'][d['id']]
-                fresh(st)
+                fresh(st,d.get('kind','task'))
             elif cmd in ('cancel_reset','resume_draft'):st['view']=st['reset_from'] if cmd=='cancel_reset' else ['draft']
             elif cmd=='details':st['view']=['details']
             elif cmd=='retry':
@@ -475,6 +499,8 @@ def analyze_next(s,user,engine):
         d['mini']=True
         d['user_id']=user
         _,a=engine.analyze(d)
+        if d.get('kind')=='bug' and a['ready'] and not a.get('steps'):
+            a.update(ready=False,questions=['Какие действия приводят к ошибке? Опишите их по порядку.'],choices=[])
         d['analysis']=a
         d['phase']='ready' if a['ready'] else 'question'
         d['choices']=a.pop('choices',[])
@@ -542,6 +568,8 @@ def verify_binding(issue,r,d,expected_state):
         or (issue.get('project') or {}).get('id')!=PROJECT_ID or (issue.get('creator') or {}).get('id')!=OWNER_LINEAR_ID):
         raise DeliveryBlocked('mini_provenance_mismatch')
     labels=issue['labels']['nodes']
+    if d.get('kind')=='bug' and not any(x['id']==BUG_LABEL_ID and x['name']=='Bug' for x in labels):
+        raise DeliveryBlocked('mini_bug_label_missing')
     tiers=[x['name'] for x in labels if re.fullmatch('T[1-4]',x['name'])]
     tier=d['tier']
     if (tier not in policy.TIERS or tiers!=[tier] or not {(tier,LABEL_IDS[tier]),('Telegram ALE-528',LABEL_IDS['origin'])}
