@@ -205,6 +205,22 @@ def release_cards(group,tasks):
     return cards
 
 
+def pending_create(s,d):
+    if not d or d['phase']!='creating' or d.get('feedback_for'):return None
+    entry=s.db.execute("SELECT status,updated FROM outbox WHERE key=? AND kind='linear'",('linear:'+d['id'],)).fetchone()
+    if not entry or entry['status']=='sent':return None
+    reason=s.meta('linear_error:'+d['id']) if entry['status']=='uncertain' else ''
+    if reason in ('issue_limit','permission','rate_limit','rejected') or time.time()-entry['updated']>45:
+        return {
+            'issue_limit':'В Linear достигнут лимит задач. Чтобы продолжить, нужно освободить место или изменить тариф.',
+            'possible_issue_limit':'Заявка не найдена в Linear. Возможно, исчерпан лимит бесплатного тарифа. Проверьте лимит задач в настройках Linear.',
+            'permission':'Linear не разрешил создать задачу. Нужно проверить права доступа.',
+            'rate_limit':'Linear временно ограничил частоту запросов. Создание задачи не подтверждено.',
+            'rejected':'Linear отклонил запрос. Нужно проверить данные заявки.'
+        }.get(reason,'Создание в Linear не подтверждено. Бот продолжает проверять статус.')
+    return 'Проверяем создание заявки…'
+
+
 def snapshot(s,user):
     st=load(s,user)
     v=st['view']
@@ -330,6 +346,8 @@ def snapshot(s,user):
             actions.insert(0,('На согласовании · '+n+' · '+i['title'],'consent:'+n))
     elif name=='list':
         group=st.get('list_kind','task')
+        saved[:0]=[dict(id=k,kind=x.get('kind','task'),title=x['analysis']['title'],pending=status)
+                   for k,x in reversed(st['drafts'].items()) if (status:=pending_create(s,x))]
         # In a mixed bundle only the owner can decide for the whole stand. Expose
         # only the already shared release summaries, never somebody else's draft.
         delegated=[dict(number=i['number'],title=i['title'],kind='delegated',stage='accepted',
@@ -394,8 +412,11 @@ def snapshot(s,user):
             if bug and phase=='creating':text='Регистрирую баг…'
             if bug and phase=='analyzing':text='Проверяю описание ошибки…'
             if d.get('feedback_submit') and phase=='analyzing':text='Анализирую замечание…'
-            if phase=='creating' and s.db.execute("SELECT 1 FROM outbox WHERE key=? AND status='uncertain'",('linear:'+d['id'],)).fetchone():
-                text='Проверяем, создана ли заявка. Повторно отправлять не нужно.'
+            status=pending_create(s,d)
+            if status and status!='Проверяем создание заявки…':
+                out['creation_issue']=status
+                text='Заявка сохранена в «Моих задачах». Повторно создавать её не нужно.'
+                actions=[('Мои задачи','list')]
         if phase not in ('empty','question') and name=='draft':key=None
 
     elif name=='created' and t:
@@ -419,7 +440,8 @@ def snapshot(s,user):
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
     version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
-                                      out.get('releases'),out.get('release_card'),out.get('plan_id'),actions,text,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
+                                      out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
+                                      saved if name=='list' else None,actions,text,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
                 drafts=saved,input_key=key,input=st['scratch'].get(key,''),draft_key=st['current'],
@@ -645,6 +667,7 @@ def mutate(s,user,p,*,release_reader):
             elif cmd in ('list','show_tasks','show_bugs','show_archive','show_delegated'):
                 if cmd!='list':st['list_kind']={'show_tasks':'task','show_bugs':'bug','show_archive':'archive','show_delegated':'delegated'}[cmd]
                 elif name=='created':st['list_kind']=screen['task']['kind']
+                elif screen.get('creation_issue'):st['list_kind']=d.get('kind','task')
                 elif name=='release':st['list_kind']='task'
                 if name=='release':st['stack'].append(st['view'])
                 elif name!='list':st['stack']=[['root']]
@@ -653,7 +676,7 @@ def mutate(s,user,p,*,release_reader):
             elif cmd.startswith('resume_saved:'):
                 st['stack'].append(st['view'])
                 st.update(current=cmd.split(':')[1],view=['draft'])
-                st['view']=[draft(st).get('saved_view','draft')]
+                if draft(st)['phase']!='creating':st['view']=[draft(st).get('saved_view','draft')]
             elif cmd.startswith('task:') or cmd=='open':
                 t=screen['task'] if cmd=='open' else next(x for x in screen['tasks'] if x['number']==cmd[5:])
                 require(t['kind']!='delegated')

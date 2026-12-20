@@ -408,6 +408,22 @@ with service_lock(p.with_suffix('.lock')):
         self.assertNotIn("token-in-url", str(error.exception))
         self.assertTrue(error.exception.__suppress_context__)
 
+    def test_linear_issue_limit_http_graphql_and_throttling_are_distinct(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from scripts.sergey_intake import linear_failure
+        data={'errors':[{'message':'Issue limit reached for workspace'}]}
+        with patch('urllib.request.urlopen',side_effect=HTTPError('https://api.linear.app/graphql',400,'',{},BytesIO(json.dumps(data).encode()))):
+            with self.assertRaises(ApiError) as err:Linear('dummy',{}).call('query',{})
+        self.assertEqual(err.exception.linear_reason,'issue_limit')
+        self.assertEqual(linear_failure({'errors':[{'message':'Issue creation rate limit exceeded'}]},429),'rate_limit')
+        self.assertEqual(linear_failure({'errors':[{'message':'issue limit reached'}]},403),'issue_limit')
+        self.assertEqual(linear_failure({'errors':[{'message':'issue description exceeds character limit'}]}),'rejected')
+        self.assertEqual(linear_failure({'errors':[{'extensions':{'code':'ISSUE_LIMIT_EXCEEDED'}}]}),'issue_limit')
+        self.assertEqual(linear_failure({},403),'permission')
+        self.assertEqual(linear_failure({},503),'unknown')
+        self.assertEqual(linear_failure({'errors':[{'message':'title too long'}]}),'rejected')
+
     def test_api_adapters_use_expected_protocol_without_impersonating_author(self):
         draft = self.ready()
         self.callback()

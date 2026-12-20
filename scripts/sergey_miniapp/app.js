@@ -560,9 +560,10 @@ function render() {
       if (entry.command.startsWith('resume_saved:')) {
         const draft = state.drafts.find(draft => draft.id === entry.command.slice(13));
         const button = el('button', undefined, 'task-row draft-row');
-        button.setAttribute('aria-label',(draft.kind==='bug' ? 'Черновик бага ' : 'Черновик ')+draft.title);
-        button.append(el('span', draft.kind==='bug' ? 'Черновик бага' : 'Черновик', 'task-number'), el('strong', draft.title),
-                      el('span', 'Продолжить описание', 'status'));
+        const label=draft.pending?'Заявка сохранена':draft.kind==='bug'?'Черновик бага':'Черновик';
+        button.setAttribute('aria-label',label+' '+draft.title);
+        button.append(el('span',label,'task-number'),el('strong',draft.title),
+                      el('span',draft.pending || 'Продолжить описание',draft.pending?'status decision':'status'));
         button.onclick = () => act(entry.command);
         actions.append(button);
       } else if (entry.command.startsWith('task:')) {
@@ -573,6 +574,10 @@ function render() {
     screen.append(actions);
   } else if (name === 'card') {
     screen.append(taskPanel(state.task));
+  } else if (state.creation_issue) {
+    const panel=el('section',undefined,'panel');
+    panel.append(el('h2','Создание приостановлено'),el('p',state.creation_issue),el('p',state.text,'muted'));
+    screen.append(panel);
   } else if (['draft','details'].includes(name) && ['transcribing','analyzing','creating'].includes(state.phase) && name === 'draft') {
     const panel = el('section', undefined, 'panel progress');
     panel.append(el('div', undefined, 'spinner'), el('h2', state.text));

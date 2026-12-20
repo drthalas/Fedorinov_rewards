@@ -80,6 +80,71 @@ class MiniTests(unittest.TestCase):
         Intake(self.s,11,22).process({'update_id':123,'callback_query':{'id':'q','from':{'id':22},'data':'prod:yes:old','message':{'chat':{'id':22,'type':'private'},'message_id':22}}})
         self.assertFalse(self.s.meta('production_approval'))
 
+    def test_limit_is_visible_after_navigation_and_recovery_persists_receipt(self):
+        from unittest.mock import patch
+        from scripts.sergey_intake import Linear,dispatch_one,reconcile_linear,LABEL_IDS
+        from scripts.sergey_preview import confirmed_mini
+        self.ready()
+        self.send('confirm')
+        api=Linear('fake',LABEL_IDS)
+        error={'errors':[{'message':'Validation','extensions':{'userPresentableMessage':
+            'You have reached the issue limit for the Free plan. private text'}}]}
+        with patch('scripts.sergey_intake.request_json',return_value=error) as request:
+            self.assertTrue(dispatch_one(self.s,None,api))
+            self.assertEqual(request.call_count,1)
+        state=flow.snapshot(self.s,22)
+        self.assertIn('лимит задач',state['creation_issue'])
+        self.assertNotIn('private text',json.dumps(state,ensure_ascii=False))
+        self.assertIsNone(state['input_key'])
+        self.assertFalse(state['draft_options'])
+        self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM outbox WHERE key LIKE 'linear-limit:%'").fetchone()[0],1)
+        self.send('home')
+        self.restart()
+        listing=self.send('list')
+        self.assertIn('лимит задач',listing['drafts'][0]['pending'])
+        self.send(listing['actions'][0]['command'])
+        with self.assertRaises(flow.Invalid):self.send('confirm')
+        payload=json.loads(self.s.db.execute("SELECT payload FROM outbox WHERE kind='linear'").fetchone()[0])
+        result=dict(id=payload['id'],identifier='ALE-900',url='https://linear.app/x/issue/ALE-900',
+                    description=payload['description'])
+        with patch.object(api,'find',side_effect=[None,result]),patch.object(api,'create') as create:
+            self.assertEqual(reconcile_linear(self.s,api),0)
+            self.assertEqual(reconcile_linear(self.s,api),1)
+            self.assertEqual(reconcile_linear(self.s,api),0)
+            create.assert_not_called()
+        self.assertEqual(flow.snapshot(self.s,22)['view'][0],'created')
+        self.assertTrue(confirmed_mini(self.s,flow.row(self.s,payload['draft_id'])))
+        self.assertFalse(self.send('list')['drafts'])
+
+    def test_unknown_create_stops_spinning_and_never_resends(self):
+        self.ready()
+        self.send('confirm')
+        self.s.db.execute("UPDATE outbox SET status='uncertain',updated=?",(time.time()-50,))
+        screen=flow.snapshot(self.s,22)
+        self.assertIn('не подтверждено',screen['creation_issue'])
+        self.assertEqual([x['command'] for x in screen['actions']],['list'])
+        self.assertIn('pending',self.send('list')['drafts'][0])
+
+    def test_limit_inference_is_advisory_throttled_and_reversible(self):
+        from unittest.mock import patch
+        from scripts.sergey_intake import Linear,LABEL_IDS,reconcile_linear
+        self.ready()
+        key=self.send('confirm')['draft_key']
+        self.s.db.execute("UPDATE outbox SET status='uncertain',updated=?",(time.time()-50,))
+        api=Linear('dummy',LABEL_IDS)
+        data={'organization':{'subscription':None,'trialEndsAt':None},'issues':{'nodes':[{}]*250}}
+        with patch.object(api,'find',return_value=None),patch.object(api,'call',return_value=data) as call:
+            for _ in range(2):self.assertEqual(reconcile_linear(self.s,api),0)
+            self.assertIn('Возможно',flow.snapshot(self.s,22)['creation_issue'])
+            self.assertEqual(call.call_count,1)
+            self.s.set_meta('linear_quota_checked:'+key,'0')
+            data['organization']['subscription']={'__typename':'Subscription'}
+            self.assertEqual(reconcile_linear(self.s,api),0)
+            self.assertIn('не подтверждено',flow.snapshot(self.s,22)['creation_issue'])
+            self.assertEqual(call.call_count,2)
+            self.assertTrue(all('mutation' not in args[0] for args,_ in call.call_args_list))
+        self.assertEqual(self.s.db.execute('SELECT count(*) FROM outbox').fetchone()[0],1)
+
     def test_labels_and_readback(self):
         self.ready()
         self.send('confirm')

@@ -691,6 +691,28 @@ class ApiError(RuntimeError):
     pass
 
 
+def linear_failure(data, status=None):
+    """Classify without persisting server text, submitted fields, URLs or credentials."""
+    messages=[]
+    for entry in data.get('errors') or []:
+        if not isinstance(entry,dict):continue
+        ext=entry.get('extensions')
+        if not isinstance(ext,dict):ext={}
+        messages.extend(str(v) for v in (entry.get('message'),ext.get('code'),ext.get('type'),
+                                        ext.get('userPresentableMessage'),ext.get('userPresentableError')))
+    messages.extend(str(data.get(k,'')) for k in ('message','error','description'))
+    text=re.sub(r'[_-]+',' ',' '.join(messages).lower())
+    if status==429 or re.search(r'rate ?limit|too many requests|request quota|complexity limit',text):
+        return 'rate_limit'
+    if re.search(r'\bissues? *(?:count |creation )?(?:limit|quota)|(?:limit|quota) (?:of |for )?(?:\d+ )?issues?\b'
+                 r'|(?:maximum (?:number of )?|too many )issues|(?:free plan|workspace|plan limit).{0,80}\d+ issues'
+                 r'|(?:create|more) issues.{0,80}upgrade|upgrade.{0,80}(?:create|more) issues',text):
+        return 'issue_limit'
+    if status in (401,403) or re.search('forbidden|permission denied|unauthorized|authentication required',text):
+        return 'permission'
+    return 'rejected' if (status and 400<=status<500) or data.get('errors') else 'unknown'
+
+
 def request_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 40) -> dict:
     request = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json", **(headers or {})})
@@ -700,7 +722,10 @@ def request_json(url: str, payload: dict, headers: dict | None = None, timeout: 
     except urllib.error.HTTPError as exc:
         try:data=json.loads(exc.read(16384))
         except Exception:data={}
+        if not isinstance(data,dict):data={}
         error=ApiError('API request rejected')
+        if url=='https://api.linear.app/graphql':
+            error.linear_reason=linear_failure(data,exc.code)
         error.api_description=safe_text(str(data.get('description','')))
         error.api_code=data.get('error_code',exc.code)
         raise error from None
@@ -734,7 +759,9 @@ class Linear:
         data = request_json("https://api.linear.app/graphql", {"query": query, "variables": variables},
                             {"Authorization": self.token})
         if data.get("errors") or "data" not in data:
-            raise ApiError("Linear API rejected request; inspect securely, no blind retry")
+            error=ApiError("Linear API rejected request; inspect securely, no blind retry")
+            error.linear_reason=linear_failure(data)
+            raise error
         return data["data"]
 
     def preflight(self):
@@ -770,7 +797,21 @@ class Linear:
         return result["issue"]
 
     def find(self, issue_id: str) -> dict | None:
-        return self.call("query($id:String!){issue(id:$id){id identifier url description}}", {"id": issue_id})["issue"]
+        # A missing issue(id:) can be a GraphQL error. A complete empty
+        # collection distinguishes absence from permission/transport failures.
+        data=self.call("query($id:ID!){issues(filter:{id:{eq:$id}},includeArchived:true,first:2)"
+                       "{nodes{id identifier url description} pageInfo{hasNextPage}}}",{"id":issue_id})['issues']
+        if data['pageInfo']['hasNextPage'] or len(data['nodes'])>1:
+            raise ApiError('Incomplete Linear lookup')
+        return next(iter(data['nodes']),None)
+
+    def possible_issue_limit(self):
+        # Advisory only. Do not block a create based on plan or count alone.
+        data=self.call('{organization{subscription{__typename} trialEndsAt} '
+                       'issues(first:250,includeArchived:false){nodes{id} pageInfo{hasNextPage}}}',{})
+        org=data['organization']
+        return (org['subscription'] is None and not org['trialEndsAt']
+                and len(data['issues']['nodes'])>=250)
 
 
 def complete_linear(store: Store, item: dict, result: dict):
@@ -854,6 +895,7 @@ def dispatch_one(store: Store, telegram: Telegram, linear: Linear | None) -> boo
         with store.transaction():
             if item["kind"] == "linear":
                 complete_linear(store, item, result)
+                store.set_meta('linear_error:'+payload['draft_id'],'')
             elif item['kind']=='linear_revision':
                 try:from .sergey_preview import complete_revision
                 except ImportError:from sergey_preview import complete_revision
@@ -862,9 +904,18 @@ def dispatch_one(store: Store, telegram: Telegram, linear: Linear | None) -> boo
             store.db.execute("UPDATE outbox SET status='sent',result=?,updated=? WHERE key=?",
                              (json.dumps(stored), time.time(), item["key"]))
             store.event("outbound_sent", item["key"])
-    except Exception:
+    except Exception as error:
         with store.transaction():
             store.db.execute("UPDATE outbox SET status='uncertain',updated=? WHERE key=?", (time.time(), item["key"]))
+            if item['kind']=='linear':
+                reason=getattr(error,'linear_reason','unknown')
+                if reason not in ('issue_limit','permission','rate_limit','rejected'):reason='unknown'
+                store.set_meta('linear_error:'+payload['draft_id'],reason)
+                store.event('linear_create_'+reason,item['key'])
+                if reason=='issue_limit' and payload.get('mini') and store.meta('owner_preview_owner'):
+                    store.enqueue('linear-limit:'+payload['draft_id'],'telegram',dict(
+                        chat_id=int(store.meta('owner_preview_owner')),
+                        text='В Linear достигнут лимит задач. Заявка сохранена в «Моих задачах». Проверьте лимит рабочего пространства.'))
             store.event("outbound_uncertain", item["key"])
         # A Telegram timeout cannot safely be retried: sendMessage has no idempotency key.
     return True
@@ -891,14 +942,32 @@ def reconcile_linear(store: Store, linear: Linear) -> int:
                     count+=int(dispatch(store,linear,row,payload))
                 continue
             result = linear.find(payload["id"])
+            if not result and row['kind']=='linear' and payload.get('mini') and isinstance(linear,Linear):
+                key='linear_error:'+payload['draft_id']
+                if time.time()-row['updated']>45 and store.meta(key) in ('','unknown','possible_issue_limit'):
+                    checked='linear_quota_checked:'+payload['draft_id']
+                    if time.time()-float(store.meta(checked,'0'))>600:
+                        store.set_meta(checked,str(time.time()))
+                        advisory=linear.possible_issue_limit()
+                        with store.transaction():
+                            if store.db.execute("SELECT 1 FROM outbox WHERE key=? AND status='uncertain' AND updated=?",
+                                                (row['key'],row['updated'])).fetchone():
+                                store.set_meta(key,'possible_issue_limit' if advisory else 'unknown')
             if not result or not equivalent_linear_description(result.get("description", ""), payload["description"]):
                 continue
             with store.transaction():
+                if not store.db.execute("SELECT 1 FROM outbox WHERE key=? AND status='uncertain' AND updated=?",
+                                        (row['key'],row['updated'])).fetchone():continue
                 if row['kind']=='linear_revision':
                     try:from .sergey_preview import complete_revision
                     except ImportError:from sergey_preview import complete_revision
                     complete_revision(store,payload)
-                else:complete_linear(store, dict(row), result)
+                else:
+                    if not result.get('identifier'):continue
+                    complete_linear(store, dict(row), result)
+                    receipt={k:result[k] for k in ('id','identifier','url')}
+                    store.db.execute("UPDATE outbox SET result=? WHERE key=?", (json.dumps(receipt),row['key']))
+                    store.set_meta('linear_error:'+payload['draft_id'],'')
                 store.db.execute("UPDATE outbox SET status='sent',updated=? WHERE key=?", (time.time(), row["key"]))
             count += 1
         except ApiError:
