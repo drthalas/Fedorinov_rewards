@@ -98,13 +98,10 @@ def inspect(s, user):
     base = read(s,'owner_preview_base')
     op, hold = read(s,'bundle_op'), read(s,'bundle_hold')
     result = dict(items=[], commands=[], version=fingerprint([base,op,hold]), text='')
-    if op:
-        if op.get('blocked'):
-            result['text']='Не удалось подтвердить обновление стенда. Архив и состав сохранены без изменений. Требуется сверка.'
-            if policy.role(s,user)=='owner':
-                result['commands']=[('Повторить сверку','reconcile')]
-        else:
-            result['text']='Проверяем состав и тестовый стенд. Новые задачи пока ждут в очереди.'
+    if op.get('blocked'):
+        result['text']='Не удалось подтвердить обновление стенда. Архив и состав сохранены без изменений. Требуется сверка.'
+        if policy.role(s,user)=='owner':
+            result['commands']=[('Повторить сверку','reconcile')]
         return result
     if busy(s):
         result['text']='Стенд занят. Завершите проверку текущей задачи, чтобы изменить состав.'
@@ -121,7 +118,8 @@ def inspect(s, user):
     except (KeyError,DeliveryBlocked,IndexError,TypeError):
         result['text']='Данные стенда изменились. Сначала нужна сверка.'
         return result
-    result.update(version=fingerprint([stamp,hold,s.meta('bundle_error')]), release=base['composition'][0])
+    result.update(version=fingerprint([stamp,hold,op,s.meta('bundle_error'),s.meta('bundle_error_number')]),
+                  release=base['composition'][0])
     if not items:
         result['text']='Принятых изменений пока нет.'
         return result
@@ -129,8 +127,15 @@ def inspect(s, user):
         result['text']='В составе есть изменения, для которых нужно решение Александра.'
         return result
     decisions=hold.get('decisions',{})
+    result['reviewed']=bool(hold.get('reviewed'))
     result['items']=[dict(number=i['number'],title=i['title'],
+                          delegated=i['user']!=user,
                           included=bool(hold.get('reviewed') or i['number'] in decisions)) for i in items]
+    if op:
+        # Keep the last verified rows visible. A pending operation never counts as a decision.
+        result['pending']=op['kind']
+        result['pending_number']=op.get('number') or next(iter(op['removed']),None)
+        return result
     if hold:
         result['commands']=[('Открыть тестовый стенд','bundle_stand')]
         if not hold.get('reviewed') and all(i['included'] for i in result['items']):
@@ -138,6 +143,8 @@ def inspect(s, user):
         result['commands'].append(('Вернуться к разработке','unfreeze'))
         result['preview']=hold['preview']
     result['text']=s.meta('bundle_error')
+    if result['text']:
+        result['error_number']=s.meta('bundle_error_number')
     return result
 
 
@@ -176,6 +183,7 @@ def request(s, user, kind, number=None):
         op.update(number=number,prior_hold=hold)
     s.set_meta('bundle_serial',str(serial))
     s.set_meta('bundle_error','')
+    s.set_meta('bundle_error_number','')
     write(s,'bundle_op',op)
     s.event('bundle_requested',op['id']+':'+kind)
     return op
@@ -404,6 +412,7 @@ def tick(worker):
                 write(s,'bundle_op',dict(op,blocked=code))
             else:
                 write(s,'bundle_op',{})
+                s.set_meta('bundle_error_number',op.get('number') or next(iter(op['removed']),''))
                 s.set_meta('bundle_error',{
                     'bundle_dependency':'Изменения зависят друг от друга. Чтобы снять задачу, нужна доработка.',
                     'bundle_production_changed':'Выпущенная версия изменилась. Нужна сверка с новой версией.',

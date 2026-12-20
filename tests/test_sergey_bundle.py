@@ -81,7 +81,12 @@ class BundleTests(unittest.TestCase):
 
     def test_first_decision_reserves_whole_preview_without_manual_freeze(self):
         state=self.send('bundle')
-        self.assertEqual(state['bundle']['commands'],[])
+        self.assertEqual(state['tasks'],[])
+        self.assertNotIn('ALE-101',json.dumps(state))
+        self.assertEqual(state['releases'][0]['count'],0)
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-101')
+        self.send('release:current')
+        self.send('list')
         self.assertFalse(bundle.reserved(self.s))
         with self.assertRaises(flow.Invalid):self.send('freeze')
         with self.assertRaises(DeliveryBlocked):bundle.request(self.s,22,'freeze')
@@ -93,11 +98,20 @@ class BundleTests(unittest.TestCase):
         self.assertIsNone(PreviewWorker.claim(self.worker))
         with self.assertRaises(flow.Invalid):self.send('publish')
         with self.assertRaises(flow.Invalid):self.send('review_bundle')
+        self.send('show_bugs')
         self.send('include:ALE-102')
         bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'https://example.invalid')
-        self.send('review_bundle')
+        self.assertEqual(self.send('back')['view'],['release','current'])
+        checking=self.send('review_bundle')
+        self.assertEqual(checking['view'],['release','current'])
+        self.assertEqual(len(checking['release_card']['items']),2)
+        self.assertFalse(checking['text'])
+        self.assertEqual(checking['release_card']['pending'],'review_bundle')
+        self.assertFalse(checking['release_card']['reviewed'])
         bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'https://example.invalid')
         self.assertEqual(bundle.read(self.s,'bundle_hold')['reviewed']['user'],22)
+        self.assertEqual(flow.snapshot(self.s,22)['release_card']['label'],'Состав подтверждён')
+        with self.assertRaises(flow.Invalid):self.send('publish')
         with self.assertRaises(flow.Invalid):self.send('review_bundle')
         self.send('unfreeze')
         bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'')
@@ -105,11 +119,20 @@ class BundleTests(unittest.TestCase):
 
     def test_decisions_are_per_item_and_cannot_release_a_subset(self):
         state=self.send('bundle')
-        self.assertEqual([i['included'] for i in state['bundle']['items']],[False,False])
+        self.assertEqual(state['releases'][0]['label'],'Черновик')
+        self.send('home')
+        self.send('list')
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-102')
+        self.send('show_bugs')
         self.assertFalse(state['text'])
         with self.assertRaises(flow.Invalid):self.send('include:ALE-777')
         with self.assertRaises(flow.Invalid):self.send('include:ALE-101',11)
-        self.send('include:ALE-102')
+        waiting=self.send('include:ALE-102')
+        self.assertEqual(waiting['view'],['list',0])
+        self.assertEqual(waiting['list_kind'],'bug')
+        self.assertTrue(waiting['tasks'][0]['waiting'])
+        self.assertFalse(waiting['tasks'][0]['included'])
+        self.assertFalse(waiting['text'])
         payload=self.payload
         op=bundle.read(self.s,'bundle_op')
         self.assertEqual(op['number'],'ALE-102')
@@ -118,11 +141,19 @@ class BundleTests(unittest.TestCase):
         self.s.db.close()
         self.s=Store(self.path)
         state=flow.mutate(self.s,22,payload,release_reader=None)
-        self.assertEqual([i['included'] for i in state['bundle']['items']],[False,True])
+        self.assertTrue(state['tasks'][0]['included'])
+        self.assertNotIn('waiting',state['tasks'][0])
         self.assertFalse(self.s.meta('bundle_op'))
         with self.assertRaises(flow.Invalid):self.send('include:ALE-102')
         with self.assertRaises(flow.Invalid):self.send('review_bundle')
         with self.assertRaises(DeliveryBlocked):bundle.request(self.s,22,'review_bundle')
+        self.send('home')
+        self.assertEqual(self.send('bundle')['releases'][0]['count'],1)
+        card=self.send('release:current')
+        self.assertEqual([i['number'] for i in card['release_card']['items']],['ALE-102'])
+        self.assertEqual(card['release_card']['remaining'],1)
+        with self.assertRaises(flow.Invalid):self.send('review_bundle')
+        self.send('list')
         self.send('archive:ALE-101')
         self.send('archive_confirm')
         base=dict(self.base,head='clean',current_head='clean',current_deployment='clean-dep',
@@ -132,7 +163,7 @@ class BundleTests(unittest.TestCase):
         self.assertFalse(bundle.read(self.s,'bundle_hold').get('reviewed'))
 
     def test_include_checks_actual_build_without_deployment(self):
-        self.send('bundle')
+        self.send('list')
         self.send('include:ALE-101')
         with patch.object(bundle,'validate',side_effect=DeliveryBlocked('bundle_preview_changed')):
             bundle.tick(self.worker)
@@ -149,9 +180,12 @@ class BundleTests(unittest.TestCase):
         self.assertEqual(bundle.read(self.s,'owner_preview_base'),self.base)
 
     def test_other_role_queue_and_outdated_confirmation(self):
-        self.assertFalse(self.send('bundle',11)['bundle']['items'])
+        self.assertFalse(self.send('bundle',11)['releases'])
+        self.send('home',11)
+        self.send('list',11)
         with self.assertRaises(flow.Invalid):self.send('archive:ALE-102',11)
-        self.send('bundle')
+        self.send('list')
+        self.send('show_bugs')
         self.send('archive:ALE-102')
         self.s.db.execute("UPDATE preview_queue SET active=1 WHERE draft_id='ALE-101'")
         with self.assertRaises(flow.Invalid):self.send('archive_confirm')
@@ -161,12 +195,13 @@ class BundleTests(unittest.TestCase):
         self.assertFalse(bundle.reserved(self.s))
 
     def test_failed_checks_preserve_pool_and_uncertain_deploy_reconciles(self):
-        self.send('bundle')
+        self.send('list')
         self.send('archive:ALE-101')
         self.send('archive_confirm')
         with patch.object(bundle,'run',side_effect=DeliveryBlocked('bundle_dependency')):
             bundle.tick(self.worker)
         self.assertIn('зависят',self.s.meta('bundle_error'))
+        self.assertIn('зависят',flow.snapshot(self.s,22)['tasks'][0]['decision_error'])
         self.assertEqual(bundle.read(self.s,'owner_preview_base'),self.base)
         self.assertFalse(self.s.meta('archive:ALE-101'))
         self.send('archive:ALE-101')
@@ -179,6 +214,31 @@ class BundleTests(unittest.TestCase):
         self.send('reconcile')
         self.assertEqual(bundle.read(self.s,'bundle_op')['id'],op['id'])
         self.assertFalse(self.s.meta('archive:ALE-101'))
+
+    def test_history_is_read_only_and_grouped_by_version(self):
+        older=[dict(id='a',published='2.0.9',number='ALE-99',title='A'),dict(id='b',published='2.0.10',number='ALE-100',title='B')]
+        with patch.object(flow,'task_info',return_value=older):
+            state=self.send('bundle')
+            self.assertEqual([i['key'] for i in state['releases']],['current','2.0.10','2.0.9'])
+            history=self.send('release:2.0.9')
+            self.assertEqual(history['release_card']['items'],[dict(number='ALE-99',title='A')])
+            self.assertFalse(history['actions'])
+            with self.assertRaises(flow.Invalid):self.send('review_bundle')
+            self.assertEqual(self.send('back')['view'],['bundle'])
+
+    def test_mixed_stand_decisions_require_owner_without_exposing_drafts(self):
+        self.s.db.execute("UPDATE preview_queue SET user_id=11 WHERE identifier='ALE-102'")
+        self.s.db.execute("UPDATE drafts SET user_id=11 WHERE id='ALE-102'")
+        self.s.set_meta('mini-action:11:ALE-102','accept')
+        view=self.send('list',11)
+        self.assertNotIn('ALE-101',json.dumps(view))
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-102',11)
+        self.send('list')
+        state=self.send('show_delegated')
+        self.assertEqual(state['tasks'][0]['number'],'ALE-102')
+        self.assertNotIn('id',state['tasks'][0])
+        with self.assertRaises(flow.Invalid):self.send('task:ALE-102')
+        self.assertTrue(self.send('include:ALE-102')['tasks'][0]['waiting'])
 
     def test_codex_main_change(self):
         with patch('scripts.sergey_miniapp.published_version',return_value='2.0.40'),patch.object(

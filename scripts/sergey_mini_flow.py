@@ -118,13 +118,17 @@ def task_info(s,user):
         cache=s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],user)).fetchone()
         remote=json.loads(cache[0]) if cache else None
         number=r['identifier'] if r else (remote or {}).get('identifier') or re.search(r'ALE-\d+',d['issue_url'])[0]
-        label,action,_,_=local_stage(s,d,remote)
+        label,action,_,links=local_stage(s,d,remote)
         stage=r['stage'] if r else 'history'
         archived=bundle.read(s,'archive:'+d['id'])
         if archived:
             if archived['item']['revision']!=r['revision']:pins[number]=archived['item']['revision']
             stage,label,action='archived','В архиве','Снято со стенда. В следующие выпуски не войдёт.'
-        if stage=='history' and label.startswith('Выпущено '):stage='published'
+        published=None
+        if stage=='history' and label.startswith('Выпущено '):
+            stage='published'
+            tag=re.fullmatch(r'Выпущено (\d+\.\d+\.\d+)',label)
+            if tag and links.get('release'):published=tag[1]
         if stage=='review':label='Готово к проверке'
         if stage=='queued' and d.get('mini'):
             active=s.db.execute('SELECT identifier FROM preview_queue WHERE active=1 AND draft_id!=?',(d['id'],)).fetchone()
@@ -149,7 +153,7 @@ def task_info(s,user):
             a=accepted_analysis(prior['contract'])
             d=dict(d,feedback=[])
         tasks.append(dict(id=d['id'],number=number,kind=d.get('kind','task'),steps=a.get('steps',[]),
-            actual=a.get('actual',''),expected=a.get('expected',''),stage=stage,label=label,next=action,
+            actual=a.get('actual',''),expected=a.get('expected',''),stage=stage,label=label,next=action,published=published,
             title=a.get('title') or (remote or {}).get('title') or d['request'][:110],
             tier=max(d.get('tier','—'),b.get('actual_tier') or ''),tier_reason=d.get('tier_reason',''),path=a.get('screen',''),change='\n'.join(a.get('scope',[])),
             check='\n'.join(a.get('acceptance',[])),frozen='\n'.join(a.get('frozen',[])),
@@ -161,13 +165,36 @@ def task_info(s,user):
     return tasks
 
 
+def release_cards(group,tasks):
+    """Only show decisions on this build and publications backed by this user's delivery receipts."""
+    cards={}
+    items=group['items']
+    if items:
+        selected=[dict(number=i['number'],title=i['title']) for i in items if i['included']]
+        pending=group.get('pending')
+        reviewed=group['reviewed']
+        label={'include':'Добавляем задачу…','archive':'Обновляем состав…',
+               'review_bundle':'Подтверждаем состав…','unfreeze':'Возвращаемся к разработке…'}.get(pending)
+        if not label:
+            label='Состав подтверждён' if reviewed else 'Ожидает подтверждения' if len(selected)==len(items) else 'Черновик'
+        cards['current']=dict(title='Релиз после '+group['release'],label=label,items=selected,
+                              remaining=len(items)-len(selected),reviewed=reviewed,pending=pending)
+    history={}
+    for task in tasks:
+        if task.get('published'):
+            history.setdefault(task['published'],[]).append(dict(number=task['number'],title=task['title']))
+    for version in sorted(history,key=lambda v:tuple(map(int,v.split('.'))),reverse=True):
+        cards[version]=dict(title='Релиз '+version,label='Опубликован',items=history[version],published=True)
+    return cards
+
+
 def snapshot(s,user):
     st=load(s,user)
     v=st['view']
     name=v[0]
     d=draft(st)
     phase=d['phase'] if d else None
-    tasks=task_info(s,user) if name in ('card','created','list','feedback') or phase=='creating' else []
+    tasks=task_info(s,user) if name in ('card','created','list','feedback','bundle','release') or phase=='creating' else []
     t=next((x for x in tasks if x['id']==(v[1] if len(v)>1 else st['current'])),None)
     if name=='draft' and phase=='creating' and t and d.get('feedback_for'):
         name='card'
@@ -186,23 +213,46 @@ def snapshot(s,user):
         out['correction']=d['feedback_binding']['number']
     saved=[dict(id=k,kind=x.get('kind','task'),title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
            for k,x in reversed(st['drafts'].items()) if x.get('saved') and x['phase']!='creating']
-    group_state=bundle.inspect(s,user) if name in ('card','bundle','archive') else {}
+    group_state=bundle.inspect(s,user) if name in ('card','list','bundle','release','archive') else {}
     members={i['number']:i for i in group_state.get('items',[])}
+    for task in tasks:
+        item=members.get(task['number'])
+        if item and task['stage']=='accepted':
+            task['included']=item['included']
+            if group_state.get('pending_number')==task['number']:
+                task['waiting']=True
+            if group_state.get('error_number')==task['number']:
+                task['decision_error']=group_state['text']
     if name=='root':
         actions=[('Управление релизами','bundle'),('Создать задачу','new'),('Завести баг','bug'),('Мои задачи','list')]
         if owner:actions.append(('Управление разработкой','manage'))
         elif not opened:text=policy.PAUSED
-    elif name=='bundle':
-        text=group_state['text']
-        out['bundle']=group_state
-        actions=list(group_state['commands'])
-        for item in members.values():
-            if not item['included']:
-                actions.append(('Принять в релиз','include:'+item['number']))
-            actions.append(('Добавить в архив','archive:'+item['number']))
+    elif name in ('bundle','release'):
+        cards=release_cards(group_state,tasks)
+        tasks=[]
+        t=None
+        if name=='bundle':
+            out['releases']=[dict(key=k,title=c['title'],label=c['label'],count=len(c['items']),
+                                  published=bool(c.get('published')),reviewed=bool(c.get('reviewed')))
+                             for k,c in cards.items()]
+            actions=[(c['title'],'release:'+k) for k,c in cards.items()]
+            if 'current' not in cards:
+                text=group_state['text']
+                actions.extend(group_state['commands'])
+        elif v[1] in cards:
+            out['release_card']=cards[v[1]]
+            if v[1]=='current':
+                actions=list(group_state['commands'])
+                text=group_state['text']
+                out['preview']=group_state.get('preview')
+                if cards['current']['remaining'] and not group_state.get('pending'):
+                    actions.append(('Мои задачи','list'))
+        else:
+            text=group_state['text'] or 'Состав изменился. Вернитесь к списку релизов.'
+            actions=[a for a in group_state['commands'] if a[1]=='reconcile']
     elif name=='archive':
         item=members.get(v[1])
-        if item and group_state['version']==v[2]:
+        if item and not group_state.get('pending') and group_state['version']==v[2]:
             text=item['number']+' · '+item['title']+'\n\nИзменение уйдёт с тестового стенда и не попадёт в будущие выпуски. История сохранится. Остальной состав нужно будет проверить заново.'
             actions=[('Подтвердить перенос в архив','archive_confirm'),('Отмена','archive_cancel')]
         else:
@@ -213,10 +263,19 @@ def snapshot(s,user):
         actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
     elif name=='list':
         group=st.get('list_kind','task')
+        # In a mixed bundle only the owner can decide for the whole stand. Expose
+        # only the already shared release summaries, never somebody else's draft.
+        delegated=[dict(number=i['number'],title=i['title'],kind='delegated',stage='accepted',
+                        label='Принято на тестовом стенде',included=i['included'],
+                        waiting=group_state.get('pending_number')==i['number'],
+                        decision_error=group_state['text'] if group_state.get('error_number')==i['number'] else '')
+                   for i in members.values() if owner and i['delegated']]
+        tasks+=delegated
         def category(x):return 'archive' if x.get('stage')=='archived' else x['kind']
         counts={kind:sum(category(x)==kind for x in saved+tasks) for kind in ('task','bug')}
         archived=sum(category(x)=='archive' for x in tasks)
         if archived:counts['archive']=archived
+        if delegated:counts['delegated']=len(delegated)
         out.update(list_kind=group,counts=counts)
         saved=[x for x in saved if x['kind']==group]
         tasks=[x for x in tasks if category(x)==group]
@@ -225,6 +284,16 @@ def snapshot(s,user):
         v=['list',page]
         actions=items[page*5:page*5+5]+[('Доработки','show_tasks'),('Баги','show_bugs')]
         if archived:actions.append(('Архив','show_archive'))
+        if delegated:actions.append(('На согласовании','show_delegated'))
+        for _,cmd in items[page*5:page*5+5]:
+            if not cmd.startswith('task:'):continue
+            number=cmd[5:]
+            if number in members and not group_state.get('pending'):
+                if not members[number]['included']:actions.append(('Принять в релиз','include:'+number))
+                actions.append(('Добавить в архив','archive:'+number))
+        if any(c=='reconcile' for _,c in group_state.get('commands',[])):
+            text=group_state['text']
+            actions.extend(group_state['commands'])
         if page:actions.append(('Предыдущая страница','prev'))
         if (page+1)*5<len(items):actions.append(('Следующая страница','next'))
     elif name=='draft_choice':
@@ -265,14 +334,15 @@ def snapshot(s,user):
             actions=[('Продолжить замечание','resume_feedback')]
         elif t['stage'] in LATE_ACTIONS:
             if t['stage']=='accepted' and t['token']:actions=[('Есть замечания','changes')]
-            if t['stage']=='accepted' and t['number'] in members:
+            if t['stage']=='accepted' and t['number'] in members and not group_state.get('pending'):
                 actions.append(('В архив','archive:'+t['number']))
             elif t['stage']!='accepted':out['locked']=LATE_ACTIONS[t['stage']]
     elif name=='feedback' and t:
         key='feedback:'+t['id']+':'+str(t['revision'])+':'+st.get('feedback_form','')
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
-    version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
+    version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
+                                      out.get('releases'),out.get('release_card'),opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
                 drafts=saved,input_key=key,input=st['scratch'].get(key,''),draft_key=st['current'],
@@ -422,6 +492,8 @@ def mutate(s,user,p,*,release_reader):
             if cmd in ('keep_draft','discard_draft','reset_draft'):require(p.get('draft_key')==st['current'])
             if cmd=='bundle':
                 st.update(view=['bundle'],stack=[['root']])
+            elif cmd.startswith('release:'):
+                st.update(view=['release',cmd.split(':')[1]],stack=[['root'],['bundle']])
             elif cmd.startswith('archive:'):
                 st['stack'].append(st['view'])
                 st['view']=['archive',cmd.split(':')[1],bundle.inspect(s,user)['version']]
@@ -438,7 +510,10 @@ def mutate(s,user,p,*,release_reader):
                         elif cmd=='archive_confirm':bundle.request(s,user,'archive',st['view'][1])
                         else:bundle.request(s,user,cmd)
                     except DeliveryBlocked:raise Invalid(409,'Состав изменился. Проверьте его заново.') from None
-                st.update(view=['bundle'],stack=[['root']])
+                if cmd=='archive_confirm':
+                    st['view']=st['stack'].pop()
+                elif cmd.startswith('include:'):
+                    st['view']=screen['view']
             elif cmd=='manage':
                 require(policy.role(s,user)=='owner')
                 st.update(view=['manage'],stack=[['root']])
@@ -456,10 +531,13 @@ def mutate(s,user,p,*,release_reader):
                 require(d and not d.get('feedback_submit'))
                 d['saved']=True
                 fresh(st,st.pop('next_kind'))
-            elif cmd in ('list','show_tasks','show_bugs','show_archive'):
-                if cmd!='list':st['list_kind']={'show_tasks':'task','show_bugs':'bug','show_archive':'archive'}[cmd]
+            elif cmd in ('list','show_tasks','show_bugs','show_archive','show_delegated'):
+                if cmd!='list':st['list_kind']={'show_tasks':'task','show_bugs':'bug','show_archive':'archive','show_delegated':'delegated'}[cmd]
                 elif name=='created':st['list_kind']=screen['task']['kind']
-                st.update(view=['list',0],stack=[['root']])
+                elif name=='release':st['list_kind']='task'
+                if name=='release':st['stack'].append(st['view'])
+                elif name!='list':st['stack']=[['root']]
+                st['view']=['list',0]
             elif cmd in ('prev','next'):st['view']=['list',screen['view'][1]+(1 if cmd=='next' else -1)]
             elif cmd.startswith('resume_saved:'):
                 st['stack'].append(st['view'])
@@ -467,8 +545,10 @@ def mutate(s,user,p,*,release_reader):
                 st['view']=[draft(st).get('saved_view','draft')]
             elif cmd.startswith('task:') or cmd=='open':
                 t=screen['task'] if cmd=='open' else next(x for x in screen['tasks'] if x['number']==cmd[5:])
+                require(t['kind']!='delegated')
                 st['list_kind']='archive' if t['stage']=='archived' else t['kind']
-                st['stack']=[['root'],screen['view'] if name=='list' else ['list',0]]
+                if name=='list':st['stack'].append(screen['view'])
+                else:st['stack']=[['root'],['list',0]]
                 st['view']=['card',t['id']]
             elif cmd in ('keep_draft','discard_draft'):
                 require(not d.get('feedback_submit'))

@@ -22,7 +22,7 @@ const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
 let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
-const titles = {bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+const titles = {release:'Состав релиза',bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -147,6 +147,11 @@ async function act(command, extra = {}, retryPayload) {
     ...(draftCommands.includes(command) ? {draft_key:state.draft_key} : {}),
     ...(command === 'confirm' ? {release_version:releaseVersion} : {})};
   const oldKey = draftCommands.includes(payload.command) ? payload.draft_key : state.input_key;
+  const pendingLabel=command.startsWith('include:')
+    ? document.getElementById('options-'+command.slice(8))?.closest('.task-entry')?.querySelector('.decision-mark')
+    : command==='review_bundle'?screen.querySelector('.release-card .status'):null;
+  const previousLabel=pendingLabel?.textContent;
+  if(pendingLabel)pendingLabel.textContent=command==='review_bundle'?'Подтверждаем состав…':'Ожидайте…';
   let submitted = false;
   try {
     if (payload.command === 'dictate') tell('Расшифровываю…');
@@ -191,6 +196,7 @@ async function act(command, extra = {}, retryPayload) {
       tell(message, () => act(command, extra, submitted ? payload : undefined));
     }
   } finally {
+    if(pendingLabel?.isConnected)pendingLabel.textContent=previousLabel;
     busy = false;
     document.querySelectorAll('button').forEach(button => { button.disabled = button.getAttribute('aria-disabled')==='true'; });
   }
@@ -200,7 +206,7 @@ function actionButton(label, command, variant = 'primary') {
   button.onclick = () => {
     draftMenu.open = false;
     if(command==='stand'||command==='bundle_stand'){
-      const preview=command==='stand'?state.task?.preview:state.bundle?.preview;
+      const preview=command==='stand'?state.task?.preview:state.preview;
       if(!preview)return;
       if(tg?.isVersionAtLeast('6.1'))tg.openLink(preview);
       else window.open(preview,'_blank','noopener');
@@ -334,8 +340,67 @@ function inputForm() {
 
   return wrapper;
 }
+function taskCount(count,nominative=false) {
+  const form=count%100>=11 && count%100<=14 ? 'задач'
+    : count%10===1 ? (nominative?'задача':'задачу') : [2,3,4].includes(count%10) ? 'задачи' : 'задач';
+  return count+' '+form;
+}
+function releaseStatusLine(release) {
+  const line=el('span',release.label,'status '+(release.published || release.reviewed ? 'accepted' : 'decision'));
+  line.setAttribute('role','status');
+  return line;
+}
+function renderReleaseActions(){
+  for(const entry of state.actions){
+    if(['review_bundle','reconcile','list'].includes(entry.command))screen.append(actionButton(entry.label,entry.command));
+  }
+}
+function taskListRow(task,command) {
+  const row=el('section',undefined,'task-row task-entry');
+  row.setAttribute('aria-label',task.number);
+  const title=task.kind==='bug'?'Баг · '+task.number:task.number;
+  const header=el('div',undefined,'task-header');
+  const label=el('div',title,'task-number');
+  const mark=el('span',task.waiting?'Ожидайте…':task.included?'✓ В составе':'','decision-mark');
+  mark.setAttribute('role','status');
+  label.append(mark);
+  header.append(label);
+  const options=el('div',undefined,'actions');
+  options.id='options-'+task.number;
+  options.hidden=true;
+  const commands=state.actions.filter(e=>e.command==='include:'+task.number || e.command==='archive:'+task.number);
+  if(commands.length || task.included!==undefined){
+    const toggle=el('button','Действия','bundle-toggle');
+    toggle.setAttribute('aria-controls',options.id);
+    toggle.setAttribute('aria-expanded','false');
+    if(!commands.length){
+      toggle.disabled=true;
+      toggle.setAttribute('aria-disabled','true');
+    }
+    toggle.onclick=()=>{
+      const opening=options.hidden;
+      for(const other of screen.querySelectorAll('.bundle-toggle[aria-expanded=true]')){
+        other.setAttribute('aria-expanded','false');
+        document.getElementById(other.getAttribute('aria-controls')).hidden=true;
+      }
+      options.hidden=!opening;
+      toggle.setAttribute('aria-expanded',String(opening));
+    };
+    header.append(toggle);
+    for(const entry of commands){
+      options.append(actionButton(entry.label,entry.command,entry.command.startsWith('include:')?'primary':'secondary'));
+    }
+  }
+  const link=el(task.kind==='delegated'?'div':'button',undefined,'task-link');
+  link.setAttribute('aria-label',title+' '+task.title+' '+task.label);
+  link.append(el('strong',task.title),status(task));
+  if(task.kind!=='delegated')link.onclick=()=>act(command);
+  row.append(header,link,options);
+  if(task.decision_error)row.append(el('p',task.decision_error,'body-copy'));
+  return row;
+}
 function renderHeaderMenu() {
-  const release = state.view[0] === 'bundle';
+  const release = state.view[0] === 'release';
   const options = release
     ? state.actions.filter(entry => ['bundle_stand','unfreeze'].includes(entry.command))
     : state.draft_options;
@@ -349,6 +414,9 @@ function renderHeaderMenu() {
 
 }
 function showState(next) {
+  const stay=state && ['list','release'].includes(next.view[0]) &&
+    JSON.stringify(state.view)===JSON.stringify(next.view) && next.list_kind===state.list_kind;
+  const scrollY=window.scrollY;
   const enteredMenu = state && state.view[0] !== 'root' && next.view[0] === 'root';
   if (next.speech_status && next.speech_status!==state?.speech_status) {
     inputCache.set(next.input_key,next.input);tell(next.speech_status);
@@ -357,6 +425,7 @@ function showState(next) {
   try {
     render();
     showRelease();
+    if(stay)window.scrollTo(0,scrollY);
     if (enteredMenu) refreshRelease();
   } catch (error) {
     console.warn('Mini App screen rendering failed:', error.name);
@@ -394,7 +463,7 @@ function render() {
       ['Создать задачу', 'Расскажите голосом или текстом', '+', 'new', 'primary'],
       ['Завести баг', 'Сообщите, что работает неправильно', '!', 'bug', 'bug'],
       ['Мои задачи', 'Статусы и проверка', '≡', 'list', ''],
-      ['Управление релизами', 'Состав и проверка на стенде', '↗', 'bundle', ''],
+      ['Управление релизами', 'Подготовка и история выпусков', '↗', 'bundle', ''],
       ...(state.owner ? [['Управление разработкой', state.admission ? 'Приём задач Сергея открыт' : 'Приём задач Сергея на паузе', '⚙', 'manage', '']] : []),
     ]) {
       const button = el('button', undefined, 'home-action ' + variant);
@@ -408,42 +477,42 @@ function render() {
     if (!state.owner && !state.admission) root.prepend(el('p',state.text,'panel'));
     screen.append(root);
   } else if (name === 'bundle') {
-    const group=state.bundle;
     if(state.text)screen.append(el('p',state.text,'body-copy'));
-    const actions=new Map(state.actions.map(entry=>[entry.command,entry.label]));
-    for(const item of group.items){
-      const row=el('section',undefined,'panel bundle-row');
-      const header=el('div',undefined,'task-header');
-      const label=el('div',item.number,'task-number');
-      if(item.included)label.append(el('span','✓ В составе','bundle-included'));
-      const toggle=el('button','Действия','bundle-toggle');
-      const options=el('div',undefined,'actions');
-      options.id='options-'+item.number;
-      options.hidden=true;
-      for(const command of ['include:'+item.number,'archive:'+item.number]){
-        if(actions.has(command))options.append(actionButton(actions.get(command),command,
-          command.startsWith('include:')?'primary':'secondary'));
+    for(const release of state.releases){
+      const button=el('button',undefined,'task-row release-row');
+      const current=release.key==='current';
+      button.append(el('span',current?'В подготовке':'История бота','task-number'),
+        el('strong',release.title),releaseStatusLine(release),el('span',taskCount(release.count,true),'release-count'));
+      button.onclick=()=>act('release:'+release.key);
+      screen.append(button);
+    }
+    if(!state.text&&!state.releases.length)screen.append(el('p','Пока нет релизов.','muted'));
+    renderReleaseActions();
+  } else if (name === 'release') {
+    const release=state.release_card;
+    if(release){
+      const panel=el('section',undefined,'panel release-card');
+      panel.append(el('h2',release.title),releaseStatusLine(release));
+      for(const item of release.items){
+        const line=el('div',undefined,'field');
+        line.append(el('span',item.number,'task-number'),el('p',item.title));
+        panel.append(line);
       }
-      toggle.setAttribute('aria-controls',options.id);
-      toggle.setAttribute('aria-expanded','false');
-      toggle.onclick=()=>{
-        const opening=options.hidden;
-        for(const other of screen.querySelectorAll('.bundle-toggle[aria-expanded=true]')){
-          other.setAttribute('aria-expanded','false');
-          document.getElementById(other.getAttribute('aria-controls')).hidden=true;
-        }
-        options.hidden=!opening;
-        toggle.setAttribute('aria-expanded',String(opening));
-      };
-      header.append(label,toggle);
-      row.append(header,el('h2',item.title),options);
-      screen.append(row);
+      if(release.remaining && !release.pending){
+        panel.append(el('p','Осталось принять или отправить в архив '+taskCount(release.remaining)+'.','muted release-hint'));
+      }
+      screen.append(panel);
+      if(release.reviewed && !release.pending){
+        const locked=el('button','Выпустить релиз','action secondary locked-action');
+        locked.disabled=true;
+        locked.setAttribute('aria-disabled','true');
+        screen.append(locked,el('p','Публикация пока отключена.','muted release-hint'));
+      }
     }
-    for(const [command,label] of actions){
-      if(['review_bundle','reconcile'].includes(command))screen.append(actionButton(label,command));
-    }
+    if(state.text)screen.append(el('p',state.text,'body-copy'));
+    renderReleaseActions();
   } else if (name === 'list') {
-    screen.append(el('h1', 'Мои задачи'));
+    if(state.text)screen.append(el('p',state.text,'body-copy'));
     const groups=el('div', undefined, 'task-groups');
     groups.setAttribute('role','group');
     groups.setAttribute('aria-label','Тип заявки');
@@ -456,12 +525,18 @@ function render() {
       groups.append(tab);
     }
     screen.append(groups);
+    if(state.counts.delegated!==undefined){
+      const tab=actionButton('На согласовании · '+state.counts.delegated,'show_delegated','secondary');
+      tab.setAttribute('aria-pressed',String(state.list_kind==='delegated'));
+      groups.after(tab);
+    }
     if (!state.tasks.length && !state.drafts.length) {
-      screen.append(el('p', state.list_kind==='bug' ? 'Пока нет багов или сохранённых черновиков.' : 'Пока нет доработок или сохранённых черновиков.', 'muted'));
+      screen.append(el('p', state.list_kind==='delegated' ? 'Нет задач на согласовании.' : state.list_kind==='bug' ? 'Пока нет багов или сохранённых черновиков.' : 'Пока нет доработок или сохранённых черновиков.', 'muted'));
     }
     const actions = el('div');
     for (const entry of state.actions) {
-      if (['show_tasks','show_bugs','show_archive'].includes(entry.command)) continue;
+      if (['show_tasks','show_bugs','show_archive','show_delegated'].includes(entry.command) ||
+          entry.command.startsWith('include:') || entry.command.startsWith('archive:')) continue;
       if (entry.command.startsWith('resume_saved:')) {
         const draft = state.drafts.find(draft => draft.id === entry.command.slice(13));
         const button = el('button', undefined, 'task-row draft-row');
@@ -472,10 +547,7 @@ function render() {
         actions.append(button);
       } else if (entry.command.startsWith('task:')) {
         const task = state.tasks.find(task => task.number === entry.command.slice(5));
-        const button = el('button', undefined, 'task-row');
-        button.append(el('span', task.kind==='bug' ? 'Баг · '+task.number : task.number, 'task-number'), el('strong', task.title), status(task));
-        button.onclick = () => act(entry.command);
-        actions.append(button);
+        actions.append(taskListRow(task,entry.command));
       } else actions.append(actionButton(entry.label, entry.command, 'secondary'));
     }
     screen.append(actions);
@@ -531,7 +603,7 @@ function render() {
   const canInput = ['details','feedback','problem'].includes(name) ||
     (name === 'draft' && ['empty','question'].includes(state.phase));
   if (canInput) screen.append(inputForm());
-  if (!['root','list','bundle'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
+  if (!['root','list','bundle','release'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
     state.actions.forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
       ['archive_cancel','details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
@@ -547,8 +619,9 @@ function render() {
 async function refresh(force = false) {
   if (authorizationFailed || (busy && !force)) return;
   try {
+    const previous=state;
     const next = await request('/api/state');
-    if ((busy || recorder) && !force) return;
+    if (previous!==state || ((busy || recorder) && !force)) return;
     if (!state || next.version !== state.version || force) { remember(); showState(next); }
   } catch (error) {
     if ([401,403].includes(error.status)) authorizationFailed = true;
