@@ -261,6 +261,80 @@ class BundleTests(unittest.TestCase):
         self.assertFalse(bundle.read(self.s,'bundle_hold').get('reviewed'))
         self.assertEqual(bundle.read(self.s,'owner_preview_base'),self.base)
 
+    def fail_inclusion(self):
+        self.send('list')
+        self.send('include:ALE-101')
+        # A saved failure from before the Railway retry was introduced.
+        with patch.object(bundle,'run',side_effect=subprocess.TimeoutExpired(['railway','status'],12)):
+            bundle.tick(self.worker)
+        self.send('home')
+        self.send('bundle')
+        return self.send('release:current')
+
+    def test_release_can_retry_only_the_failed_include_after_restart(self):
+        before=self.fail_inclusion()
+        self.s.db.close()
+        self.s=Store(self.path)
+        screen=flow.snapshot(self.s,22)
+        self.assertEqual(before['version'],screen['version'])
+        self.assertEqual(screen['release_card']['label'],'Задача не добавлена')
+        self.assertIn('ALE-101',screen['release_card']['progress'])
+        self.assertIn('Время проверки истекло',screen['text'])
+        self.assertEqual([a['command'] for a in screen['actions']],['include:ALE-101','list'])
+        self.assertFalse(bundle.reserved(self.s))
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-102')
+        waiting=self.send('include:ALE-101')
+        op=bundle.read(self.s,'bundle_op')
+        self.assertEqual(waiting['release_card']['pending'],'include')
+        self.assertFalse(waiting['text'])
+        self.assertEqual(waiting['view'],['release','current'])
+        flow.mutate(self.s,22,self.payload,release_reader=None)
+        self.assertEqual(bundle.read(self.s,'bundle_op'),op)
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-101')
+        bundle.finish(self.s,op,self.base,'https://example.invalid')
+        result=flow.snapshot(self.s,22)
+        self.assertEqual([i['number'] for i in result['release_card']['items']],['ALE-101'])
+        self.assertNotIn('include:ALE-101',[a['command'] for a in result['actions']])
+        self.assertFalse(result['release_card']['reviewed'])
+        self.assertFalse(self.s.meta('bundle_release_lock'))
+
+    def test_task_detail_retry_opens_same_release_without_launch(self):
+        self.fail_inclusion()
+        self.send('list')
+        card=self.send('task:ALE-101')
+        self.assertIn('include:ALE-101',[a['command'] for a in card['actions']])
+        result=self.send('include:ALE-101')
+        self.assertEqual(result['view'],['release','current'])
+        self.assertEqual(bundle.read(self.s,'bundle_op')['number'],'ALE-101')
+        self.assertFalse(self.s.meta('bundle_release_lock'))
+
+    def test_no_retry_for_failed_archive_or_changed_access(self):
+        screen=self.fail_inclusion()
+        self.s.set_meta('mini-action:22:ALE-101','')
+        with self.assertRaises(flow.Invalid):
+            flow.mutate(self.s,22,dict(id=str(uuid.uuid4()),version=screen['version'],command='include:ALE-101'),
+                        release_reader=None)
+        self.s.set_meta('mini-action:22:ALE-101','accept')
+        self.send('list')
+        self.send('archive:ALE-101')
+        self.send('archive_confirm')
+        with patch.object(bundle,'run',side_effect=DeliveryBlocked('bundle_dependency')):
+            bundle.tick(self.worker)
+        self.send('home')
+        self.send('bundle')
+        card=self.send('release:current')
+        self.assertNotIn('include:ALE-101',[a['command'] for a in card['actions']])
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-101')
+
+    def test_failed_include_cannot_bypass_owner_consent(self):
+        self.fail_inclusion()
+        self.s.db.execute("UPDATE preview_queue SET user_id=11,body=json_set(body,'$.actual_tier','T4') WHERE identifier='ALE-101'")
+        self.s.set_meta('mini-action:11:ALE-101','accept')
+        card=flow.snapshot(self.s,22)
+        self.assertNotIn('include:ALE-101',[a['command'] for a in card['actions']])
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-101')
+        self.assertFalse(bundle.reserved(self.s))
+
     def probe_fixture(self):
         self.worker.config['linear_states']={'review':'review'}
         self.worker.issue=Mock(return_value={'state':{'id':'review'}})

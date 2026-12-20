@@ -155,7 +155,7 @@ async function act(command, extra = {}, retryPayload) {
     ...(command === 'confirm' ? {release_version:releaseVersion} : {})};
   const oldKey = draftCommands.includes(payload.command) ? payload.draft_key : state.input_key;
   const pendingLabel=command.startsWith('include:')
-    ? document.getElementById('options-'+command.slice(8))?.closest('.task-entry')?.querySelector('.decision-mark')
+    ? document.getElementById('options-'+command.slice(8))?.closest('.task-entry')?.querySelector('.decision-mark') || screen.querySelector('.release-card .status')
     : command==='review_bundle'?screen.querySelector('.release-card .status'):null;
   const previousLabel=pendingLabel?.textContent;
   if(pendingLabel)pendingLabel.textContent=command==='review_bundle'?'Подтверждаем состав…':'Ожидайте…';
@@ -258,7 +258,7 @@ function taskPanel(task) {
   if (['review','accepted'].includes(task.stage) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
     state.actions.forEach(entry => actions.append(actionButton(
-      entry.label, entry.command, entry.command === 'accept' ? 'primary' : 'secondary',
+      entry.label, entry.command, entry.command === 'accept' || entry.command.startsWith('include:') ? 'primary' : 'secondary',
     )));
     panel.append(actions);
   } else if (task.stage !== 'accepted') field(panel, 'Следующее действие', task.next);
@@ -374,9 +374,9 @@ function renderAutoArchive(option,entry){
 }
 function renderReleaseActions(){
   for(const entry of state.actions){
-    if(['review_bundle','reconcile','list','launch','retry_release','authorize_public','verified_release','report_release',
+    if(entry.command.startsWith('include:') || ['review_bundle','reconcile','list','launch','retry_release','authorize_public','verified_release','report_release',
         'windows_auto','windows_manual','manual_pass','manual_fail','refresh_backup'].includes(entry.command)){
-      const button=actionButton(entry.label,entry.command,['report_release','windows_manual','manual_fail'].includes(entry.command)?'secondary':'primary');
+      const button=actionButton(entry.label,entry.command,['report_release','windows_manual','manual_fail','list'].includes(entry.command)?'secondary':'primary');
       if(entry.command==='launch')button.dataset.launch='true';
       screen.append(button);
     }
@@ -534,7 +534,7 @@ function render() {
         for(const label of release.completed)history.append(el('p','✓ '+label));
         panel.append(history);
       }
-      if(release.remaining && !release.pending){
+      if(release.remaining && !release.pending && !(release.remaining===1 && release.progress)){
         panel.append(el('p','Осталось принять или отправить в архив '+taskCount(release.remaining)+'.','muted release-hint'));
       }
       screen.append(panel);

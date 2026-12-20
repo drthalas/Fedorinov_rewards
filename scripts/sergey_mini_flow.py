@@ -198,6 +198,31 @@ def task_info(s,user):
     return tasks
 
 
+def failed_inclusion(s, group):
+    """Distinguish a failed include from archive errors, also for older saved failures."""
+    number=group.get('error_number')
+    if not number or group.get('pending') or group.get('reviewed') or not group.get('text'):
+        return None
+    item=next((i for i in group['items'] if i['number']==number),None)
+    if not item or item['included'] or item['approval'] not in ('not_required','approved'):
+        return None
+    # The event describes the failed action only. Current permissions, revision
+    # and stand are checked again by snapshot(), bundle.request() and guard().
+    events=s.db.execute("""SELECT kind,detail FROM events
+        WHERE kind IN ('bundle_requested','bundle_failed','bundle_complete')
+        ORDER BY id DESC LIMIT 2""").fetchall()
+    if len(events)!=2 or events[0][0]!='bundle_failed' or events[1][0]!='bundle_requested':
+        return None
+    op,_,code=events[0][1].partition(':')
+    if not op or events[1][1]!=op+':include':
+        return None
+    if code=='TimeoutExpired':
+        group['text']='Время проверки истекло. Приёмка на стенде сохранена.'
+    elif code in bundle.PROBE_ERRORS:
+        group['text']='Railway не ответил за три попытки. Приёмка на стенде сохранена.'
+    return item
+
+
 def release_cards(group,tasks):
     """Only show decisions on this build and publications backed by this user's delivery receipts."""
     cards={}
@@ -213,10 +238,17 @@ def release_cards(group,tasks):
         reviewed=group['reviewed']
         label={'include':'Добавляем задачу…','archive':'Обновляем состав…',
                'review_bundle':'Подтверждаем состав…','developing':'Формируется'}.get(pending)
+        if not pending and group.get('retry_item'):
+            label='Задача не добавлена'
+        elif not pending and 'error_number' in group:
+            label='Не удалось изменить состав'
         if not label:
             label='Состав подтверждён и готов к публикации' if reviewed else 'Ожидает подтверждения' if len(selected)==len(items) else 'Формируется'
         cards['current']=dict(title=title,base=base,label=label,items=selected,
                               remaining=len(items)-len(selected),reviewed=reviewed,pending=pending)
+        if group.get('retry_item'):
+            item=group['retry_item']
+            cards['current']['progress']=item['number']+' · '+item['title']
         if group.get('active_number'):
             cards['current']['progress']=group['active_number']+' · '+STAGES[group['active_stage']]
     history={}
@@ -270,6 +302,12 @@ def snapshot(s,user):
     saved=[dict(id=k,kind=x.get('kind','task'),title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
            for k,x in reversed(st['drafts'].items()) if x.get('saved') and x['phase']!='creating']
     group_state=bundle.inspect(s,user) if name in ('card','list','bundle','release','archive','launch','manage','consent') else {}
+    retry=None
+    if name in ('release','bundle','card'):
+        failed=failed_inclusion(s,group_state)
+        if failed:
+            group_state['retry_item']=failed
+            retry=('Повторить добавление '+failed['number'],'include:'+failed['number'])
     if name in ('release','launch') and v[1]=='current':
         plan=releases.launchable(s,user)
         out['can_launch']=bool(plan)
@@ -321,6 +359,7 @@ def snapshot(s,user):
                 actions=cards[v[1]].pop('actions')
             if v[1]=='current':
                 actions=list(group_state['commands'])
+                if retry:actions.insert(0,retry)
                 if plan:actions.append(('Выпустить релиз' if plan['risk']<='T2' else 'Подготовить кандидата','launch'))
                 text=group_state['text']
                 if group_state.get('reviewed') and not plan and owner:
@@ -475,6 +514,8 @@ def snapshot(s,user):
             if t['stage']=='accepted':
                 # The shared stand remains viewable after later deployments.
                 # Only feedback requires a token for the exact current build.
+                if retry and retry[1]=='include:'+t['number']:
+                    actions.append(retry)
                 if t['preview']:actions.append(('Посмотреть на стенде','stand'))
                 if t['token']:actions.append(('Есть замечания','changes'))
             if t['stage']=='accepted' and t['number'] in members and not group_state.get('pending'):
@@ -710,7 +751,10 @@ def mutate(s,user,p,*,release_reader):
                 if cmd=='archive_confirm':
                     st['view']=st['stack'].pop()
                 elif cmd.startswith('include:'):
-                    st['view']=screen['view']
+                    if name=='card':
+                        st['stack'].append(screen['view'])
+                        st['view']=['release','current']
+                    else:st['view']=screen['view']
             elif cmd=='manage':
                 require(policy.role(s,user)=='owner')
                 st.update(view=['manage'],stack=[['root']])
