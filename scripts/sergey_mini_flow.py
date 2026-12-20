@@ -2,9 +2,9 @@
 import base64
 import hashlib
 try:
-    from . import sergey_policy as policy, sergey_bundle as bundle, sergey_release as releases
+    from . import sergey_policy as policy, sergey_bundle as bundle, sergey_release as releases, sergey_linear_archive as archive
 except ImportError:
-    import sergey_policy as policy, sergey_bundle as bundle, sergey_release as releases
+    import sergey_policy as policy, sergey_bundle as bundle, sergey_release as releases, sergey_linear_archive as archive
 import json
 import re
 import time
@@ -289,6 +289,9 @@ def snapshot(s,user):
                                   published=bool(c.get('published')),reviewed=bool(c.get('reviewed')))
                              for k,c in cards.items()]
             actions=[(c['title'],'release:'+k) for k,c in cards.items()]
+            if owner:
+                out['auto_archive']=archive.view(s)
+                actions.append(('Выключить','archive_off') if out['auto_archive']['enabled'] else ('Включить','archive_on'))
             if 'current' not in cards and not s.meta('bundle_release_lock'):
                 text=group_state['text']
                 actions.extend(group_state['commands'])
@@ -440,7 +443,7 @@ def snapshot(s,user):
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
     version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
-                                      out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
+                                      out.get('auto_archive'),out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
                                       saved if name=='list' else None,actions,text,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
     return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
@@ -504,6 +507,10 @@ def mutate(s,user,p,*,release_reader):
         latest=release_reader()
         if latest!=p.get('release_version'):
             raise Invalid(409,'Релиз изменился. Проверьте версию и подтвердите ещё раз.',release_version=latest)
+    if cmd=='archive_on':
+        initial=snapshot(s,user)
+        require(initial['owner'] and initial['view']==['bundle'] and initial['version']==p.get('version'))
+        latest=release_reader()
     with s.transaction():
         if request_id and s.meta(receipt):return snapshot(s,user)
         st=load(s,user)
@@ -592,6 +599,9 @@ def mutate(s,user,p,*,release_reader):
             if cmd in ('keep_draft','discard_draft','reset_draft'):require(p.get('draft_key')==st['current'])
             if cmd=='bundle':
                 st.update(view=['bundle'],stack=[['root']])
+            elif cmd in ('archive_on','archive_off'):
+                require(name=='bundle' and policy.role(s,user)=='owner')
+                archive.configure(s,user,cmd=='archive_on',request_id,latest if cmd=='archive_on' else None)
             elif cmd.startswith('consent:'):
                 n=cmd.split(':')[1]
                 item=releases.requests(s).get(n)

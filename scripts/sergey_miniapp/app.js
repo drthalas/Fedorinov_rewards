@@ -488,6 +488,21 @@ function render() {
     if (!state.owner && !state.admission) root.prepend(el('p',state.text,'panel'));
     screen.append(root);
   } else if (name === 'bundle') {
+    if(state.owner && state.auto_archive){
+      const option=state.auto_archive;
+      const entry=state.actions.find(a=>a.command===(option.enabled?'archive_off':'archive_on'));
+      const panel=el('section',undefined,'panel archive-option');
+      const toggle=actionButton(entry.label,entry.command,'secondary');
+      toggle.setAttribute('role','switch');
+      toggle.setAttribute('aria-label','Автоархивация Linear');
+      toggle.setAttribute('aria-checked',String(option.enabled));
+      const header=el('div',undefined,'archive-heading');
+      header.append(el('strong','Автоархивация Linear'),toggle);
+      panel.append(header,el('p',option.enabled?'Включена':'Выключена','status '+(option.enabled?'accepted':'')),
+        el('p','После выпуска, если в Linear больше '+option.threshold+' задач вне архива, бот перенесёт в архив до '+option.batch+' самых старых закрытых задач проекта без изменений '+option.days+' дней.','hint'));
+      if(option.info)panel.append(el('p',option.info,'archive-result'));
+      screen.append(panel);
+    }
     if(state.text)screen.append(el('p',state.text,'body-copy'));
     for(const release of state.releases){
       const button=el('button',undefined,'task-row release-row');

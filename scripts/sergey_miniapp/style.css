@@ -67,3 +67,11 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 @media(max-width:375px){header:has(.draft-menu:not([hidden])){gap:6px}}
 .task-groups:has(> :nth-child(3)) .task-group{flex:1 0 auto;gap:4px;padding:4px;font-size:.88rem}
 @media(max-width:375px){.task-groups:has(> :nth-child(3)) .task-group{flex-direction:column;gap:2px}}
+
+.archive-option {padding:16px 18px}
+.archive-heading {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.archive-heading strong {line-height:1.35;overflow-wrap:anywhere}
+.archive-heading .action {width:auto;min-height:44px;padding:10px 12px;font-size:.92rem}
+.archive-option .status {margin:4px 0 0}
+.archive-option .hint {margin:10px 0 0}
+.archive-result {border-top:1px solid var(--line);margin:12px 0 0;padding-top:12px;font-size:.9rem}

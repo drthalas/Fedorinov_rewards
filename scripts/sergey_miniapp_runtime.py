@@ -26,7 +26,8 @@ def verify_bot(bot, config):
     if bot.call('getMe', {})['username'] != 'dev_rewards_bot':
         raise RuntimeError('Unexpected bot identity')
 
-from sergey_miniapp import ASSETS, build_id, make_server
+from sergey_miniapp import ASSETS, build_id, make_server, published_version
+from sergey_linear_archive import monitor
 
 PORT = 18747
 CLOUDFLARED = '/opt/homebrew/bin/cloudflared'
@@ -155,6 +156,8 @@ def main():
         analyst = CodexAnalyst(PRIVATE.parents[1], PRIVATE / 'mini-media', bot, redactor=safe_text)
         worker = threading.Thread(target=process_jobs, args=(PRIVATE / 'intake.sqlite3', (config['owner_id'],cfg['SERGEY_USER_ID']), analyst, Linear(cfg['LINEAR_API_KEY'],cfg['LABEL_IDS']), stopped),daemon=True)
         worker.start()
+        threading.Thread(target=monitor,args=(PRIVATE/'intake.sqlite3', Linear(cfg['LINEAR_API_KEY'],cfg['LABEL_IDS']),
+                                               published_version,stopped),daemon=True).start()
         threading.Thread(target=sync_sergey_menu,args=(bot,cfg['SERGEY_USER_ID'],stopped),daemon=True).start()
 
         def stop(signum, frame):
