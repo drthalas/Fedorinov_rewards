@@ -22,7 +22,7 @@ const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
 let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
-const titles = {bundle:'Следующий выпуск',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+const titles = {bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -389,7 +389,7 @@ function render() {
       ['Создать задачу', 'Расскажите голосом или текстом', '+', 'new', 'primary'],
       ['Завести баг', 'Сообщите, что работает неправильно', '!', 'bug', 'bug'],
       ['Мои задачи', 'Статусы и проверка', '≡', 'list', ''],
-      ['Следующий выпуск', 'Состав и проверка на стенде', '↗', 'bundle', ''],
+      ['Управление релизами', 'Состав и проверка на стенде', '↗', 'bundle', ''],
       ...(state.owner ? [['Управление разработкой', state.admission ? 'Приём задач Сергея открыт' : 'Приём задач Сергея на паузе', '⚙', 'manage', '']] : []),
     ]) {
       const button = el('button', undefined, 'home-action ' + variant);

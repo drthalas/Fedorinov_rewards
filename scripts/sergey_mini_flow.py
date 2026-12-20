@@ -189,7 +189,7 @@ def snapshot(s,user):
     group_state=bundle.inspect(s,user) if name in ('card','bundle','archive') else {}
     members={i['number']:i for i in group_state.get('items',[])}
     if name=='root':
-        actions=[('Следующий выпуск','bundle'),('Создать задачу','new'),('Завести баг','bug'),('Мои задачи','list')]
+        actions=[('Управление релизами','bundle'),('Создать задачу','new'),('Завести баг','bug'),('Мои задачи','list')]
         if owner:actions.append(('Управление разработкой','manage'))
         elif not opened:text=policy.PAUSED
     elif name=='bundle':
@@ -203,7 +203,7 @@ def snapshot(s,user):
             actions=[('Подтвердить перенос в архив','archive_confirm'),('Отмена','archive_cancel')]
         else:
             text='Состав изменился. Откройте его заново.'
-            actions=[('Следующий выпуск','bundle')]
+            actions=[('Управление релизами','bundle')]
     elif name=='manage' and owner:
         text=('Сергей может создавать новые задачи.' if opened else 'Приём новых задач Сергея приостановлен.')+' Уже отправленные задачи и ваши заявки продолжают обрабатываться.'
         actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
