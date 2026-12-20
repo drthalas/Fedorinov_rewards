@@ -51,7 +51,17 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 .task-group[aria-pressed=true]{color:var(--ink);background:var(--surface);box-shadow:0 1px 5px #0001}
 .group-count{font-size:.82rem;font-variant-numeric:tabular-nums;color:var(--muted)}
 .task-group[aria-pressed=true] .group-count{color:var(--accent)}
-.bundle-row{margin-top:16px}
-.bundle-row h2{font-size:1.12rem;overflow-wrap:anywhere}
+.bundle-row{padding:14px 18px 18px;margin-bottom:12px}
+.bundle-row .task-header{align-items:center;margin-bottom:8px}
+.bundle-row h2{margin:0;font-size:1.06rem;line-height:1.4;overflow-wrap:anywhere;letter-spacing:normal}
+.bundle-toggle{padding:10px 12px;min-height:44px;background:var(--soft);border:0;border-radius:12px;color:var(--accent);font-weight:600;font-size:.92rem}
+.bundle-toggle:after{content:"";display:inline-block;width:6px;height:6px;margin:0 2px 3px 10px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg)}
+.bundle-toggle[aria-expanded=true]:after{transform:rotate(225deg);margin-bottom:0}
+.bundle-included{display:inline-block;color:var(--accent);margin-right:4px}
+.bundle-included:before{content:" ";white-space:pre}
+.bundle-row .actions{margin:16px 0 0}
+.bundle-controls{margin:12px 0;color:var(--muted)}
+.bundle-controls summary{cursor:pointer;padding:14px 0}
+.bundle-controls .action{margin-bottom:10px}
 .task-groups:has(> :nth-child(3)) .task-group{flex:1 0 auto;gap:4px;padding:4px;font-size:.88rem}
 @media(max-width:375px){.task-groups:has(> :nth-child(3)) .task-group{flex-direction:column;gap:2px}}

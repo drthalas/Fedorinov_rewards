@@ -195,7 +195,11 @@ def snapshot(s,user):
     elif name=='bundle':
         text=group_state['text']
         out['bundle']=group_state
-        actions=group_state['commands']+[(i['title'],'archive:'+i['number']) for i in members.values()]
+        actions=list(group_state['commands'])
+        for item in members.values():
+            if not item['included']:
+                actions.append(('Принять в релиз','include:'+item['number']))
+            actions.append(('Добавить в архив','archive:'+item['number']))
     elif name=='archive':
         item=members.get(v[1])
         if item and group_state['version']==v[2]:
@@ -423,14 +427,15 @@ def mutate(s,user,p,*,release_reader):
                 st['view']=['archive',cmd.split(':')[1],bundle.inspect(s,user)['version']]
             elif cmd=='archive_cancel':
                 st['view']=st['stack'].pop()
-            elif cmd in ('freeze','unfreeze','review_bundle','archive_confirm','reconcile'):
+            elif cmd.startswith('include:') or cmd in ('freeze','unfreeze','review_bundle','archive_confirm','reconcile'):
                 if cmd=='reconcile':
                     op=bundle.read(s,'bundle_op')
                     require(policy.role(s,user)=='owner' and op.pop('blocked',None))
                     bundle.write(s,'bundle_op',op)
                 else:
                     try:
-                        if cmd=='archive_confirm':bundle.request(s,user,'archive',st['view'][1])
+                        if cmd.startswith('include:'):bundle.request(s,user,'include',cmd.split(':')[1])
+                        elif cmd=='archive_confirm':bundle.request(s,user,'archive',st['view'][1])
                         else:bundle.request(s,user,cmd)
                     except DeliveryBlocked:raise Invalid(409,'Состав изменился. Проверьте его заново.') from None
                 st.update(view=['bundle'],stack=[['root']])

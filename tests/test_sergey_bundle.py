@@ -87,6 +87,10 @@ class BundleTests(unittest.TestCase):
         bundle.finish(self.s,op,self.base,'https://example.invalid')
         self.assertIsNone(PreviewWorker.claim(self.worker))
         with self.assertRaises(flow.Invalid):self.send('publish')
+        with self.assertRaises(flow.Invalid):self.send('review_bundle')
+        for n in ('ALE-101','ALE-102'):
+            self.send('include:'+n)
+            bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'https://example.invalid')
         self.send('review_bundle')
         bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'https://example.invalid')
         self.assertEqual(bundle.read(self.s,'bundle_hold')['reviewed']['user'],22)
@@ -94,6 +98,51 @@ class BundleTests(unittest.TestCase):
         self.send('unfreeze')
         bundle.finish(self.s,bundle.read(self.s,'bundle_op'),self.base,'')
         self.assertFalse(bundle.reserved(self.s))
+
+    def test_decisions_are_per_item_and_cannot_release_a_subset(self):
+        state=self.send('bundle')
+        self.assertEqual([i['included'] for i in state['bundle']['items']],[False,False])
+        self.assertFalse(state['text'])
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-777')
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-101',11)
+        self.send('include:ALE-102')
+        payload=self.payload
+        op=bundle.read(self.s,'bundle_op')
+        self.assertEqual(op['number'],'ALE-102')
+        self.assertEqual(op['items'],op['original'])
+        bundle.finish(self.s,op,self.base,'https://example.invalid')
+        self.s.db.close()
+        self.s=Store(self.path)
+        state=flow.mutate(self.s,22,payload,release_reader=None)
+        self.assertEqual([i['included'] for i in state['bundle']['items']],[False,True])
+        self.assertFalse(self.s.meta('bundle_op'))
+        with self.assertRaises(flow.Invalid):self.send('include:ALE-102')
+        with self.assertRaises(flow.Invalid):self.send('review_bundle')
+        with self.assertRaises(DeliveryBlocked):bundle.request(self.s,22,'review_bundle')
+        self.send('archive:ALE-101')
+        self.send('archive_confirm')
+        base=dict(self.base,head='clean',current_head='clean',current_deployment='clean-dep',
+                  composition=['2.0.40','ALE-102'],bundle_revision=2,bundle_head='clean')
+        bundle.finish(self.s,bundle.read(self.s,'bundle_op'),base,'https://example.invalid')
+        self.assertFalse(bundle.inspect(self.s,22)['items'][0]['included'])
+        self.assertFalse(bundle.read(self.s,'bundle_hold').get('reviewed'))
+
+    def test_include_checks_actual_build_without_deployment(self):
+        self.send('bundle')
+        self.send('include:ALE-101')
+        with patch.object(bundle,'validate',side_effect=DeliveryBlocked('bundle_preview_changed')):
+            bundle.tick(self.worker)
+        self.assertFalse(bundle.reserved(self.s))
+        self.assertFalse(bundle.inspect(self.s,22)['items'][0]['included'])
+        self.send('include:ALE-101')
+        with patch.object(bundle,'validate') as validate, patch.object(bundle,'adapter') as adapter, \
+                patch.object(bundle,'replay',return_value=('tree',[])), patch.object(bundle,'git',return_value=b'tree'):
+            bundle.tick(self.worker)
+            validate.assert_called_once()
+            adapter.assert_not_called()
+        self.assertTrue(bundle.inspect(self.s,22)['items'][0]['included'])
+        self.assertFalse(bundle.read(self.s,'bundle_hold').get('reviewed'))
+        self.assertEqual(bundle.read(self.s,'owner_preview_base'),self.base)
 
     def test_other_role_queue_and_outdated_confirmation(self):
         self.assertFalse(self.send('bundle',11)['bundle']['items'])

@@ -404,24 +404,44 @@ function render() {
     screen.append(root);
   } else if (name === 'bundle') {
     const group=state.bundle;
-    const summary=el('section',undefined,'panel');
-    if(group.release)summary.append(el('div','После версии '+group.release,'eyebrow'));
-    if(group.items.length)summary.append(el('h2','Принято на стенде · '+group.items.length));
-    summary.append(el('div',state.text,'body-copy'));
-    screen.append(summary);
-    const controls=el('div',undefined,'actions');
-    for (const action of state.actions) {
-      if(!action.command.startsWith('archive:'))controls.append(actionButton(action.label,action.command,
-        ['unfreeze','bundle_stand'].includes(action.command)?'secondary':'primary'));
-    }
-    screen.append(controls);
+    if(state.text)screen.append(el('p',state.text,'body-copy'));
+    const actions=new Map(state.actions.map(entry=>[entry.command,entry.label]));
     for(const item of group.items){
       const row=el('section',undefined,'panel bundle-row');
       const header=el('div',undefined,'task-header');
-      header.append(el('span',item.number,'task-number'),el('span',item.tier,'tier'));
-      row.append(header,el('h2',item.title),actionButton('В архив','archive:'+item.number,'secondary'));
+      const label=el('div',item.number,'task-number');
+      if(item.included)label.append(el('span','✓ В составе','bundle-included'));
+      const toggle=el('button','Действия','bundle-toggle');
+      const options=el('div',undefined,'actions');
+      options.id='options-'+item.number;
+      options.hidden=true;
+      for(const command of ['include:'+item.number,'archive:'+item.number]){
+        if(actions.has(command))options.append(actionButton(actions.get(command),command,
+          command.startsWith('include:')?'primary':'secondary'));
+      }
+      toggle.setAttribute('aria-controls',options.id);
+      toggle.setAttribute('aria-expanded','false');
+      toggle.onclick=()=>{
+        const opening=options.hidden;
+        for(const other of screen.querySelectorAll('.bundle-toggle[aria-expanded=true]')){
+          other.setAttribute('aria-expanded','false');
+          document.getElementById(other.getAttribute('aria-controls')).hidden=true;
+        }
+        options.hidden=!opening;
+        toggle.setAttribute('aria-expanded',String(opening));
+      };
+      header.append(label,toggle);
+      row.append(header,el('h2',item.title),options);
       screen.append(row);
     }
+    const controls=el('details',undefined,'bundle-controls');
+    controls.append(el('summary','Стенд и очередь'));
+    for(const [command,label] of actions){
+      if(command.includes(':'))continue;
+      if(['review_bundle','reconcile'].includes(command))screen.append(actionButton(label,command));
+      else controls.append(actionButton(label,command,'secondary'));
+    }
+    if(controls.children.length>1)screen.append(controls);
   } else if (name === 'list') {
     screen.append(el('h1', 'Мои задачи'));
     const groups=el('div', undefined, 'task-groups');

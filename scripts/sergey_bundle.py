@@ -128,21 +128,18 @@ def inspect(s, user):
     if not permitted(s,user,items):
         result['text']='В составе есть изменения, для которых нужно решение Александра.'
         return result
-    result['items']=[{k:i[k] for k in ('number','title','tier')} for i in items]
+    decisions=hold.get('decisions',{})
+    result['items']=[dict(number=i['number'],title=i['title'],
+                          included=bool(hold.get('reviewed') or i['number'] in decisions)) for i in items]
     if hold:
-        result['text']='Состав зафиксирован для проверки. Новые задачи ждут в очереди. Выпуск отключён.'
         result['commands']=[('Открыть тестовый стенд','bundle_stand')]
-        if hold.get('reviewed'):
-            result['text']='Состав проверен. Выпуск отключён. Новые задачи ждут возврата к разработке.'
-        else:
+        if not hold.get('reviewed') and all(i['included'] for i in result['items']):
             result['commands'].append(('Подтвердить состав','review_bundle'))
         result['commands'].append(('Вернуться к разработке','unfreeze'))
         result['preview']=hold['preview']
     else:
-        result['text']='Войдут все принятые изменения. Пока вы проверяете состав, новые задачи будут ждать в очереди.'
         result['commands']=[('Зафиксировать для проверки','freeze')]
-    if s.meta('bundle_error'):
-        result['text']=s.meta('bundle_error')+' '+result['text']
+    result['text']=s.meta('bundle_error')
     return result
 
 
@@ -159,12 +156,18 @@ def request(s, user, kind, number=None):
         pins={'ALE-549':1}
         removed=['ALE-550','ALE-552']
     else:
-        check(base.get('production_head') and kind in ('freeze','archive','unfreeze','review_bundle'))
+        check(base.get('production_head') and kind in ('freeze','archive','include','unfreeze','review_bundle'))
         check(kind!='freeze' or not reserved(s))
         hold=read(s,'bundle_hold')
         check(kind not in ('unfreeze','review_bundle') or hold)
         check(not hold or hold['stamp']==fingerprint([base,original]))
-        check(kind!='review_bundle' or not hold.get('reviewed'))
+        if kind in ('include','review_bundle'):
+            check(not hold.get('reviewed'))
+            decisions=hold.get('decisions',{})
+            if kind=='include':
+                check(number in base['composition'][1:] and number not in decisions)
+            else:
+                check(set(decisions)==set(base['composition'][1:]))
         removed=[number] if kind=='archive' else []
         check(not removed or number in base['composition'][1:])
     chosen=parts(s,dict(base,pins=pins))
@@ -172,6 +175,8 @@ def request(s, user, kind, number=None):
     op=dict(id=uuid.uuid4().hex,serial=serial,kind=kind,user=user,base=base,original=original,
             pins={k:v for k,v in pins.items() if k not in removed},removed=removed,
             items=[i for i in chosen if i['number'] not in removed],at=time.time())
+    if kind in ('include','review_bundle'):
+        op.update(number=number,prior_hold=hold)
     s.set_meta('bundle_serial',str(serial))
     s.set_meta('bundle_error','')
     write(s,'bundle_op',op)
@@ -180,6 +185,8 @@ def request(s, user, kind, number=None):
 
 
 def guard(s,op):
+    if 'prior_hold' in op:
+        check(read(s,'bundle_hold')==op['prior_hold'])
     check(read(s,'bundle_op')==op and not busy(s) and read(s,'owner_preview_base')==op['base']
           and s.meta('owner_preview_only')=='1' and s.meta('mini_railway_only')=='1'
           and s.meta('paused')!='1' and s.meta('delivery_paused')!='1'
@@ -334,6 +341,10 @@ def finish(s,op,base,preview):
         write(s,'owner_preview_base',base)
         hold={} if op['kind']=='unfreeze' or not op['items'] else dict(
             stamp=fingerprint([base,op['items']]),preview=preview,operation=op['id'],at=time.time())
+        if op['kind'] in ('include','review_bundle'):
+            hold['decisions']=dict(op['prior_hold'].get('decisions',{}))
+        if op['kind']=='include':
+            hold['decisions'][op['number']]=dict(user=op['user'],at=time.time(),operation=op['id'],stamp=hold['stamp'])
         if op['kind']=='review_bundle':
             hold['reviewed']=dict(user=op['user'],at=time.time(),stamp=hold['stamp'])
         write(s,'bundle_hold',hold)
@@ -348,7 +359,7 @@ def run(worker,op):
     key='bundle:'+op['id']
     base=op['base'].copy()
     preview=worker.config['origin']+'/legacy?tab=about'
-    if op['kind'] in ('freeze','unfreeze','review_bundle'):
+    if op['kind'] in ('freeze','unfreeze','include','review_bundle'):
         validate(worker,op)
         tree,_=replay(worker,op['items'],base['production_head'])
         check(git('rev-parse',base['head']+'^{tree}').decode().strip()==tree)
