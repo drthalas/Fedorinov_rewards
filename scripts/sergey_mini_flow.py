@@ -116,7 +116,7 @@ def task_info(s,user):
         if stage=='review':label='Готово к проверке'
         if stage=='queued' and d.get('mini'):
             active=s.db.execute('SELECT identifier FROM preview_queue WHERE active=1 AND draft_id!=?',(d['id'],)).fetchone()
-            action=b.get('validation_error') or ('Стенд занят. Задача ожидает своей очереди.' if active else 'Сверяем задачу с Linear')
+            action='Проверка заявки приостановлена. Повторно отправлять её не нужно.' if b.get('validation_error') else ('Стенд занят. Задача ожидает своей очереди.' if active else 'Проверяем постановку перед началом работы.')
         bound=binding(s,user,d['id']) if d.get('mini') else None
         if stage in ('feedback','revision_sync') and d.get('mini'):
             pending=load(s,user)['drafts'].get(d['id'])
@@ -127,8 +127,8 @@ def task_info(s,user):
                     action=pending.get('error') or ('Ответьте аналитику.' if pending['phase']=='question' else 'Аналитик проверяет замечание.')
                 else:
                     err=s.db.execute("SELECT result FROM outbox WHERE kind='linear_revision' AND status='uncertain' AND json_extract(payload,'$.draft_id')=?",(d['id'],)).fetchone()
-                    action='Замечание сохранено. Сверяем запись Linear, повторно отправлять не нужно.' if err else 'Сверяем новую редакцию с Linear.'
-                    if err and 'mismatch' in (err[0] or ''):action='Обнаружено расхождение в Linear. Запуск остановлен до сверки постановки.'
+                    action='Замечание сохранено. Проверяем, что изменения записаны. Повторно отправлять не нужно.' if err else 'Проверяем изменения.'
+                    if err and 'mismatch' in (err[0] or ''):action='Описание изменилось. Работа приостановлена до сверки.'
         a=d.get('analysis') or {}
         tasks.append(dict(id=d['id'],number=number,kind=d.get('kind','task'),steps=a.get('steps',[]),
             actual=a.get('actual',''),expected=a.get('expected',''),stage=stage,label=label,next=action,
@@ -208,12 +208,12 @@ def snapshot(s,user):
             text=d['error']
             actions=[('Повторить','retry'),('Добавить детали','details')]
         elif phase in ('transcribing','analyzing','creating'):
-            text={'transcribing':'Расшифровываю голос…','analyzing':'Анализирую описание…','creating':'Создаю задачу в Linear…'}[phase]
-            if bug and phase=='creating':text='Регистрирую баг в Linear…'
+            text={'transcribing':'Расшифровываю голос…','analyzing':'Анализирую описание…','creating':'Создаю задачу…'}[phase]
+            if bug and phase=='creating':text='Регистрирую баг…'
             if bug and phase=='analyzing':text='Проверяю описание ошибки…'
             if d.get('feedback_submit') and phase=='analyzing':text='Анализирую замечание…'
             if phase=='creating' and s.db.execute("SELECT 1 FROM outbox WHERE key=? AND status='uncertain'",('linear:'+d['id'],)).fetchone():
-                text='Linear не подтвердил создание. Сверяем запись по сохранённому ID.'
+                text='Проверяем, создана ли заявка. Повторно отправлять не нужно.'
         if phase not in ('empty','question') and name=='draft':key=None
 
     elif name=='created' and t:

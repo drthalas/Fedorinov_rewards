@@ -22,7 +22,7 @@ const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
 let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
-const titles = {manage:'Управление разработкой',root:'Задачи',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+const titles = {manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -64,9 +64,13 @@ async function request(path, data) {
 }
 function showRelease() {
   const name = state?.view[0];
-  releaseIndicator.hidden = name !== 'root' && !(name === 'draft' && state.phase === 'ready');
+  const confirming = name === 'draft' && state.phase === 'ready';
+  releaseIndicator.hidden = name !== 'root' && !confirming;
+  // Keep the version visible before confirming a draft, below the menu on the home screen.
+  if (confirming) screen.before(releaseIndicator);
+  else if (name === 'root') screen.after(releaseIndicator);
   if (releaseStatus === 'checking') releaseIndicator.textContent = 'Проверяем текущий релиз…';
-  else if (releaseStatus === 'confirmed') releaseIndicator.textContent = 'Текущий релиз · ' + releaseVersion;
+  else if (releaseStatus === 'confirmed') releaseIndicator.textContent = 'Текущий релиз продукта · ' + releaseVersion;
   else releaseIndicator.textContent = releaseVersion
     ? 'Последняя проверенная версия · ' + releaseVersion + '. Сейчас проверка недоступна.'
     : 'Не удалось проверить текущий релиз.';
@@ -204,7 +208,7 @@ function actionButton(label, command, variant = 'primary') {
   return button;
 }
 function status(task) {
-  const label = task.label.replace(/^[^А-ЯA-Z]+/u, '');
+  const label = task.label.replace(/^[^А-ЯA-Z]+/u, '').replace(/ (?:в|по) Linear/g,'');
   return el('span', label, 'status ' + task.stage);
 }
 function field(parent, label, value) {
@@ -223,13 +227,19 @@ function bugDetails(panel, report) {
   field(panel, 'Ожидается', report.expected);
   field(panel, 'Что исправить', report.change);
 }
+// Format historical descriptions for display only. Preserve the signed task and its links.
+function cardCopy(value) {
+  return value.split('\n').filter(line => !/^(?:Базовый HEAD:|Общая очередь выключена, release=|Разрешены реализация и закрытый Railway preview)/i.test(line))
+    .join('\n').replace(/на стенде Railway|на Railway/gi,'на тестовом стенде')
+    .replace(/Railway/gi,'тестовый стенд');
+}
 function taskPanel(task) {
 
   const panel = el('section', undefined, 'panel');
   const head = el('div', undefined, 'task-header');
   head.append(el('span', task.kind==='bug' ? 'Баг · '+task.number : task.number, 'task-number'), el('span', task.tier, 'tier'));
   panel.append(head, el('h1', task.title), status(task));
-  if (task.tier_reason) field(panel,'Сложность',task.tier_reason);
+  if (task.tier_reason) field(panel,'Сложность',cardCopy(task.tier_reason));
   if (task.base_release) field(panel, 'Релиз при создании', task.base_release);
   if (['review','accepted'].includes(task.stage) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
@@ -237,32 +247,24 @@ function taskPanel(task) {
       entry.label, entry.command, entry.command === 'accept' ? 'primary' : 'secondary',
     )));
     panel.append(actions);
-  } else field(panel, 'Следующее действие', task.next);
-  if (['review','accepted'].includes(task.stage)) field(panel, 'Версия для проверки', 'Ревизия ' + task.revision);
-  if (task.contract_revision) field(panel,'Редакция постановки',String(task.contract_revision));
-  if (task.history?.length) field(panel,'Принято ранее',task.history.map(n=>'r'+n).join(', '));
+  } else if (task.stage !== 'accepted') field(panel, 'Следующее действие', task.next);
   if (task.version) field(panel, 'Версия', task.version);
-  if (task.feedback.length) field(panel, 'Последнее замечание', task.feedback.at(-1));
+  if (task.feedback.length) field(panel, 'Последнее замечание', cardCopy(task.feedback.at(-1)));
   if (task.problem) field(panel, 'Проблема после релиза', task.problem);
-  if(task.kind==='bug')bugDetails(panel,task);
+  if(task.kind==='bug')bugDetails(panel,{...task,change:cardCopy(task.change)});
   else {
     field(panel, 'Где меняется', task.path);
-    field(panel, 'Что меняется', task.change);
+    field(panel, 'Что меняется', cardCopy(task.change));
   }
-  field(panel, 'Как проверить', task.check);
-  if (task.details.length) field(panel, task.feedback.length ? 'На приложенном снимке' : 'Дополнительные детали', task.details.join('\n'));
-  if (task.frozen) field(panel,'Сохранить',task.frozen);
-  if (task.head) field(panel,'Сборка',task.head);
-  if (task.linear) field(panel,'Linear',task.linear);
-  const link=el('a', 'Открыть в Linear · '+task.number,'action secondary');
-  link.href=task.url; link.target='_blank'; link.rel='noopener noreferrer'; panel.append(link);
+  field(panel, 'Как проверить', cardCopy(task.check));
+  if (task.details.length) field(panel, task.feedback.length ? 'На приложенном снимке' : 'Дополнительные детали', cardCopy(task.details.join('\n')));
+  if (task.frozen) field(panel,'Сохранить',cardCopy(task.frozen));
   if (state.locked) {
     for (const label of state.locked) {
-      const locked=el('button',label,'action secondary');
+      const locked=el('button',label,'action secondary locked-action');
       locked.setAttribute('aria-disabled','true');locked.disabled=true;
       panel.append(locked);
     }
-    panel.append(el('p','Выпуск отключён. Приёмка относится только к стенду.','hint'));
   }
   return panel;
 }
@@ -362,6 +364,7 @@ function showState(next) {
 }
 function render() {
   const name = state.view[0];
+  document.querySelector('#app').classList.toggle('at-home',name==='root');
   const selection = document.querySelector('textarea');
   const focus = selection === document.activeElement && selection?.dataset.key === state.input_key;
   const caret = selection?.selectionStart;

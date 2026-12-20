@@ -30,7 +30,7 @@ SCHEMA='''CREATE TABLE IF NOT EXISTS preview_queue(
  stage TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 0,owner TEXT,fence INTEGER NOT NULL DEFAULT 0,
  lease_until REAL NOT NULL DEFAULT 0,body TEXT NOT NULL,updated REAL NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_owner_preview ON preview_queue(active) WHERE active=1;'''
-STAGES={'queued':'В очереди','planning':'Подготовка реализации','implementing':'В работе','deploying':'Развёртывание Railway','verifying':'Проверка Railway','review':'Проверка на стенде','feedback':'Нужны исправления','revision_sync':'Сохранение новой постановки','accept_requested':'Фиксация приёмки','accepted':'Принято на Railway','needs_owner':'Требует решения Owner','blocked':'Остановлено','cancelled':'Отменено'}
+STAGES={'queued':'В очереди','planning':'Подготовка реализации','implementing':'В работе','deploying':'Обновляем тестовый стенд','verifying':'Проверяем на тестовом стенде','review':'Готово к проверке','feedback':'Нужны исправления','revision_sync':'Сохранение новой постановки','accept_requested':'Сохраняем приёмку','accepted':'Принято на тестовом стенде','needs_owner':'Нужно решение Александра','blocked':'Остановлено','cancelled':'Отменено'}
 TERMINAL={'accepted','cancelled'}
 
 
@@ -59,10 +59,24 @@ def job_id(r):return f"owner-preview:{r['draft_id']}:r{r['revision']}"
 
 
 def accepted_message(r,body):
-    if body.get('railway_only_acceptance'):
-        return (r['identifier']+' · Принято на Railway. Ваше нажатие сохранено. '
-                'Повторять его не нужно. Стенд остаётся доступен, выпуск отключён.')
-    return r['identifier']+' · Принято на Railway. Следующая задача может занять общий стенд. Релизные стадии выключены.'
+    return r['identifier']+' · '+STAGES['accepted']+'.'
+
+
+def ready_message(r):
+    return (r['identifier']+' · Готово к проверке на тестовом стенде.\n'
+            'Откройте «Мои задачи», выберите заявку и нажмите «Посмотреть результат».')
+
+
+def stop_reason(code):
+    if code in ('actual_diff_requires_owner_decision','protected_or_invalid_product_path','protected_or_network_change_requires_owner'):
+        return 'Александру нужно проверить границы изменения.'
+    if code=='accepted_preview_no_longer_deployed':
+        return 'На тестовом стенде уже другая версия. Нужна повторная проверка.'
+    if code and code.startswith(('preview_linear','mini_')):
+        return 'Не удалось сверить постановку. Повторно отправлять заявку не нужно.'
+    if code and ('railway' in code or 'deployment' in code or 'preview_identity' in code):
+        return 'Не удалось подтвердить обновление тестового стенда. Заявка сохранена.'
+    return 'Нужна дополнительная проверка. Заявка сохранена.'
 
 
 def enqueue_created(s,d,payload,result):
@@ -85,16 +99,16 @@ def card(s,d):
         candidates=json.loads(s.meta('owner_preview_adoptions','{}'))
         if d['id'] in candidates:return 'Ожидает выбора Owner','Включите ранее подтверждённую задачу в текущий preview-пилот.',False,{},[[{'text':'Включить в Owner-пилот','callback_data':'p:adopt:'+d['id']}]],''
         return None
-    b=json.loads(r['body']);title=STAGES[r['stage']];action='Дождитесь сервиса.'
+    b=json.loads(r['body']);title=STAGES[r['stage']];action='Мы сообщим, когда результат будет готов.'
     cached=s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],d['user_id'])).fetchone()
     cancelled=cached and json.loads(cached[0])['state']['type']=='canceled'
-    if cancelled:return 'Отменено в Linear','Сервис сверяет остановку; новых действий не требуется.',True,{'railway':b.get('preview_url')},[],''
+    if cancelled:return 'Отменено','Сервис сверяет остановку; новых действий не требуется.',True,{'railway':b.get('preview_url')},[],''
     if r['stage']=='queued':action='Ждёт завершения проверки текущего общего стенда.'
-    elif r['stage']=='review':action='Откройте Railway и примите сборку либо пришлите замечания.'
+    elif r['stage']=='review':action='Посмотрите результат на тестовом стенде и примите его или отправьте замечания.'
     elif r['stage']=='feedback':action='Добавьте замечания и явно закончите описание; затем подтвердите новую постановку.'
-    elif r['stage']=='accepted':action='Preview принят. Candidate/Windows/production отключены.'
+    elif r['stage']=='accepted':action='Результат принят на тестовом стенде.'
     elif r['stage']=='needs_owner':action='Требуется проверка защищённых изменений или границ задачи. Автоматический запуск остановлен.'
-    elif r['stage']=='blocked':title+=': '+b.get('blocker','нужна сверка');action='Требуется сверка Owner; подтверждённые действия не повторяются.'
+    elif r['stage']=='blocked':action=stop_reason(b.get('blocker'))
     links={'railway':b.get('preview_url')};actions=[]
     token=b.get('review_token')
     if r['stage']=='review' and token:
@@ -103,7 +117,6 @@ def card(s,d):
     elif r['stage']=='needs_owner':actions=[[{'text':'Решение Owner','callback_data':'p:decision:'+r['draft_id']}]]
     elif r['stage']=='blocked':actions=[[{'text':'Повторить сверку','callback_data':'p:reconcile:'+r['draft_id']}]]
     extra=''
-    if b.get('deployed_head'):extra=f"\nПодтверждённый стенд r{b.get('verified_revision',r['revision'])} HEAD {b['deployed_head']}\nСостав: "+', '.join(b.get('composition',[]))
     return title,action,r['stage'] in TERMINAL,links,actions,extra
 
 
@@ -184,7 +197,7 @@ def handle_feedback(intake,update,message,callback,user,text):
     elif action=='accept':
         b['acceptance_request']={'update_id':update['update_id'],'head':b['deployed_head'],'deployment_id':b['deployment_id'],'preview_revision':r['revision'],'at':time.time()}
         s.db.execute("UPDATE preview_queue SET stage='accept_requested',body=?,updated=? WHERE draft_id=? AND stage='review'",(json.dumps(b),time.time(),r['draft_id']))
-        render(s,user,'Проверяю exact сборку и фиксирую приёмку Railway. Это не разрешает выпуск.')
+        render(s,user,'Проверяю результат и сохраняю приёмку на тестовом стенде.')
     return True
 
 
@@ -356,7 +369,7 @@ class PreviewWorker:
             if not self.update(r,'accepted',body,active=0):return
             base.update(head=req['head'],composition=body['composition'])
             self.intake.set_meta('owner_preview_base',json.dumps(base))
-            self.intake.set_meta('owner_preview_status','Принято на Railway. Выпуск отключён.')
+            self.intake.set_meta('owner_preview_status','Принято на тестовом стенде.')
             self.intake.event('mini_railway_accepted',key)
             self.intake.enqueue('preview-accepted:'+key,'telegram',{'chat_id':r['user_id'],'text':accepted_message(r,body)})
 
@@ -430,14 +443,14 @@ class PreviewWorker:
                 body.update(a.verify(job));body['verified_revision']=r['revision'];body['preview_url']=self.config['origin']+body.get('preview_path','/legacy?tab=about');body['review_token']=uuid.uuid4().hex
                 base=json.loads(self.intake.meta('owner_preview_base'));base.update(current_deployment=body['deployment_id'],current_head=body['deployed_head']);self.intake.set_meta('owner_preview_base',json.dumps(base))
                 self.sync(r,'review');self.update(r,'review',body)
-                self.intake.enqueue('preview-ready:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'] if r['user_id']==self.config['owner_id'] else [r['identifier']])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'})
+                self.intake.enqueue('preview-ready:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':ready_message(r)})
             elif stage=='accept_requested':
                 request=body['acceptance_request'];current=a.status();status,raw=a.http('/preview/identity')
                 if status!=200 or json.loads(raw).get('source_head')!=request['head'] or current['latestDeployment']['id']!=request['deployment_id']:raise DeliveryBlocked('accepted_preview_no_longer_deployed')
                 self.comment(r,'accepted','Принято на Railway Owner через Telegram. Preview r'+str(r['revision'])+'; HEAD '+request['head']+'.\nЭто не production и не разрешение candidate/updater/release.')
                 self.sync(r,'accepted');base=json.loads(self.intake.meta('owner_preview_base'));base.update(head=request['head'],composition=body['composition']);self.intake.set_meta('owner_preview_base',json.dumps(base))
                 body['accepted_at']=time.time();self.update(r,'accepted',body,active=0)
-                self.intake.enqueue('preview-accepted:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':r['identifier']+' · Принято на Railway. Следующая задача может занять общий стенд. Релизные стадии выключены.'})
+                self.intake.enqueue('preview-accepted:'+job_id(r),'telegram',{'chat_id':r['user_id'],'text':accepted_message(r,body)})
         except ApiError:
             self.retry_after=time.time()+10
             self.intake.set_meta('owner_preview_status','Linear временно недоступен; тот же checkpoint сохранён')
@@ -446,7 +459,7 @@ class PreviewWorker:
             if code=='paused':return
             body['blocker']=code;body['blocked_stage']=stage;need_owner=code in {'actual_diff_requires_owner_decision','protected_or_invalid_product_path','protected_or_network_change_requires_owner'}
             if not self.update(r,'needs_owner' if need_owner else 'blocked',body,active=0 if need_owner and not body.get('deployed_head') else r['active']):return
-            self.intake.enqueue('preview-blocker:'+job_id(r)+':'+code,'telegram',{'chat_id':r['user_id'],'text':r['identifier']+' · '+('Требует решения Owner: ' if need_owner else 'Остановлено: ')+code+'. Подтверждённые стадии сохранены; детали и действия в «Мои задачи».'})
+            self.intake.enqueue('preview-blocker:'+job_id(r)+':'+code,'telegram',{'chat_id':r['user_id'],'text':r['identifier']+' · '+stop_reason(code)})
     def reconcile_notifications(self):
         # Restore the report after a crash between checkpoint commit and outbox insert.
         # INSERT OR IGNORE preserves known sends and uncertain outcomes.
@@ -454,13 +467,13 @@ class PreviewWorker:
             r=dict(saved);body=json.loads(r['body']);stage=r['stage'];key=None;text=None
             if r['user_id']!=self.config['owner_id'] and not (self.intake.meta('mini_railway_only')=='1' and confirmed_mini(self.intake,r)):continue
             if stage=='planning':
-                key='preview-start:'+job_id(r);text=r['identifier']+' · Начинаю реализацию и focused-проверки. Затем Railway; candidate/Windows/main/production выключены.'
+                key='preview-start:'+job_id(r);text=r['identifier']+' · Начинаю работу. Сообщу, когда результат можно будет проверить на тестовом стенде.'
             elif stage=='review':
-                key='preview-ready:'+job_id(r);text=r['identifier']+f" · Railway r{r['revision']} готов к проверке.\n{body['preview_url']}\nHEAD {body['deployed_head']}\nСостав: "+', '.join(body['composition'] if r['user_id']==self.config['owner_id'] else [r['identifier']])+'\nОткройте «Меню» → «Мои задачи» → карточку: «Принять результат» / «Есть замечания». Candidate/Windows/main/production отключены.'
+                key='preview-ready:'+job_id(r);text=ready_message(r)
             elif stage=='accepted':
                 key='preview-accepted:'+job_id(r);text=accepted_message(r,body)
             elif stage in {'blocked','needs_owner'} and body.get('blocker'):
-                code=body['blocker'];key='preview-blocker:'+job_id(r)+':'+code;text=r['identifier']+' · '+('Требует решения Owner: ' if stage=='needs_owner' else 'Остановлено: ')+code+'. Подтверждённые стадии сохранены; детали и действия в «Мои задачи».'
+                code=body['blocker'];key='preview-blocker:'+job_id(r)+':'+code;text=r['identifier']+' · '+stop_reason(code)
             if key:self.intake.enqueue(key,'telegram',{'chat_id':r['user_id'],'text':text})
     def run(self):
         thread=threading.Thread(target=self.heartbeat,daemon=True);thread.start()
