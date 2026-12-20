@@ -171,7 +171,7 @@ def task_info(s,user):
             feedback=d.get('feedback',[]),details=a.get('image_observations',[]),
             contract_revision=r['contract_revision'] if r else None, history=[h['revision'] for h in b.get('history',[]) if h.get('accepted_at')],
             head=b.get('deployed_head') if stage in ('accepted','review') else None,url=d['issue_url'],linear=(remote or {}).get('state',{}).get('name'),
-            preview=b.get('preview_url') if stage=='review' else None,token=bound['token'] if bound else None))
+            preview=b.get('preview_url') if stage in ('review','accepted') else None,token=bound['token'] if bound else None))
     return tasks
 
 
@@ -406,7 +406,11 @@ def snapshot(s,user):
         elif t['stage']=='feedback' and st['drafts'].get(t['id'],{}).get('feedback_submit'):
             actions=[('Продолжить замечание','resume_feedback')]
         elif t['stage'] in LATE_ACTIONS:
-            if t['stage']=='accepted' and t['token']:actions=[('Есть замечания','changes')]
+            if t['stage']=='accepted':
+                # The shared stand remains viewable after later deployments.
+                # Only feedback requires a token for the exact current build.
+                if t['preview']:actions.append(('Посмотреть на стенде','stand'))
+                if t['token']:actions.append(('Есть замечания','changes'))
             if t['stage']=='accepted' and t['number'] in members and not group_state.get('pending'):
                 actions.append(('В архив','archive:'+t['number']))
             elif t['stage'] not in ('accepted','published'):out['locked']=LATE_ACTIONS[t['stage']]

@@ -188,6 +188,23 @@ class MiniTests(unittest.TestCase):
         self.restart()
         self.assertEqual(flow.row(self.s,self.key)['stage'],'revision_sync')
 
+    def test_accepted_task_keeps_stand_link_after_next_deployment(self):
+        self.accepted()
+        url='https://preview.invalid/legacy?tab=about'
+        self.s.db.execute("UPDATE preview_queue SET body=json_set(body,'$.preview_url',?)",(url,))
+        def commands():
+            return [a['command'] for a in flow.snapshot(self.s,22)['actions']]
+        self.assertEqual(commands(),['stand','changes'])
+        self.s.set_meta('owner_preview_base',json.dumps(dict(current_head='two',head='two',
+                        current_deployment='dep2',composition=['2.0.41','ALE-549','ALE-550'])))
+        self.restart()
+        self.assertEqual(commands(),['stand'])
+        self.assertEqual(flow.snapshot(self.s,22)['task']['preview'],url)
+        with self.assertRaises(flow.Invalid):self.send('accept')
+        with self.assertRaises(flow.Invalid):self.send('changes')
+        self.s.set_meta('released:'+self.key,'2.0.42')
+        self.assertNotIn('stand',commands())
+
     def test_return_cancel_and_wrong_binding(self):
         self.accepted()
         before=flow.row(self.s,self.key)
