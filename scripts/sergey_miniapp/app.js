@@ -644,6 +644,8 @@ function render() {
     } else if (name === 'created') {
       panel.append(el('p', state.task.number, 'eyebrow'), el('h1', state.task.kind==='bug' ? 'Баг зарегистрирован' : 'Задача создана'),
                    el('p', state.task.title), status(state.task));
+      if(['blocked','needs_owner'].includes(state.task.stage) && state.task.next)
+        field(panel,'Причина остановки',state.task.next);
     } else if(name==='manage'){
       panel.append(el('h1',state.admission?'Приём открыт':'Приём на паузе'),el('p',state.text,'muted'));
     } else panel.append(el('div', state.text, 'body-copy'));

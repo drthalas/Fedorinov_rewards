@@ -238,6 +238,33 @@ class QueueTests(unittest.TestCase):
         files,_,tier=proposed_files(work,[{'path':'backend/app/static/view.js','old':'old();','new':'render();'}]);self.assertEqual(tier,'T2')
         with self.assertRaises(DeliveryBlocked):proposed_files(work,[{'path':'backend/app/static/view.js','old':'old();','new':'UPDATE person SET fio=1'}])
 
+    def test_enrichment_copy_follows_menu_and_disallows_write_flows(self):
+        from scripts.sergey_preview_executor import resolve_plan,template_route
+        from scripts.sergey_preview_checks import BIO_TEMPLATE,BIO_PAGE,validate_route,read_only_page
+        from scripts.sergey_preview import stop_reason
+        work=self.root/'source'
+        template=work/BIO_TEMPLATE
+        template.parent.mkdir(parents=True)
+        old=' До подтверждения данные не записываются.'
+        html='<div data-import-preview><p>Загрузите файл.'+old+'</p></div><section id="bio-manual-dialog">'
+        template.write_text(html.replace(old,''))
+        plan=dict(browser_path='/data-maintenance/enrichment',browser_actions=[],tier='T1',
+                  expect_text='Загрузите файл.',absent_text=old.strip(),edits=[dict(path=BIO_TEMPLATE,old=old,new='')])
+        dest=self.root/'plan.json'
+        dest.write_text(json.dumps(plan))
+        fixed=resolve_plan(work,dest,plan,{BIO_TEMPLATE:html})
+        self.assertEqual(fixed['browser_path'],BIO_PAGE)
+        self.assertTrue(read_only_page(fixed))
+        validate_route(fixed)
+        self.assertEqual(resolve_plan(work,dest,fixed),fixed)
+        self.assertEqual(json.loads(dest.with_suffix('.original.json').read_text()),plan)
+        self.assertIsNone(template_route(work,plan,{BIO_TEMPLATE:old+'<div data-import-preview>другой текст'}))
+        for unsafe in (plan,dict(fixed,tier='T2'),dict(fixed,browser_actions=[dict(action='click')]),
+                       dict(fixed,edits=[]),dict(fixed,browser_path=BIO_PAGE+'/preview'),
+                       dict(fixed,browser_path=BIO_PAGE+'?action=apply'),dict(fixed,browser_path='/updates/apply')):
+            with self.assertRaisesRegex(RuntimeError,'unsafe_browser_route'):validate_route(unsafe)
+        self.assertIn('до открытия страницы',stop_reason('unsafe_browser_route'))
+
     def test_only_read_probes_retry_transient_failure(self):
         from unittest.mock import patch
         from urllib.error import URLError

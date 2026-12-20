@@ -68,6 +68,8 @@ def ready_message(r):
 
 
 def stop_reason(code):
+    if code=='unsafe_browser_route':return 'Проверка остановлена до открытия страницы. Для этого раздела нужен безопасный сценарий проверки.'
+    if code=='preview_menu_mismatch':return 'Ссылка из меню ведёт на другую страницу. Нужно сверить адрес проверки.'
     if code=='preview_probe_unavailable':return 'Стенд не отвечает на проверку версии или доступа. Повторная выкладка не требуется.'
     if code=='preview_verification_failed':return 'Не удалось завершить сверку сборки на стенде. Проверим уже загруженную версию.'
     if code=='preview_page_missing':return 'Страница для проверки не найдена (404). Нужно сверить адрес с меню программы.'

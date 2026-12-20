@@ -12,6 +12,25 @@ import time
 import urllib.request
 
 
+BIO_PAGE='/data-maintenance/enrichment/biographies'
+BIO_TEMPLATE='backend/app/templates/biography_enrichment.html'
+
+
+def read_only_page(plan):
+    """Only allow this maintenance screen as a passive text check on TEMP."""
+    return (plan.get('browser_path')==BIO_PAGE and plan.get('tier')=='T1'
+            and plan.get('browser_actions')==[] and bool(plan.get('expect_text','').strip())
+            and {e['path'] for e in plan.get('edits',[])}=={BIO_TEMPLATE})
+
+
+def validate_route(plan):
+    route=plan['browser_path']
+    if read_only_page(plan):return
+    if (not route.startswith('/') or route.startswith('//') or '\\' in route
+            or any(x in route.lower() for x in ('updat','enrichment','import','delete','recovery'))):
+        raise RuntimeError('unsafe_browser_route')
+
+
 def main():
     p=argparse.ArgumentParser();p.add_argument('--tier',default='T2');p.add_argument('--worktree',type=Path,required=True);p.add_argument('--plan',type=Path,required=True);p.add_argument('--node-module',required=True);p.add_argument('--dependency-dir',default='');a=p.parse_args();plan=json.loads(a.plan.read_text());work=a.worktree.resolve()
     if a.dependency_dir:sys.path.insert(0,a.dependency_dir)
@@ -23,8 +42,9 @@ def main():
         if a.tier in ('T3','T4'):
             subprocess.run([sys.executable,'-m','unittest','discover','-s','tests','-q'],cwd=work,env=env,check=True,timeout=900)
         if not plan['browser_path']:return
-        route=plan['browser_path']
-        if not route.startswith('/') or route.startswith('//') or any(x in route.lower() for x in ['updat','enrichment','import','delete','recovery']):raise RuntimeError('unsafe_browser_route')
+        validate_route(plan)
+        passive=read_only_page(plan)
+        if passive:env.update(WRITE_MODE='false',READ_ONLY='true')
         with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
         startup=root/'server.py'
         startup.write_text('''import os,sys,sqlite3,base64
@@ -53,11 +73,27 @@ uvicorn.run('backend.app.main:app',host='127.0.0.1',port=int(sys.argv[2]),log_le
             else:raise RuntimeError('temp_runtime_timeout')
             node=root/'browser.cjs';node.write_text('''const fs=require('fs'); const {chromium}=require(process.argv[2]);
 (async()=>{const plan=JSON.parse(fs.readFileSync(process.argv[3]));const origin=process.argv[4];const browser=await chromium.launch({channel:'chrome',headless:true});
-try {const context=await browser.newContext();await context.route('**/*',r=>new URL(r.request().url()).origin===origin?r.continue():r.abort());const page=await context.newPage();
+try {
+const passive=process.argv[6]==='read-only';
+const context=await browser.newContext({serviceWorkers:'block'});
+await context.route('**/*',r=>{
+ const request=r.request(),url=new URL(request.url());
+ if(url.origin!==origin)return r.abort();
+ if(passive && (request.method()!=='GET'||(!['/data-maintenance',plan.browser_path].includes(url.pathname)&&!url.pathname.startsWith('/static/'))))return r.abort();
+ return r.continue();
+});
+const page=await context.newPage();
 function checkResponse(response){
  if(!response||!response.ok())throw Error(response?.status()===404?'preview_page_missing':'preview_page_failed');
 }
-checkResponse(await page.goto(origin+plan.browser_path));
+if(passive){
+ checkResponse(await page.goto(origin+'/data-maintenance?menu=1'));
+ const link=page.getByRole('link',{name:'Наполнение данных',exact:true});
+ if(await link.getAttribute('href')!==plan.browser_path)throw Error('preview_menu_mismatch');
+ const [response]=await Promise.all([page.waitForNavigation(),link.click()]);
+ checkResponse(response);
+ if(new URL(page.url()).pathname!==plan.browser_path)throw Error('preview_menu_mismatch');
+}else checkResponse(await page.goto(origin+plan.browser_path));
 for(const step of plan.browser_actions){if(!['link','button','textbox','searchbox'].includes(step.role))throw Error('Invalid role');const target=page.getByRole(step.role,{name:step.name,exact:true});
 if(step.action==='fill'){await target.fill(step.value);}else if(step.action==='click'){const href=await target.getAttribute('href');if(href&&new URL(href,origin).origin!==origin)throw Error('External navigation forbidden');await target.click();}else throw Error('Invalid action');}
 async function verify(){
@@ -68,17 +104,18 @@ async function verify(){
                     : page.getByText(plan.expect_text,{exact:false});
   await target.filter({visible:true}).first().waitFor({state:'visible',timeout:10000});
  }
- if(plan.absent_text && await page.getByText(plan.absent_text,{exact:true}).count())throw Error('Removed element still present');
+ if(plan.absent_text && await page.getByText(plan.absent_text,{exact:!passive}).count())throw Error('Removed element still present');
  if(process.argv[5]==='ALE-551' && await page.locator('dt').filter({hasText:/^commit$/i}).count())throw Error('Commit still present');
 }
 await verify();
 if(!plan.browser_actions.length){checkResponse(await page.reload());await verify();}
 console.log('Focused TEMP browser PASS');}
 finally {await browser.close();}})().catch(e=>{
- console.error(['preview_page_missing','preview_page_failed'].includes(e.message)?e.message:'preview_browser_failed');
+ console.error(['preview_page_missing','preview_page_failed','preview_menu_mismatch'].includes(e.message)?e.message:'preview_browser_failed');
  process.exitCode=1;
 });''')
-            subprocess.run(['node',str(node),a.node_module,str(a.plan),f'http://127.0.0.1:{port}',work.parent.name],cwd=work,env=env,check=True,timeout=70)
+            subprocess.run(['node',str(node),a.node_module,str(a.plan),f'http://127.0.0.1:{port}',work.parent.name,
+                            'read-only' if passive else 'normal'],cwd=work,env=env,check=True,timeout=70)
         finally:
             server.terminate()
             try:server.wait(timeout=5)

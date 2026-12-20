@@ -20,11 +20,13 @@ try:
     from .sergey_delivery import DeliveryBlocked,ROOT
     from .sergey_intake import safe_text
     from .sergey_policy import TIER_GUIDE
+    from .sergey_preview_checks import BIO_PAGE,BIO_TEMPLATE,read_only_page
 except ImportError:
     from sergey_delivery_railway import PreviewAdapter,FINGERPRINT,media_check_mode
     from sergey_delivery import DeliveryBlocked,ROOT
     from sergey_intake import safe_text
     from sergey_policy import TIER_GUIDE
+    from sergey_preview_checks import BIO_PAGE,BIO_TEMPLATE,read_only_page
 
 DENY_PATH=re.compile(r'(^|/)(?:config|db|version|auth|security|updater|recovery|runtime|migration|signing|enrichment|delete|backup)|AGENTS|CODEX_START|LINEAR_PROCESS|RELEASES|CHANGELOG|WINDOWS|RECOVERY|UPDATE_SYSTEM|\.github|sergey_',re.I)
 DANGER=re.compile(r'UPDATE\s+\w+\s+SET|DELETE\s+FROM|INSERT\s+INTO|DROP\s+TABLE|ALTER\s+TABLE|sqlite3|\.unlink\s*\(|rmtree\s*\(|os\.remove|\b(password|secret|signing|csrf|auth|token|subprocess)\b|\b(eval|exec)\s*\(|https?://|WebSocket|XMLHttpRequest|sendBeacon|\bfetch\s*\(',re.I)
@@ -95,13 +97,22 @@ def proposed_files(work,edits,base_texts=None):
     return result,diff,diff_tier(before,result)
 
 
-def template_route(work,plan):
+def template_route(work,plan,originals=None):
     """Resolve unambiguous static GET pages from the checked-out product, without importing it."""
     paths={e['path'] for e in plan.get('edits',[])}
     if len(paths)!=1 or plan.get('browser_actions'):return None
     path=Path(next(iter(paths)))
     if path.parent!=Path('backend/app/templates') or path.suffix!='.html':return None
     route=plan.get('browser_path','')
+    if (str(path)==BIO_TEMPLATE and route in ('/data-maintenance/enrichment','/biography-enrichment',
+            '/biography_enrichment','/data-maintenance',BIO_PAGE) and read_only_page(dict(plan,browser_path=BIO_PAGE))):
+        # A shared template renders three screens. Only the biographies view
+        # has the upload hint. Confirm its location again by clicking the menu.
+        template=work/path
+        if template.is_file() and not template.is_symlink() and template.resolve().is_relative_to(work.resolve()):
+            source=(originals or {}).get(str(path)) or template.read_text()
+            section=source.partition('data-import-preview>')[2].partition('id="bio-manual-dialog"')[0]
+            if section and all(e['old'] and e['old'] in section for e in plan['edits']):return BIO_PAGE
     if route not in ('/'+path.stem,'/'+path.stem.replace('_','-')):return None
     main=work/'backend/app/main.py'
     if not main.is_file() or main.is_symlink():return None
@@ -138,8 +149,8 @@ def template_route(work,plan):
     return result
 
 
-def resolve_plan(work,plan_file,plan):
-    route=template_route(work,plan)
+def resolve_plan(work,plan_file,plan,originals=None):
+    route=template_route(work,plan,originals)
     if not route or route==plan['browser_path']:return plan
     # Keep the original planner output and reuse the verified path in the
     # browser harness, task card and subsequent bundle replay.
@@ -279,7 +290,9 @@ class DynamicPreviewAdapter(PreviewAdapter):
                 raise DeliveryBlocked('actual_diff_requires_owner_decision')
         if self.intake.meta('mini_railway_only')=='1':
             check_plan(plan,expected,base_texts,p['tier'])
-            plan=resolve_plan(work,plan_file,plan)
+            plan=resolve_plan(work,plan_file,plan,base_texts)
+            if read_only_page(plan) and (p['tier']!='T1' or actual_tier!='T1'):
+                raise DeliveryBlocked('unsafe_browser_route')
         if head==base:
             prior=self.git(work,'diff',self.config['accepted_base_head'],base)
             schema={'type':'object','additionalProperties':False,'properties':{'tier':{'type':'string','enum':['T1','T2','T3','T4']},'within_task':{'type':'boolean'},'protected':{'type':'boolean'},'reason':{'type':'string'}},'required':['tier','within_task','protected','reason']}

@@ -131,7 +131,9 @@ class CodexAnalyst:
             stdout, stderr = process.communicate(input, timeout=timeout)
             if process.returncode:
                 if len(args)>1 and Path(args[1]).name=='sergey_preview_checks.py':
-                    for code in ('preview_page_missing','preview_page_failed','preview_browser_failed'):
+                    if 'RuntimeError: unsafe_browser_route' in stderr.splitlines():
+                        raise AnalysisError('unsafe_browser_route')
+                    for code in ('preview_page_missing','preview_page_failed','preview_browser_failed','preview_menu_mismatch'):
                         if code in stderr.splitlines():raise AnalysisError(code)
                     raise AnalysisError('preview_checks_failed')
                 if "not supported when using Codex with a ChatGPT account" in stdout + stderr:
