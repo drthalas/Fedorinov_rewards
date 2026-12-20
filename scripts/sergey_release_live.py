@@ -85,7 +85,7 @@ class Adapter(LiveAdapter):
             b.check(response.read()==(rc.CHANNEL/'latest.json').read_bytes(),'candidate_conflict')
         host=windows.probe()
         b.check(host['version']=='APP_VERSION = "'+base['composition'][0]+'"','windows_failed')
-        return dict(channel=channel,bat=host['bat'],busy=host['busy'],latest=latest['id'],done=done[0],
+        return dict(channel=channel,bat=host['bat'],busy=host['busy'],reason=windows.busy_reason(host),latest=latest['id'],done=done[0],
                     sender=self.sender_identity(),journal=fingerprint(str(self.journal.resolve())),
                     notification_config=sha(self.config['notification_config']))
 
@@ -187,7 +187,7 @@ class Adapter(LiveAdapter):
             if active_channel:
                 b.check(active_channel==run['receipts']['preflight']['channel'],'candidate_conflict')
             host=windows.probe()
-            if host['busy']:raise cycle.Wait('windows_busy')
+            windows.ensure_idle(host)
             b.check(host['bat']==run['receipts']['preflight']['bat'] and
                     host['version']=='APP_VERSION = "'+p['base']['composition'][0]+'"','windows_failed')
             rc.atomic(self.root/'channel-intent',run['id'].encode(),True)
@@ -211,7 +211,7 @@ def ready(worker):
     adapter=Adapter(worker,plan['version'])
     scope=adapter.scopes()
     report=adapter.preflight(plan,scope)
-    return dict(plan=b.fingerprint(plan),scope=scope,version=plan['version'],busy=report['busy'])
+    return dict(plan=b.fingerprint(plan),scope=scope,version=plan['version'],busy=report['busy'],reason=report['reason'])
 
 
 def service(worker):
@@ -241,6 +241,7 @@ def service(worker):
         b.check(report['scope']==scope,'release_scope_changed')
         s.set_meta('telegram_release_ready',report['plan'])
         s.set_meta('telegram_windows_busy','1' if report['busy'] else '0')
+        s.set_meta('telegram_windows_reason',report['reason'])
         s.set_meta('telegram_release_hint','')
     except Exception as error:
         s.set_meta('telegram_release_ready','')
@@ -270,6 +271,7 @@ def main():
             w.intake.set_meta('telegram_release_enabled',report['scope'])
             w.intake.set_meta('telegram_release_ready',report['plan'])
             w.intake.set_meta('telegram_windows_busy','1' if report['busy'] else '0')
+            w.intake.set_meta('telegram_windows_reason',report['reason'])
             w.intake.set_meta('telegram_release_hint','')
     print(args.action,report['version'],'Windows busy' if report['busy'] else 'Windows idle','no launch')
 

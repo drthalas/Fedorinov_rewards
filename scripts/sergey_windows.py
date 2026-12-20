@@ -1,5 +1,4 @@
 """Physical updater driver. Never apply from a webhook or retry an uncertain click."""
-import base64
 import json
 from pathlib import Path
 import re
@@ -32,6 +31,11 @@ $listener=@(Get-NetTCPConnection -State Listen -LocalPort 8080 -ErrorAction Sile
 $other=@($writers|Where-Object {$_.CommandLine -notlike '*runtime_bootstrap.py*' -and $_.CommandLine -notlike '*runtime_server.py*'})
 $session=@($all|Where-Object {$_.Name -eq 'explorer.exe'}|Select-Object -ExpandProperty SessionId -Unique)
 function Busy { Write-Output 'BUSY';exit 0 }
+function Bat-Instances {
+ $scheduler=New-Object -ComObject 'Schedule.Service'
+ $scheduler.Connect()
+ $scheduler.GetFolder('\').GetTask($task.TaskName).GetInstances(0) | ForEach-Object { $_ }
+}
 function Require-Runtime {
  if($listener.Count -ne 1 -or $listener[0].LocalAddress -ne '127.0.0.1' -or $other.Count -or $session.Count -ne 1){Busy}
  $server=@($writers|Where-Object {$_.ProcessId -eq $listener[0].OwningProcess -and $_.SessionId -eq $session[0] -and $_.CommandLine -like '*runtime_server.py*'})
@@ -55,7 +59,7 @@ function Require-Runtime {
    if($known.Count -ne 1 -or $w.CommandLine -notlike '*runtime_bootstrap.py*--wait*'){Busy}
   }
  }
- $id=Invoke-RestMethod 'http://127.0.0.1:8080/runtime/identity' -TimeoutSec 6
+ $id=Invoke-RestMethod 'http://127.0.0.1:8080/runtime/identity' -TimeoutSec 6 -DisableKeepAlive
  if(!$id.managed -or $id.install_root -ne $root -or $id.pid -ne $server[0].ProcessId){throw 'runtime_changed'}
  if((Get-PSDrive C).Free -lt 1GB){throw 'space'}
 }
@@ -63,9 +67,12 @@ function Require-Runtime {
 
 
 def ps(script,timeout=60):
-    cmd=base64.b64encode((HEADER+script).encode('utf-16le')).decode()
-    r=subprocess.run([*SSH,HOST,'powershell.exe -NoProfile -NonInteractive -EncodedCommand '+cmd],
+    # Keep the fixed SSH command short. Only local code-controlled ASCII
+    # scripts go through stdin, never issue descriptions or user input.
+    cmd='powershell.exe -NoProfile -NonInteractive -Command "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"'
+    r=subprocess.run([*SSH,HOST,cmd],input=(HEADER+script).encode('ascii'),
                      capture_output=True,timeout=timeout)
+    if b'exec request failed' in r.stderr:raise DeliveryBlocked('windows_command_failed')
     if r.returncode==255:raise release.Wait('windows_offline')
     b.check(r.returncode==0,'windows_failed')
     value=r.stdout.decode('utf-8',errors='replace').strip()
@@ -75,7 +82,19 @@ def ps(script,timeout=60):
 
 def probe():
     return json.loads(ps(r"""
-[pscustomobject]@{busy=[bool]($writers.Count -or $listener.Count -or $session.Count -ne 1);
+$debug=@(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue)
+$reason=''
+if($session.Count -ne 1){$reason='session'}
+elseif($listener.Count){$reason='port 8080'}
+elseif($debug.Count){$reason='port 19241'}
+elseif($task.State.ToString() -ne 'Ready'){$reason='BAT'}
+elseif($writers.Count){
+ $w=$writers[0]
+ $reason=$w.Name+' PID '+$w.ProcessId
+ $port=Get-NetTCPConnection -OwningProcess $w.ProcessId -State Listen -ErrorAction SilentlyContinue|Select-Object -First 1
+ if($port){$reason+=' port '+$port.LocalPort}
+}
+[pscustomobject]@{busy=[bool]$reason;reason=$reason;
  bat=(Get-FileHash $bat).Hash; task=$task.TaskName;
  version=[string](Get-Content (Join-Path $root 'backend\app\version.py')|Where-Object {$_ -like 'APP_VERSION = *'})} | ConvertTo-Json -Compress
 """))
@@ -102,6 +121,115 @@ def edge(mode,req,config):
         tunnel.wait(timeout=10)
 
 
+def busy_reason(host):
+    reason=host.get('reason','')
+    if reason=='session':return 'Нет единственного активного рабочего стола Windows.'
+    if reason=='BAT':return 'Задание запуска приложения уже выполняется.'
+    if re.fullmatch(r'port [0-9]+',reason):return 'Занят порт '+reason.split()[1]+'.'
+    if re.fullmatch(r'[a-zA-Z0-9._-]+ PID [0-9]+( port [0-9]+)?',reason):
+        return 'Обнаружен процесс '+reason.replace(' port ', ' на порту ')+'.'
+    return 'Нужно проверить состояние Windows.' if host['busy'] else ''
+
+
+def ensure_idle(host):
+    if host['busy']:
+        wait=release.Wait('windows_busy')
+        wait.detail=busy_reason(host)
+        raise wait
+
+
+def checked_files(root):
+    return r"""
+if((Get-Item $dir).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'path'}
+if((Get-FileHash (Join-Path $dir 'request.json')).Hash -ne 'REQHASH' -or
+   (Get-FileHash (Join-Path $dir 'sergey_windows_probe.py')).Hash -ne 'TOOLHASH'){throw 'changed'}
+""".replace('REQHASH',candidate.sha(root/'request.json')).replace('TOOLHASH',candidate.sha(Path(__file__).with_name('sergey_windows_probe.py')))
+
+
+def cleanup(root,header,req,config,proof):
+    """Reconcile the same cleanup after a crash. Never launch, update or stop by process name."""
+    runtime=proof['runtime']
+    b.check(re.fullmatch('[a-f0-9]{64}',runtime),'windows_cleanup')
+    try:
+        result=ps(header+checked_files(root)+r"""
+$launch=Get-Content (Join-Path $dir 'launch.json') -Raw|ConvertFrom-Json
+if($launch.name -ne $name -or !$launch.guid){throw 'unknown_launch'}
+$status=Get-Content (Join-Path $root 'updates\update_status.json') -Raw|ConvertFrom-Json
+if($status.status -eq 'running'){Busy}
+$debug=@(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue)
+if($debug.Count){
+ $browser=@($all|Where-Object {$_.ProcessId -eq $debug[0].OwningProcess})
+ if($debug.Count -ne 1 -or $debug[0].LocalAddress -ne '127.0.0.1' -or $browser.Count -ne 1 -or
+    $browser[0].ExecutablePath -ne $edge -or $browser[0].CommandLine -notlike ('*--user-data-dir='+$dir+'\Edge *')){throw 'foreign_edge'}
+ 'CLOSE'
+}else{'CLOSED'}
+""")
+        if result=='CLOSE':edge('close',req,config)
+        else:b.check(result=='CLOSED','windows_cleanup')
+        result=ps(header+checked_files(root)+r"""
+$launch=Get-Content (Join-Path $dir 'launch.json') -Raw|ConvertFrom-Json
+if($launch.name -ne $name -or !$launch.guid){throw 'unknown_launch'}
+function Check-Idle {
+ $status=Get-Content (Join-Path $root 'updates\update_status.json') -Raw|ConvertFrom-Json
+ if($status.status -eq 'running' -or (Get-CimInstance Win32_Process|Where-Object {
+  $_.Name -like 'python*' -and $_.CommandLine -like '*runtime_bootstrap.py* update *'})){Busy}
+}
+Check-Idle
+for($i=0;$i -lt 12;$i++){
+ $connections=@(Get-NetTCPConnection -State Established -LocalPort 8080 -ErrorAction SilentlyContinue)
+ $debug=@(Get-NetTCPConnection -State Listen -LocalPort 19241 -ErrorAction SilentlyContinue)
+ if(!$connections.Count -and !$debug.Count){break}
+ Start-Sleep -Milliseconds 500
+}
+if($connections.Count -or $debug.Count){Busy}
+if($listener.Count){
+ Require-Runtime
+ Check-Idle
+ if(Get-NetTCPConnection -State Established -LocalPort 8080 -ErrorAction SilentlyContinue){Busy}
+ $result=& $exe -B (Join-Path $dir 'sergey_windows_probe.py') stop 'RUNTIME_HASH'
+ if($LASTEXITCODE -ne 0 -or $result -ne 'STOPPED'){throw 'unconfirmed_stop'}
+}
+if(Get-NetTCPConnection -State Listen -LocalPort 8080 -ErrorAction SilentlyContinue){throw 'port_held'}
+$prior=@(Get-Content (Join-Path $dir 'bootstrap.json') -Raw|ConvertFrom-Json)
+for($i=0;$i -lt 24;$i++){
+ $alive=@(Get-CimInstance Win32_Process|Where-Object {$_.ProcessId -in $prior.pid})
+ if(!$alive.Count){break}
+ Start-Sleep -Milliseconds 500
+}
+if($alive.Count){Busy}
+Check-Idle
+# The existing BAT ends with PAUSE. Stop only our scheduler instance, never
+# a later invocation of the same task or a manually opened command window.
+foreach($instance in @(Bat-Instances)){
+ if([string]$instance.InstanceGuid -ne $launch.guid){Busy}
+ $cmd=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$launch.cmd)
+ if(!$cmd -or [string]$cmd.CreationDate.Ticks -ne $launch.born -or $cmd.Name -ne 'cmd.exe' -or
+    $cmd.CommandLine -notlike ('*'+$bat+'*')){throw 'bat_changed'}
+ if(Get-CimInstance Win32_Process -Filter ('ParentProcessId='+[int]$launch.cmd)|Where-Object {$_.Name -ne 'conhost.exe'}){Busy}
+ $instance.Stop()
+ Start-Sleep -Milliseconds 500
+}
+$t=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+if($t){
+ if($t.Actions.Execute -ne $edge -or $t.Actions.Arguments -notlike ('*--user-data-dir='+$dir+'\Edge *')){throw 'foreign_task'}
+ Unregister-ScheduledTask -TaskName $name -Confirm:$false
+}
+if(@(Bat-Instances).Count -or (Get-NetTCPConnection -State Listen -LocalPort 8080,19241 -ErrorAction SilentlyContinue)){Busy}
+if(Get-CimInstance Win32_Process|Where-Object {
+ ($_.ProcessId -eq $launch.cmd -and [string]$_.CreationDate.Ticks -eq $launch.born) -or
+ ($_.Name -eq 'msedge.exe' -and $_.CommandLine -like ('*'+$dir+'\Edge*')) -or
+ ($_.Name -like 'python*' -and $_.CommandLine -like ('*'+$root+'*runtime_server.py*'))}){Busy}
+'CLEAN'
+""".replace('RUNTIME_HASH',runtime),timeout=90)
+        b.check(result=='CLEAN','windows_cleanup')
+    except release.Wait as exc:
+        if str(exc)=='windows_busy':raise release.Wait('windows_cleanup_wait') from None
+        raise
+    except DeliveryBlocked:
+        raise DeliveryBlocked('windows_cleanup') from None
+    return dict(proof['receipt'],cleanup=True,ports_released=[8080,19241])
+
+
 def perform(root,run,config,guard):
     package=run['receipts']['package']
     key=run['id']
@@ -113,10 +241,40 @@ def perform(root,run,config,guard):
     header="$dir='"+remote+"'\n$name='"+folder+"'\n"
     intent=root/'apply-intent.json'
     ready=root/'bat-intent.json'
+    finished=root/('windows-verified-'+key+'.json')
+    failure=root/('windows-failed-'+key+'.json')
+    if failure.exists():
+        proof=json.loads(failure.read_text())
+        b.check(proof['execution']==key and proof['request']==b.fingerprint(req),'windows_cleanup')
+        cleanup(root,header+"$post=$true\n",req,config,proof)
+        raise DeliveryBlocked(proof['error'])
+    if finished.exists():
+        proof=json.loads(finished.read_text())
+        b.check(proof['execution']==key and proof['request']==b.fingerprint(req),'windows_cleanup')
+        return cleanup(root,header+"$post=$true\n",req,config,proof)
+    try:
+        return verify(root,run,config,guard,req,header,intent,ready,finished)
+    except DeliveryBlocked as error:
+        # A known failed check can be cleaned up, never an update in flight.
+        # Keep the error durable so a restart cannot turn cleanup into a PASS.
+        marker=root/('updated-runtime' if intent.exists() else 'original-runtime')
+        if finished.exists() or not marker.exists() or str(error) not in ('backup_failed','windows_failed'):
+            raise
+        proof=dict(execution=key,request=b.fingerprint(req),runtime=marker.read_text(),
+                   receipt={},error=str(error))
+        candidate.atomic(failure,candidate.encode(proof),True)
+        cleanup(root,header+"$post=$true\n",req,config,proof)
+        raise
+
+
+def verify(root,run,config,guard,req,header,intent,ready,finished):
+    key=run['id']
+    folder='ALE528-'+key
+    package=run['receipts']['package']
     if not intent.exists():
         if not ready.exists():
             check=probe()
-            if check['busy']:raise release.Wait('windows_busy')
+            ensure_idle(check)
             b.check(check['bat']==run['receipts']['preflight']['bat'] and check['version']=='APP_VERSION = "'+req['previous']+'"','windows_failed')
             guard()
             ps(header+r"""
@@ -137,12 +295,32 @@ if((Get-Item $dir).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'pa
             ps(header+r"""
 if($writers.Count -or $listener.Count -or $session.Count -ne 1){Busy}
 if((Get-FileHash $bat).Hash -ne 'BAT_HASH'){throw 'bat_changed'}
-Start-ScheduledTask -TaskName $task.TaskName
+if(@(Bat-Instances).Count -or (Test-Path (Join-Path $dir 'launch.json'))){Busy}
+$scheduler=New-Object -ComObject 'Schedule.Service'
+$scheduler.Connect()
+$start=[DateTime]::Now
+$instance=$scheduler.GetFolder('\').GetTask($task.TaskName).Run($null)
+if(!$instance.InstanceGuid){throw 'missing_instance'}
+$launch=[pscustomobject]@{name=$name;guid=[string]$instance.InstanceGuid;start=[string]$start.Ticks;cmd=0;born=''}
+$launch|ConvertTo-Json -Compress|Set-Content (Join-Path $dir 'launch.json') -Encoding UTF8
 """.replace('BAT_HASH',check['bat']))
         # Do not relaunch the user installation on restart.
         if ps(header+r"""
 if(!$listener.Count){'STARTING';exit}
 Require-Runtime
+$launch=Get-Content (Join-Path $dir 'launch.json') -Raw|ConvertFrom-Json
+$current=@(Bat-Instances)
+if($launch.name -ne $name -or $current.Count -ne 1 -or [string]$current[0].InstanceGuid -ne $launch.guid){throw 'wrong_launch'}
+$cur=$all|Where-Object ProcessId -eq $listener[0].OwningProcess
+for($i=0;$i -lt 6 -and $cur -and $cur.Name -ne 'cmd.exe';$i++){
+ $cur=$all|Where-Object ProcessId -eq $cur.ParentProcessId
+}
+if(!$cur -or $cur.Name -ne 'cmd.exe' -or $cur.CommandLine -notlike ('*'+$bat+'*') -or
+   $cur.CreationDate.Ticks -lt [long]$launch.start -or $cur.SessionId -ne $session[0]){throw 'bat_not_owned'}
+if($launch.cmd -and ($cur.ProcessId -ne $launch.cmd -or [string]$cur.CreationDate.Ticks -ne $launch.born)){throw 'bat_changed'}
+$launch.cmd=$cur.ProcessId
+$launch.born=[string]$cur.CreationDate.Ticks
+$launch|ConvertTo-Json -Compress|Set-Content (Join-Path $dir 'launch.json') -Encoding UTF8
 if(!(Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)){
  if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){Busy}
  $argsEdge='--user-data-dir='+$dir+'\Edge --remote-debugging-address=127.0.0.1 --remote-debugging-port=19241 --no-first-run --no-default-browser-check --new-window http://127.0.0.1:8080/legacy?tab=about'
@@ -164,17 +342,23 @@ if((Get-FileHash (Join-Path $dir 'request.json')).Hash -ne 'REQHASH' -or (Get-Fi
 """.replace('REQHASH',candidate.sha(root/'request.json')).replace('TOOLHASH',candidate.sha(Path(__file__).with_name('sergey_windows_probe.py')))
         time.sleep(3)
         guard()
-        try:
-            before=json.loads(ps(secure+r"""
+        original=ps(secure+r"""
 $prior=@($writers|Where-Object {$_.CommandLine -like '*runtime_bootstrap.py*--wait*'}|ForEach-Object {[pscustomobject]@{pid=$_.ProcessId;born=$_.CreationDate.Ticks}})
 ConvertTo-Json -InputObject $prior -Compress|Set-Content (Join-Path $dir 'bootstrap.json') -Encoding UTF8
+& $exe -B (Join-Path $dir 'sergey_windows_probe.py') capture
+if($LASTEXITCODE -ne 0){throw 'capture'}
+""")
+        b.check(re.fullmatch('[a-f0-9]{64}',original),'windows_failed')
+        candidate.atomic(root/'original-runtime',original.encode(),True)
+        try:
+            before=json.loads(ps(secure+r"""
 & $exe -B (Join-Path $dir 'sergey_windows_probe.py') backup
 if($LASTEXITCODE -ne 0){throw 'backup'}
 """,300))
         except DeliveryBlocked:raise DeliveryBlocked('backup_failed') from None
         guard()
         ps(secure+"if($listener[0].OwningProcess -ne "+str(int(before['pid']))+"){throw 'server_changed'}")
-        b.check(before['backup'] and abs(time.time()-before['at'])<180,'backup_failed')
+        b.check(before['runtime']==original and before['backup'] and abs(time.time()-before['at'])<180,'backup_failed')
         candidate.atomic(intent,candidate.encode(before),True)
         try:edge('apply',req,config)
         except Exception:raise release.Wait('windows_uncertain') from None
@@ -192,25 +376,29 @@ if($listener[0].OwningProcess -eq OLD_PID){'PENDING';exit}
 """.replace('OLD_PID',str(int(before['pid']))))
     if status=='PENDING':raise release.Wait('windows_uncertain')
     b.check(status=='RESTARTED','windows_failed')
-    after=json.loads(ps(header+r"""
+    replacement=ps(header+checked_files(root)+r"""
 Require-Runtime
-if((Get-FileHash (Join-Path $dir 'request.json')).Hash -ne 'REQHASH' -or (Get-FileHash (Join-Path $dir 'sergey_windows_probe.py')).Hash -ne 'TOOLHASH'){throw 'changed'}
+& $exe -B (Join-Path $dir 'sergey_windows_probe.py') replacement
+if($LASTEXITCODE -ne 0){throw 'replacement'}
+""")
+    b.check(re.fullmatch('[a-f0-9]{64}',replacement),'windows_failed')
+    candidate.atomic(root/'updated-runtime',replacement.encode(),True)
+    after=json.loads(ps(header+checked_files(root)+r"""
+Require-Runtime
 & $exe -B (Join-Path $dir 'sergey_windows_probe.py') post
 if($LASTEXITCODE -ne 0){throw 'post'}
-""".replace('REQHASH',candidate.sha(root/'request.json')).replace('TOOLHASH',candidate.sha(Path(__file__).with_name('sergey_windows_probe.py'))),300))
+""",300))
     b.check(before['backup'] and before['db']==after['db'] and before['pid']!=after['pid']
             and before['version']==req['previous'] and after['version']==req['version'],'windows_failed')
+    b.check(after['runtime']==replacement,'windows_failed')
     ps(header+r"""
 $debug=Get-NetTCPConnection -LocalPort 19241 -State Listen
 $browser=$all|Where-Object {$_.ProcessId -eq $debug.OwningProcess}
 if($debug.LocalAddress -ne '127.0.0.1' -or $browser.ExecutablePath -ne $edge -or $browser.CommandLine -notlike ('*'+$dir+'\Edge*')){throw 'wrong_browser'}
 """)
     edge('verify',req,config)
-    ps(header+r"""
-$t=Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
-if($t -and $t.Actions.Execute -eq $edge -and $t.Actions.Arguments -like ('*'+$dir+'\Edge*')){
- Unregister-ScheduledTask -TaskName $name -Confirm:$false
-}
-""")
-    return dict(previous=before['version'],version=after['version'],sha256=req['sha256'],package_head=package['head'],
+    receipt=dict(previous=before['version'],version=after['version'],sha256=req['sha256'],package_head=package['head'],
                 backup_sha=before['backup'],backup=True,writers=True,restart=True,parity=True,data=True,ui=True,success=True)
+    proof=dict(execution=key,request=b.fingerprint(req),runtime=after['runtime'],receipt=receipt)
+    candidate.atomic(finished,candidate.encode(proof),True)
+    return cleanup(root,header,req,config,proof)

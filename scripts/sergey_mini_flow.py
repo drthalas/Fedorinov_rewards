@@ -287,7 +287,8 @@ def snapshot(s,user):
                 if group_state.get('reviewed') and not plan and owner:
                     text=s.meta('telegram_release_hint')
                 if plan and s.meta('telegram_windows_busy')=='1':
-                    text='Windows занят. После запуска бот дождётся освобождения компьютера.'
+                    reason=s.meta('telegram_windows_reason') if owner else ''
+                    text=(reason or 'Windows пока недоступен для проверки.')+' Бот дождётся освобождения компьютера.'
                 out['preview']=group_state.get('preview')
                 if ((cards['current']['remaining'] and not group_state.get('pending')) or
                         group_state.get('active_stage')=='review'):

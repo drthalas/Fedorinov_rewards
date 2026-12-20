@@ -40,7 +40,10 @@ ERRORS={
     'candidate_conflict':'Канал кандидата изменился или номер версии уже занят.',
     'artifact_changed':'Пакет или описание обновления не совпадает с проверенным экземпляром.',
     'windows_failed':'Не подтверждены обновление, перезапуск или сохранность данных на Windows.',
-    'windows_busy':'Компьютер занят. Повторим проверку автоматически.',
+    'windows_busy':'Проверка Windows отложена. Повторим проверку автоматически.',
+    'windows_command_failed':'Windows доступен, но отказал в запуске команды проверки.',
+    'windows_cleanup_wait':'Ждём завершения подключений и процессов проверки Windows.',
+    'windows_cleanup':'Не удалось подтвердить остановку проверочного экземпляра. Публикация приостановлена.',
     'windows_offline':'Нет связи с Windows. Ожидаем подключения.',
     'backup_failed':'Не удалось проверить резервную копию. Установка не начата.',
     'windows_uncertain':'Установка могла начаться. Сначала проверим её результат без повторного запуска.',
@@ -163,9 +166,11 @@ def card(s,user,run):
     if run['status']=='blocked':label='Опубликован с ошибкой' if public else 'Выпуск приостановлен'
     if run['status']=='waiting':label='Ожидает проверки Windows' if run['stage']=='windows' or error in ('windows_busy','windows_offline') else 'Повторная сверка'
     progress=step if error else ''
+    if not error and run['receipts'].get('windows',{}).get('cleanup'):
+        progress='Проверка Windows завершена. Тестовые процессы закрыты.'
     if error:
         progress+='\n'+ERRORS.get(error,'Не удалось завершить этап. Нужна проверка Александра.')
-        if user==owner(s):progress+='\n'+error
+        if user==owner(s):progress+='\n'+(run.get('detail') or error)
     actions=[]
     if run['status']=='blocked' and user==owner(s):
         actions.append(('Повторить сверку','retry_release'))
@@ -221,6 +226,7 @@ def require_pass(run):
     b.check(gate.get('sha256')==package['sha256'] and gate.get('package_head')==package['head']
             and gate.get('previous')==p['base']['composition'][0] and gate.get('version')==p['version']
             and all(gate.get(k) is True for k in ('backup','writers','restart','data','parity','ui','success')),'windows_failed')
+    b.check(gate.get('cleanup') is True,'windows_cleanup')
 
 
 def active(s,run):
@@ -318,7 +324,7 @@ def tick(worker,adapter):
         if retry and not isinstance(exc,Wait):code='remote_unavailable'
         run.setdefault('since',time.time())
         retry=retry and (code in ('windows_busy','windows_offline') or time.time()-run['since']<600)
-        run.update(error=code,status='waiting' if retry else 'blocked',retry_at=time.time()+20)
+        run.update(error=code,detail=getattr(exc,'detail',''),status='waiting' if retry else 'blocked',retry_at=time.time()+20)
         if not retry:
             run['events'].append(dict(stage=stage,at=time.time(),error=code))
             notify(s,'blocked:'+run['id']+':'+stage+':'+code,owner(s),

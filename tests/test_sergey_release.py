@@ -38,7 +38,7 @@ class External:
         if stage=='package':receipt=dict(head='product',sha256='sha')
         if stage=='windows':
             receipt=dict(sha256='sha',package_head='product',previous='2.0.40',version='2.0.41',
-                         backup=True,writers=True,restart=True,parity=True,ui=True,data=not self.partial,success=True)
+                         backup=True,writers=True,restart=True,parity=True,ui=True,data=not self.partial,success=True,cleanup=True)
         if stage.startswith('notify'):receipt={'message_id':len(self.calls)}
         self.applied[stage]=receipt
         if stage==self.crash:raise KeyboardInterrupt
@@ -244,13 +244,14 @@ class ReleaseTest(unittest.TestCase):
             edge.assert_not_called()
         (self.root/'apply-intent.json').write_text(json.dumps(dict(pid=42,db='data',backup='ok',version='2.0.40')))
         (self.root/'request.json').write_text('{}')
-        with patch.object(windows,'ps',side_effect=['PENDING','RESTARTED',
-                json.dumps(dict(pid=43,db='data',version='2.0.41')),'','']),patch.object(windows,'edge') as edge:
+        with patch.object(windows,'ps',side_effect=['PENDING','RESTARTED','e'*64,
+                json.dumps(dict(pid=43,db='data',version='2.0.41',runtime='e'*64)),'','CLOSE','CLEAN']),patch.object(windows,'edge') as edge:
             with self.assertRaisesRegex(cycle.Wait,'windows_uncertain'):
                 windows.perform(self.root,run,{},lambda:None)
             result=windows.perform(self.root,run,{},lambda:None)
             self.assertTrue(result['success'])
-            self.assertEqual([x.args[0] for x in edge.call_args_list],['verify'])
+            self.assertTrue(result['cleanup'])
+            self.assertEqual([x.args[0] for x in edge.call_args_list],['verify','close'])
 
     def test_dynamic_tag_and_github_race(self):
         adapter=Adapter.__new__(Adapter)
@@ -261,6 +262,63 @@ class ReleaseTest(unittest.TestCase):
         with patch.object(adapter,'refs',return_value={'refs/tags/v2.0.41':'other'}):
             with self.assertRaisesRegex(DeliveryBlocked,'tag_conflict'):
                 super(Adapter,adapter).reconcile('tag',dict(package_head='abc'))
+
+    def test_cleanup_retries_after_edge_exit_without_another_apply(self):
+        run=dict(id='a'*32,plan={'base':self.base},receipts={
+            'package':dict(version='2.0.41',filename='test.zip',sha256='sha',files={},head='head')})
+        (self.root/'apply-intent.json').write_text(json.dumps(dict(pid=42,db='data',backup='ok',version='2.0.40')))
+        (self.root/'request.json').write_text('{}')
+        after=dict(pid=43,db='data',version='2.0.41',runtime='d'*64)
+        with patch.object(windows,'ps',side_effect=['RESTARTED','d'*64,json.dumps(after),'','CLOSE',
+                 cycle.Wait('windows_busy'),'CLOSED','CLEAN']),patch.object(windows,'edge') as edge:
+            with self.assertRaisesRegex(cycle.Wait,'windows_cleanup_wait'):
+                windows.perform(self.root,run,{},lambda:None)
+            self.assertTrue(windows.perform(self.root,run,{},lambda:None)['cleanup'])
+            self.assertEqual([x.args[0] for x in edge.call_args_list],['verify','close'])
+            run['receipts']['package']['sha256']='changed'
+            with self.assertRaisesRegex(DeliveryBlocked,'windows_cleanup'):
+                windows.perform(self.root,run,{},lambda:None)
+
+    def test_cleanup_refuses_reused_pid_or_running_updater(self):
+        identity=dict(managed=True,application_id='fedorinov-rewards-backend',port=8080,host='127.0.0.1',
+                      install_root=str(self.root.resolve()),version='2.0.41',pid=45,build_id='a'*64,
+                      process_start_marker='start',instance_token='a'*32)
+        digest=probe.runtime_fingerprint(identity,self.root.resolve())
+        for field in ('pid','process_start_marker','instance_token','version','build_id','port','host','install_root'):
+            with self.subTest(field=field),self.assertRaises(RuntimeError):
+                probe.stop_verified(self.root.resolve(),{},dict(identity,**{field:'other'}),digest,
+                                    lambda _:self.fail('identity was not rejected'))
+        with self.assertRaises(RuntimeError):
+            probe.stop_verified(self.root.resolve(),{},identity,digest,lambda _:dict(status='running'))
+
+    def test_failure_cleanup_never_converts_to_success(self):
+        run=dict(id='b'*32,plan={'base':self.base},receipts={
+            'package':dict(version='2.0.41',filename='test.zip',sha256='sha',files={},head='head')})
+        (self.root/'original-runtime').write_text('b'*64)
+        with patch.object(windows,'verify',side_effect=DeliveryBlocked('backup_failed')) as verify,\
+                patch.object(windows,'cleanup') as close:
+            for _ in range(2):
+                with self.assertRaisesRegex(DeliveryBlocked,'backup_failed'):
+                    windows.perform(self.root,run,{},lambda:None)
+            self.assertEqual(close.call_count,2)
+            verify.assert_called_once()
+
+    def test_no_cleanup_no_publication(self):
+        self.start()
+        self.advance(3)
+        self.api.applied['windows']=dict(sha256='sha',package_head='product',previous='2.0.40',version='2.0.41',
+                                         backup=True,writers=True,restart=True,parity=True,ui=True,data=True,success=True)
+        self.assertEqual(self.advance()['error'],'windows_cleanup')
+        self.assertNotIn('merge',self.api.calls)
+
+    def test_windows_reason_shows_port_but_not_raw_commands(self):
+        for reason in ('python.exe PID 10244 port 8495','port 8080','BAT','session'):
+            host=dict(busy=True,reason=reason)
+            with self.assertRaises(cycle.Wait) as caught:windows.ensure_idle(host)
+            self.assertTrue(caught.exception.detail)
+            if '8495' in reason:self.assertIn('8495',caught.exception.detail)
+        self.assertNotIn('secret',windows.busy_reason(dict(reason='secret command',busy=True)))
+        self.assertEqual(windows.busy_reason(dict(busy=False)),'')
 
     def test_mixed_stand_can_request_but_not_include_foreign_tasks(self):
         self.s.db.execute("UPDATE preview_queue SET user_id=11,body=json_set(body,'$.actual_tier','T4') WHERE identifier='ALE-101'")

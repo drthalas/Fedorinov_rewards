@@ -6,6 +6,12 @@ const [port,mode,version,checksum,pilot]=process.argv.slice(3);
 const origin='http://127.0.0.1:8080';
 (async()=>{
   const browser=await chromium.connectOverCDP('http://127.0.0.1:'+port,{timeout:12000});
+  if(mode==='close'){
+    const session=await browser.newBrowserCDPSession();
+    await session.send('Browser.close').catch(()=>{});
+    console.log('PASS');
+    process.exit(0);
+  }
   const context=browser.contexts()[0];
   const page=await context.newPage();
   page.setDefaultTimeout(18000);
@@ -49,9 +55,6 @@ const origin='http://127.0.0.1:8080';
     }
     assert(loaded);
     await page.goto(origin+'/legacy?tab=about');
-    // Close only our isolated CDP browser, not the user's normal Edge profile.
-    const session=await browser.newBrowserCDPSession();
-    await session.send('Browser.close').catch(()=>{});
   }
   console.log('PASS');
   process.exit(0);

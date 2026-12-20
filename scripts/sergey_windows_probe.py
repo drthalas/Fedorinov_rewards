@@ -18,6 +18,36 @@ def sha(path):
         return hashlib.file_digest(f,'sha256').hexdigest()
 
 
+def runtime_fingerprint(identity,root):
+    require(identity['managed'] and identity['application_id']=='fedorinov-rewards-backend'
+            and identity['host']=='127.0.0.1' and identity['port']==8080
+            and Path(identity['install_root']).resolve()==root)
+    fields=('pid','process_start_marker','instance_token','build_id','version')
+    require(all(identity.get(key) for key in fields))
+    return hashlib.sha256(json.dumps([identity[key] for key in fields]).encode()).hexdigest()
+
+
+def stop_verified(root,request,identity,expected,get):
+    """Only stop the exact managed process recorded by this execution."""
+    require(runtime_fingerprint(identity,root)==expected)
+    require(get('updates/status')['status'] in ('idle','success','error'))
+    from backend.app.services.runtime_identity import runtime_registry_dir, read_runtime_records, inspect_runtime_record
+    from backend.app.services.runtime_supervisor import RuntimeSupervisor
+    registry=runtime_registry_dir()
+    records,invalid=read_runtime_records(registry)
+    require(not invalid and len(records)==1)
+    record=records[0]
+    require(record.pid==identity['pid'] and record.instance_token==identity['instance_token']
+            and record.process_start_marker==identity['process_start_marker']
+            and record.version in (request['previous'],request['version']))
+    inspection=inspect_runtime_record(record)
+    require(inspection.confirmed and inspection.healthy)
+    require(get('updates/status')['status']!='running')
+    stopped=RuntimeSupervisor(registry_dir=registry).stop_token(record.instance_token)
+    require(stopped and stopped.pid==record.pid)
+    print('STOPPED')
+
+
 def summary(db):
     require(db.execute('PRAGMA quick_check').fetchall()==[('ok',)])
     h=hashlib.sha256()
@@ -50,12 +80,32 @@ def main():
     directory=Path(__file__).resolve().parent
     request=json.loads((directory/'request.json').read_text(encoding='utf-8'))
     stage=sys.argv[1]
-    require(stage in ('backup','post'))
+    require(stage in ('backup','post','capture','stop','replacement'))
     def get(path):
         with urllib.request.urlopen('http://127.0.0.1:8080/'+path,timeout=12) as response:
             return json.load(response)
     identity=get('runtime/identity')
     require(identity['managed'] and Path(identity['install_root']).resolve()==root and identity['version']==APP_VERSION)
+    token=runtime_fingerprint(identity,root)
+    if stage=='capture':
+        require(APP_VERSION==request['previous'] and get('updates/status')['status']!='running')
+        print(token)
+        return
+    if stage=='stop':
+        stop_verified(root,request,identity,sys.argv[2],get)
+        return
+    if stage in ('replacement','post'):
+        before=json.loads((directory/'before.json').read_text(encoding='utf-8'))
+        require(before['version']==request['previous'] and APP_VERSION==request['version'] and identity['pid']!=before['pid'])
+        require(get('updates/status')['status']=='success')
+        last=json.loads((root/'updates/update_log.jsonl').read_text(encoding='utf-8').splitlines()[-1])
+        require(last['ok'] and last['new_pid']==identity['pid'] and before['pid'] in last['old_pids']
+                and last['instance_token']==identity['instance_token'] and Path(last['install_root']).resolve()==root
+                and last['sha256']==request['sha256'] and last['current_version']==before['version']
+                and last['latest_version']==APP_VERSION)
+        if stage=='replacement':
+            print(token)
+            return
     health=get('health')
     require(health['status']=='ok' and health['db_readable'] and health['counts'] and health['source_exists'])
     folder=Path(health['data_dir']).resolve()
@@ -78,20 +128,13 @@ def main():
         state.update(logical=database(db,backup),backup=sha(backup),at=time.time())
         (directory/'before.json').write_text(json.dumps(state),encoding='utf-8')
     else:
-        before=json.loads((directory/'before.json').read_text(encoding='utf-8'))
         state['logical']=database(db)
         require(all(state[k]==before[k] for k in ('env','bat','db','profile','logical','counts')))
-        require(before['version']==request['previous'] and APP_VERSION==request['version'] and state['pid']!=before['pid'])
-        require(get('updates/status')['status']=='success')
-        last=json.loads((root/'updates/update_log.jsonl').read_text(encoding='utf-8').splitlines()[-1])
-        require(last['ok'] and last['new_pid']==identity['pid'] and before['pid'] in last['old_pids']
-                and last['sha256']==request['sha256'] and last['current_version']==before['version']
-                and last['latest_version']==APP_VERSION)
         for key,digest in request['files'].items():
             require(key.startswith('FedorinovRewards_WebPreview/'))
             path=(root/key.split('/',1)[1]).resolve()
             require(path.is_relative_to(root) and sha(path)==digest)
-    print(json.dumps(dict(pid=state['pid'],version=APP_VERSION,db=state['logical'],backup=state.get('backup'),at=time.time())))
+    print(json.dumps(dict(pid=state['pid'],version=APP_VERSION,db=state['logical'],backup=state.get('backup'),at=time.time(),runtime=token)))
 
 
 if __name__=='__main__':main()
