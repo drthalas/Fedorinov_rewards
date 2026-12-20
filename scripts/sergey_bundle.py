@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from urllib.error import URLError
 
 try:
     from . import sergey_policy as policy
@@ -327,7 +328,14 @@ def validate(worker, op, check_live=True):
     guard(worker.intake,op)
     baseline(op['base'])
     if check_live:
-        check(live_build(identity(op['base'],op['original'])),'bundle_preview_changed')
+        expected=identity(op['base'],op['original'])
+        try:
+            matches=live_build(expected,report_unavailable=True)
+        except (subprocess.TimeoutExpired,TimeoutError):
+            raise DeliveryBlocked('bundle_railway_timeout') from None
+        except (ConnectionError,URLError,subprocess.CalledProcessError):
+            raise DeliveryBlocked('bundle_railway_unavailable') from None
+        check(matches,'bundle_preview_changed')
     for item in op['original']:
         r=dict(worker.intake.db.execute('SELECT * FROM preview_queue WHERE draft_id=?',(item['key'],)).fetchone())
         check(worker.issue(r)['state']['id']==worker.config['linear_states']['review'],'bundle_linear_changed')
@@ -471,6 +479,9 @@ def finish(s,op,base,preview):
         write(s,'bundle_history:'+op['id'],dict(op,result=base))
         write(s,'bundle_op',{})
         s.set_meta('bundle_error','')
+        if read(s,'bundle_probe_retry').get('id')==op['id']:
+            write(s,'bundle_probe_retry',{})
+            s.event('bundle_probe_recovered',op['id'])
         s.event('bundle_complete',op['id'])
 
 
@@ -546,10 +557,19 @@ def recheck_deployment(worker,op,code):
         return False
 
 
+# Only the two read-only composition decisions may start over. Keep the original
+# operation stable for guard(), the Mini App receipt and the Codex review digest.
+PROBE_DELAYS=(2,6)
+PROBE_ERRORS=('bundle_railway_timeout','bundle_railway_unavailable')
+
+
 def tick(worker):
     s=worker.intake
     op=read(s,'bundle_op')
     if not op or op.get('blocked'):return reserved(s)
+    retry=read(s,'bundle_probe_retry')
+    if retry.get('id')!=op['id']:retry={}
+    if retry.get('after',0)>time.time():return True
     try:
         run(worker,op)
     except Exception as error:
@@ -557,13 +577,31 @@ def tick(worker):
         if recheck_deployment(worker,op,code):return True
         with s.transaction():
             if read(s,'bundle_op')!=op:return True
+            attempts=retry.get('count',0)
+            if (op['kind'] in ('include','review_bundle') and code in PROBE_ERRORS
+                    and attempts<len(PROBE_DELAYS)):
+                write(s,'bundle_probe_retry',dict(id=op['id'],count=attempts+1,
+                                                  after=time.time()+PROBE_DELAYS[attempts]))
+                s.event('bundle_probe_retry',f"{op['id']}:{code}:{attempts+1}")
+                return True
+            if retry:write(s,'bundle_probe_retry',{})
             s.event('bundle_failed',op['id']+':'+code)
             if worker.state.operation('bundle:'+op['id'],'deployment') or op['kind']=='seed':
                 write(s,'bundle_op',dict(op,blocked=code))
             else:
                 write(s,'bundle_op',{})
                 s.set_meta('bundle_error_number',op.get('number') or next(iter(op['removed']),''))
+                if code in PROBE_ERRORS and op['kind'] in ('include','review_bundle'):
+                    action=('В «Моих задачах» снова выберите «Принять в релиз».' if op['kind']=='include'
+                            else 'Снова нажмите «Подтвердить состав».')
+                    s.set_meta('bundle_error','Не удалось получить ответ от Railway за три попытки. '
+                               'Приёмки и состав сохранены. '+action)
+                    return True
                 s.set_meta('bundle_error',{
+                    'bundle_railway_timeout':'Railway не ответил вовремя. Изменения не внесены.',
+                    'bundle_railway_unavailable':'Не удалось проверить доступность Railway. Изменения не внесены.',
+                    'bundle_railway_access':'Стенд отклонил доступ. Александру нужно проверить авторизацию.',
+                    'bundle_linear_changed':'Статус задачи в Linear изменился. Нужна повторная сверка.',
                     'bundle_dependency':'Изменения зависят друг от друга. Чтобы снять задачу, нужна доработка.',
                     'bundle_production_changed':'Выпущенная версия изменилась. Нужна сверка с новой версией.',
                     'bundle_preview_changed':'Стенд изменился. Нужна повторная проверка.'

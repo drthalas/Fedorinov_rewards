@@ -48,7 +48,7 @@ def binding(s,user,key):
                 head=b['deployed_head'],deployment=b['deployment_id'],token=b['review_token'])
 
 
-def live_build(expected):
+def live_build(expected, *, report_unavailable=False):
     root=Path(__file__).resolve().parents[1]/'data/sergey-delivery'
     adapter=PreviewAdapter.__new__(PreviewAdapter)
     adapter.config=private_json(root/'pilot.json')
@@ -58,10 +58,15 @@ def live_build(expected):
                                        stderr=subprocess.DEVNULL,timeout=12,text=True)
     adapter.railway=railway
     latest=adapter.status()['latestDeployment']
+    if latest['id']!=expected['deployment'] or latest['status']!='SUCCESS':
+        return False
     status,raw=adapter.http('/preview/identity')
+    if report_unavailable and status in (408,429,500,502,503,504):
+        raise DeliveryBlocked('bundle_railway_unavailable')
+    if report_unavailable and status in (401,403):
+        raise DeliveryBlocked('bundle_railway_access')
     identity=json.loads(raw) if status==200 else {}
-    return (latest['id']==expected['deployment'] and latest['status']=='SUCCESS'
-            and identity.get('source_head')==expected['head']
+    return (identity.get('source_head')==expected['head']
             and identity.get('contract_revision')==expected['revision']
             and identity.get('delivery_issue')==expected['number'])
 

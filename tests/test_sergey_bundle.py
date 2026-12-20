@@ -1,4 +1,5 @@
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -259,6 +260,123 @@ class BundleTests(unittest.TestCase):
         self.assertTrue(bundle.inspect(self.s,22)['items'][0]['included'])
         self.assertFalse(bundle.read(self.s,'bundle_hold').get('reviewed'))
         self.assertEqual(bundle.read(self.s,'owner_preview_base'),self.base)
+
+    def probe_fixture(self):
+        self.worker.config['linear_states']={'review':'review'}
+        self.worker.issue=Mock(return_value={'state':{'id':'review'}})
+        self.send('list')
+        self.send('include:ALE-101')
+        self.clock=Mock(return_value=1000)
+        def mocked(target,**kw):
+            p=patch(target,**kw)
+            self.addCleanup(p.stop)
+            return p.start()
+        mocked('scripts.sergey_bundle.time.time',new=self.clock)
+        self.baseline=mocked('scripts.sergey_bundle.baseline')
+        self.replay=mocked('scripts.sergey_bundle.replay',return_value=('tree',[]))
+        mocked('scripts.sergey_bundle.git',return_value=b'tree')
+        self.adapter=mocked('scripts.sergey_bundle.adapter',side_effect=AssertionError('unexpected deploy'))
+        mocked('scripts.sergey_recheck.private_json',return_value={})
+        self.status=mocked('scripts.sergey_recheck.PreviewAdapter.status',return_value={
+            'latestDeployment':dict(id='depALE-102',status='SUCCESS')})
+        self.identity=mocked('scripts.sergey_recheck.PreviewAdapter.http',return_value=(200,json.dumps({
+            'source_head':'ALE-102','delivery_issue':'ALE-102','contract_revision':1}).encode()))
+
+    def test_include_recovers_railway_timeout_after_restart(self):
+        self.probe_fixture()
+        original=bundle.read(self.s,'bundle_op')
+        self.status.side_effect=[subprocess.TimeoutExpired(['railway','status','--json'],12),self.status.return_value]
+        bundle.tick(self.worker)
+        self.assertEqual(bundle.read(self.s,'bundle_op'),original)
+        self.assertFalse(self.s.meta('bundle_hold'))
+        self.assertFalse(self.s.meta('bundle_error'))
+        self.s.db.close()
+        self.s=self.worker.intake=Store(self.path)
+        bundle.tick(self.worker)
+        self.assertEqual(self.status.call_count,1)
+        self.clock.return_value+=2
+        bundle.tick(self.worker)
+        self.assertEqual(self.baseline.call_count,2)
+        self.assertEqual(self.status.call_count,2)
+        self.assertEqual(self.identity.call_count,1)
+        self.assertEqual(self.replay.call_count,1)
+        self.assertFalse(self.s.meta('bundle_probe_retry'))
+        self.assertFalse(self.s.meta('bundle_op'))
+        self.assertFalse(self.s.meta('bundle_release_lock'))
+        hold=bundle.read(self.s,'bundle_hold')
+        self.assertEqual(hold['decisions']['ALE-101']['operation'],original['id'])
+        self.assertNotIn('reviewed',hold)
+        self.adapter.assert_not_called()
+
+    def test_changed_deployment_after_timeout_is_not_retried(self):
+        self.probe_fixture()
+        self.status.side_effect=[subprocess.TimeoutExpired(['railway','status'],12),
+                                 {'latestDeployment':dict(id='foreign',status='SUCCESS')}]
+        bundle.tick(self.worker)
+        self.clock.return_value+=2
+        bundle.tick(self.worker)
+        self.assertIn('Стенд изменился',self.s.meta('bundle_error'))
+        self.identity.assert_not_called()
+        self.replay.assert_not_called()
+        self.assertFalse(self.s.meta('bundle_hold'))
+        self.assertFalse(self.s.meta('bundle_op'))
+        self.assertFalse(self.s.meta('bundle_probe_retry'))
+
+    def test_outage_retains_prior_inclusion_and_explains_retry(self):
+        self.probe_fixture()
+        bundle.tick(self.worker)
+        hold=bundle.read(self.s,'bundle_hold')
+        bundle.request(self.s,22,'include','ALE-102')
+        self.identity.return_value=(503,b'not json')
+        for delay in (0,2,6):
+            self.clock.return_value+=delay
+            bundle.tick(self.worker)
+        self.assertEqual(self.identity.call_count,4)
+        self.assertEqual(bundle.read(self.s,'bundle_hold'),hold)
+        self.assertFalse(bundle.reserved(self.s))
+        self.assertFalse(self.s.meta('bundle_probe_retry'))
+        self.assertEqual(self.s.meta('bundle_error_number'),'ALE-102')
+        self.assertIn('Railway',self.s.meta('bundle_error'))
+        self.assertIn('Принять в релиз',self.s.meta('bundle_error'))
+        self.assertIn('три попытки',bundle.inspect(self.s,22)['text'])
+        self.assertNotIn('not json',self.s.meta('bundle_error'))
+
+    def test_review_retries_only_read_checks_and_reuses_codex_decision(self):
+        from scripts.sergey_steward import Steward
+        self.probe_fixture()
+        bundle.tick(self.worker)
+        bundle.request(self.s,22,'include','ALE-102')
+        bundle.tick(self.worker)
+        op=bundle.request(self.s,22,'review_bundle')
+        self.worker.steward=Steward(self.s,Mock())
+        ok=self.identity.return_value
+        self.identity.side_effect=[ok,TimeoutError(),ok,ok]
+        decision=dict(action='check_composition',reason='ready',notes=[],checks=[])
+        with patch('scripts.sergey_steward.turn',return_value=(decision,1)) as model:
+            bundle.tick(self.worker)
+            self.assertNotIn('reviewed',bundle.read(self.s,'bundle_hold'))
+            self.clock.return_value+=2
+            bundle.tick(self.worker)
+            self.assertEqual(model.call_count,1)
+        hold=bundle.read(self.s,'bundle_hold')
+        self.assertEqual(hold['operation'],op['id'])
+        self.assertEqual(hold['reviewed']['stamp'],hold['stamp'])
+        self.assertFalse(self.s.meta('bundle_release_lock'))
+        self.adapter.assert_not_called()
+
+    def test_railway_auth_and_unrelated_timeouts_stop_immediately(self):
+        self.probe_fixture()
+        self.identity.return_value=(401,b'')
+        bundle.tick(self.worker)
+        self.assertIn('авторизацию',self.s.meta('bundle_error'))
+        self.assertFalse(self.s.meta('bundle_op'))
+        bundle.request(self.s,22,'include','ALE-101')
+        self.baseline.side_effect=subprocess.TimeoutExpired(['git','ls-remote'],90)
+        bundle.tick(self.worker)
+        self.assertFalse(self.s.meta('bundle_probe_retry'))
+        self.assertFalse(self.s.meta('bundle_op'))
+        self.assertEqual(self.status.call_count,1)
+        self.assertFalse(self.s.meta('bundle_hold'))
 
     def test_other_role_queue_and_outdated_confirmation(self):
         self.assertFalse(self.send('bundle',11)['releases'])
