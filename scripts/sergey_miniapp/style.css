@@ -63,6 +63,7 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 .release-card .status:before,.release-row .status:before{flex-shrink:0}
 .release-card~.action{display:block}
 .release-card~.action+.action{margin-top:10px}
+.release-card~.action+.body-copy{margin-top:16px}
 .release-card+.locked-action:disabled{margin-top:0}
 .task-entry .task-header{align-items:center;margin-bottom:4px}
 .bundle-toggle{flex-shrink:0;white-space:nowrap;padding:10px 12px;min-height:44px;background:var(--soft);border:0;border-radius:12px;color:var(--accent);font-weight:600;font-size:.92rem}

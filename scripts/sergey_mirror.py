@@ -30,7 +30,9 @@ def initialize(s,bot_id,head,version):
     with s.transaction():
         if s.meta('identity'):
             check(s.meta('identity')==identity and s.meta('owner_preview_mode')==MODE)
+            if not s.meta('bundle_release_lock'):s.set_meta('release_approval_policy',bundle.SINGLE_APPROVAL+':'+MODE)
             return
+        s.set_meta('release_approval_policy',bundle.SINGLE_APPROVAL+':'+MODE)
         check(not s.db.execute('SELECT 1 FROM drafts').fetchone() and not s.meta('owner_preview_base'))
         for key,value in dict(identity=identity,owner_preview_only='1',mini_railway_only='1',
                 owner_preview_owner=str(ACTORS['owner']),owner_preview_mode=MODE,sergey_admission='open',
@@ -288,7 +290,7 @@ class Worker(preview.PreviewWorker):
                         s.event('mirror_bundle_error',type(exc).__name__)
             return True
         ready=''
-        actor=bundle.read(s,'bundle_hold').get('reviewed',{}).get('user')
+        actor=bundle.release_actor(s,bundle.read(s,'bundle_hold'))
         if actor and not bundle.busy(s):
             try:ready=bundle.fingerprint(release.proposal(s,actor))
             except DeliveryBlocked:pass

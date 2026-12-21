@@ -209,7 +209,7 @@ def notify(s,key,user,text):
 
 
 def requests(s):
-    if b.reserved(s):return {}
+    if b.single_approval(s) or b.reserved(s):return {}
     base=b.read(s,'owner_preview_base')
     if not base.get('production_head'):return {}
     try:
@@ -218,6 +218,7 @@ def requests(s):
 
 
 def decide(s,user,command,request_id):
+    b.check(not b.single_approval(s))
     verb,n=command.split(':')
     b.check(not b.reserved(s))
     base=b.read(s,'owner_preview_base')
@@ -251,8 +252,15 @@ def proposal(s,user):
             and not hold.get('editing') and hold.get('reviewed') and not s.meta('bundle_error'))
     items=b.parts(s,base)
     stamp=b.fingerprint([base,items])
+    review=hold['reviewed']
     b.check(items and b.can_review(s,user,items) and set(hold['decisions'])==set(base['composition'][1:])
-            and hold['stamp']==hold['reviewed']['stamp']==stamp and hold['reviewed']['user']==user)
+            and hold['stamp']==review['stamp']==stamp and b.release_actor(s,hold)==user)
+    single=b.owner_release(s,items)
+    if single or review.get('policy'):
+        b.check(single and review.get('policy')==b.SINGLE_APPROVAL and user==owner(s)
+                and review.get('scope')==s.meta('telegram_release_enabled')
+                and b.permitted(s,review['user'],items) and hold.get('preview')
+                and s.meta(f"mini-action:{review['user']}:"+review['action'])=='review_bundle')
     b.check(all(i['tier'] in policy.TIERS for i in items))
     version=target(base)
     b.check(not s.meta(KEY+version))
@@ -262,7 +270,9 @@ def proposal(s,user):
         b.check(user==owner(s) and version==VERSION and base['head']==PILOT
                 and [(i['number'],i['revision']) for i in items]==[('ALE-549',1),('ALE-551',1),('ALE-553',1)])
     return dict(base=base,items=items,actor=user,version=version,risk=max(i['tier'] for i in items),
-                review=b.fingerprint(hold),preview=hold['preview'],stamp=stamp)
+                review=b.fingerprint(hold),preview=hold['preview'],stamp=stamp,
+                **(dict(policy=b.SINGLE_APPROVAL,submitted_by=review['user'],submission=review['action'],
+                        scope=review['scope']) if single else {}))
 
 
 def launchable(s,user):
@@ -276,13 +286,28 @@ def launchable(s,user):
     except (KeyError,TypeError,ValueError,DeliveryBlocked):return None
 
 
-def start(s,user,ticket,request_id):
+def single(run):
+    return run['plan'].get('policy')==b.SINGLE_APPROVAL
+
+
+def consent_binding(run):
+    return b.fingerprint([b.SINGLE_APPROVAL,run['id'],run['scope'],run['actor'],run['request'],run['plan']])
+
+
+def start(s,user,ticket,request_id,*,command='confirm_launch'):
     plan=launchable(s,user)
     b.check(plan and ticket['expires']>time.time() and ticket['plan']==b.fingerprint(plan))
     b.check(ticket.get('scope')==s.meta('telegram_release_enabled'))
+    if plan.get('policy'):
+        b.check(command=='approve_release' and user==owner(s) and plan['policy']==b.SINGLE_APPROVAL
+                and plan['risk'] in ('T3','T4') and plan['scope']==ticket['scope'])
+    else:b.check(command=='confirm_launch')
     key=uuid.uuid4().hex
     run=dict(id=key,plan=plan,actor=user,at=time.time(),request=request_id,stage='preflight',
              receipts={},intent={},events=[],status='running',scope=s.meta('telegram_release_enabled'))
+    if single(run):
+        b.write(s,'release_consent:'+key,dict(binding=consent_binding(run),at=run['at']))
+        s.event('release_approved',key)
     b.write(s,KEY+plan['version'],run)
     s.set_meta('bundle_release_lock',plan['version'])
     s.set_meta('telegram_release_ready','')
@@ -301,7 +326,7 @@ def windows_binding(run):
 
 def windows_mode(s,run):
     choice=run.get('windows_choice')
-    if run['plan']['risk']<='T2':
+    if single(run) or run['plan']['risk']<='T2':
         b.check(not choice,'manual_invalid')
         return 'auto'
     b.check(choice and choice['user']==owner(s)==run['actor'] and choice['mode'] in ('manual','auto')
@@ -316,6 +341,7 @@ def card(s,user,run):
     if not public and user not in (run['actor'],owner(s)) and not any(i['user']==user for i in plan['items']):return None
     error=run.get('error')
     step=STEPS[run['stage']]
+    if single(run) and run['stage']=='authorize':step='Сверяем проверенную сборку перед публикацией'
     label=step
     if public:label='Опубликован' if run['stage']=='complete' else 'Опубликован · '+step
     if run['status']=='blocked':label='Опубликован с ошибкой' if public else 'Выпуск приостановлен'
@@ -387,7 +413,7 @@ def card(s,user,run):
         visible=[dict(number='Изменение',title=line) for line in run['receipts']['package'].get('public_notes',[])]
     return dict(title='Релиз '+plan['version'],label=label,published=public,execution=True,
                 items=[dict(number=i['number'],title=i['title']) for i in visible],
-                progress=progress,actions=actions,completed=[STEPS[k] for k in STEPS if k in run['receipts']],
+                progress=progress,actions=actions,completed=[('Проверенная сборка подтверждена' if k=='authorize' and single(run) else STEPS[k]) for k in STEPS if k in run['receipts']],
                 retry_at=run.get('retry_at') if waiting else None,
                 fingerprint=b.fingerprint(run))
 
@@ -456,7 +482,23 @@ def active(s,run):
     b.check(s.meta('bundle_release_lock')==p['version'] and not b.busy(s) and not s.meta('bundle_op'))
     b.check(s.meta('telegram_release_enabled')==run['scope'] and run['scope']
             and s.meta('mini_railway_only')=='1' and s.meta('owner_preview_only')=='1')
-    b.check(s.meta(f"mini-action:{run['actor']}:"+run['request'])=='confirm_launch')
+    command=s.meta(f"mini-action:{run['actor']}:"+run['request'])
+    if single(run):
+        proof=b.read(s,'release_consent:'+run['id'])
+        b.check(b.single_approval(s) and run['actor']==owner(s) and command=='approve_release'
+                and p['risk'] in ('T3','T4') and p['scope']==run['scope']
+                and proof.get('binding')==consent_binding(run)
+                and b.permitted(s,p['submitted_by'],p['items'])
+                and s.meta(f"mini-action:{p['submitted_by']}:"+p['submission'])=='review_bundle'
+                and not run.get('windows_choice') and not run.get('production'),'release_scope_changed')
+        if 'package' in run['receipts']:
+            b.check(proof.get('package')==b.fingerprint(run['receipts']['package']),'candidate_conflict')
+        if 'windows' in run['receipts']:
+            require_pass(run)
+            b.check(proof.get('windows')==b.fingerprint(run['receipts']['windows']),'windows_failed')
+    else:
+        b.check(command=='confirm_launch' and not p.get('policy') and not s.meta('release_consent:'+run['id']))
+        b.check(not b.owner_release(s,p['items']),'release_scope_changed')
     b.check(p['version']==target(p['base']) and p['stamp']==b.fingerprint([p['base'],p['items']]))
     b.check(b.read(s,'owner_preview_base')==p['base'] and b.parts(s,p['base'])==p['items']
             and b.can_review(s,run['actor'],p['items']) and p['actor']==run['actor']
@@ -613,7 +655,7 @@ def tick(worker,adapter):
             run.pop('assistant',None)
         if stage=='authorize':
             require_pass(run)
-            if run['plan']['risk']>'T2':
+            if not single(run) and run['plan']['risk']>'T2':
                 if not run.get('production'):
                     with s.transaction():
                         run['status']='approval'
@@ -624,11 +666,19 @@ def tick(worker,adapter):
                 b.check(a['user']==owner(s) and a['artifact']==b.fingerprint(run['receipts']['windows'])
                         and s.meta(f"mini-action:{a['user']}:"+a['request'])=='authorize_public')
             receipt=dict(at=time.time(),mode='automatic' if run['plan']['risk']<='T2' else 'owner')
+            if single(run):
+                receipt.update(mode=b.SINGLE_APPROVAL,consent=consent_binding(run),
+                               gate=b.fingerprint(run['receipts']['windows']))
         else:
             if stage in list(STEPS)[5:]:
                 require_pass(run)
                 b.check('authorize' in run['receipts'])
-                if run['plan']['risk']>'T2':
+                if single(run):
+                    authorization=run['receipts']['authorize']
+                    b.check(authorization.get('mode')==b.SINGLE_APPROVAL
+                            and authorization.get('consent')==consent_binding(run)
+                            and authorization.get('gate')==b.fingerprint(run['receipts']['windows']),'release_scope_changed')
+                elif run['plan']['risk']>'T2':
                     approval=run.get('production',{})
                     b.check(approval.get('user')==owner(s) and approval.get('artifact')==b.fingerprint(run['receipts']['windows'])
                             and s.meta(f"mini-action:{approval['user']}:"+approval['request'])=='authorize_public',
@@ -690,7 +740,12 @@ def tick(worker,adapter):
             run['events'].append(dict(stage=stage,at=time.time()))
             run.update(stage=list(STEPS)[list(STEPS).index(stage)+1],error=None,retry_at=0,status='running')
             run.pop('since',None)
-            if stage=='package' and run['plan']['risk']>'T2':
+            if single(run) and stage in ('package','windows'):
+                proof=b.read(s,'release_consent:'+run['id'])
+                b.check(stage not in proof,'release_scope_changed')
+                proof[stage]=b.fingerprint(receipt)
+                b.write(s,'release_consent:'+run['id'],proof)
+            if stage=='package' and not single(run) and run['plan']['risk']>'T2':
                 run['status']='choose_windows'
                 notify(s,'choose:'+run['id'],owner(s),'Кандидат '+version+' собран. Выберите способ проверки Windows в карточке релиза.')
             if run['stage']=='complete':

@@ -83,7 +83,27 @@ def parts(s, base):
     return result
 
 
+SINGLE_APPROVAL='owner-release-v1'
+
+
+def single_approval(s):
+    # Enable only for a separately verified scope, never by reinterpreting a legacy review.
+    scope=s.meta('telegram_release_enabled')
+    return bool(scope and s.meta('release_approval_policy')==SINGLE_APPROVAL+':'+scope)
+
+
+def owner_release(s,items):
+    return single_approval(s) and any(i['tier'] in ('T3','T4') for i in items)
+
+
+def release_actor(s,hold):
+    review=hold.get('reviewed') or {}
+    if review.get('policy')==SINGLE_APPROVAL:return int(s.meta('owner_preview_owner'))
+    return review.get('user')
+
+
 def approval(s,item):
+    if single_approval(s):return 'not_required'
     if item['tier'] not in ('T3','T4') or policy.role(s,item['user'])!='sergey':
         return 'not_required'
     receipt=read(s,'inclusion:'+fingerprint(item))
@@ -104,7 +124,7 @@ def can_include(s,item):
 
 def can_review(s,user,items):
     return (permitted(s,user,items) and all(can_include(s,i) for i in items)
-            and (policy.role(s,user)=='owner' or max(i['tier'] for i in items)<='T2'))
+            and (single_approval(s) or policy.role(s,user)=='owner' or max(i['tier'] for i in items)<='T2'))
 
 
 def identity(base, items):
@@ -270,6 +290,11 @@ def inspect(s, user):
         if not items:return result
         result.update(partial=True,text='Здесь видны только ваши задачи. Общий состав подтверждает Александр.')
     result['reviewed']=bool(hold.get('reviewed')) and not partial
+    if not partial and owner_release(s,items):
+        result['owner_release']=True
+        result['risk']=max(i['tier'] for i in items)
+        result['approval_pending']=bool(hold.get('reviewed',{}).get('policy')==SINGLE_APPROVAL)
+        result['version']=fingerprint([result['version'],s.meta('telegram_release_enabled'),SINGLE_APPROVAL])
     result['planning']=bool((active or partial) and not op and not hold.get('reviewed'))
     result['items']=[dict(number=i['number'],title=i['title'],approval=approval(s,i),tier=i['tier'],
                           delegated=i['user']!=user,
@@ -295,17 +320,20 @@ def inspect(s, user):
         result['pending_number']=op.get('number') or next(iter(op['removed']),None)
         return result
     if hold:
-        result['commands']=[('Открыть стенд релиза','bundle_stand')]
+        result['commands']=[('Открыть стенд' if result.get('owner_release') else 'Открыть стенд релиза','bundle_stand')]
         result['preview']=hold['preview']
     if not hold.get('reviewed') and all(i['included'] for i in result['items']) and can_review(s,user,items):
-        result['commands'].append(('Подтвердить состав','review_bundle'))
+        label='Подтвердить состав'
+        if result.get('owner_release'):
+            label='Отправить на согласование' if policy.role(s,user)=='sergey' else 'Проверить состав'
+        result['commands'].append((label,'review_bundle'))
     result['text']=s.meta('bundle_error')
     if result['text']:
         result['error_number']=s.meta('bundle_error_number')
     return result
 
 
-def request(s, user, kind, number=None):
+def request(s, user, kind, number=None, *, action_id=None):
     """Called under BEGIN IMMEDIATE. No client-supplied list or revision."""
     base=read(s,'owner_preview_base')
     if kind=='include' and busy(s):return select_accepted(s,user,number)
@@ -341,7 +369,11 @@ def request(s, user, kind, number=None):
             items=[i for i in chosen if i['number'] not in removed],at=time.time())
     if kind in ('include','review_bundle','archive'):
         op.update(number=number,prior_hold=hold)
-        if kind=='review_bundle':op['selection']=decisions
+        if kind=='review_bundle':
+            op['selection']=decisions
+            if owner_release(s,original):
+                check(action_id and not s.meta('mini-action:'+str(user)+':'+action_id))
+                op.update(policy=SINGLE_APPROVAL,action=action_id,scope=s.meta('telegram_release_enabled'))
     s.set_meta('bundle_serial',str(serial))
     s.set_meta('bundle_error','')
     s.set_meta('bundle_error_number','')
@@ -353,6 +385,10 @@ def request(s, user, kind, number=None):
 def guard(s,op):
     if op['kind']=='review_bundle':
         check(can_review(s,op['user'],op['original']))
+        if owner_release(s,op['original']) or op.get('policy'):
+            check(owner_release(s,op['original']) and op.get('policy')==SINGLE_APPROVAL
+                  and op.get('scope')==s.meta('telegram_release_enabled')
+                  and s.meta(f"mini-action:{op['user']}:"+op['action'])=='review_bundle')
         if 'selection' in op:
             check(selection(s,op['base'],op['original'],op['prior_hold'])==op['selection'])
     if op['kind']=='include':check(can_include(s,next(i for i in op['items'] if i['number']==op['number'])))
@@ -537,6 +573,21 @@ def finish(s,op,base,preview):
         if op['kind']=='review_bundle':
             if 'selection' in op:hold['decisions']=op['selection']
             hold['reviewed']=dict(user=op['user'],at=time.time(),stamp=hold['stamp'])
+            if op.get('policy')==SINGLE_APPROVAL:
+                check(hold['preview'] and set(hold['decisions'])=={i['number'] for i in op['items']})
+                hold['reviewed'].update(policy=SINGLE_APPROVAL,action=op['action'],scope=op['scope'])
+                s.set_meta('telegram_release_ready','')
+                s.set_meta('telegram_release_hint','')
+                if policy.role(s,op['user'])=='sergey':
+                    try:from . import sergey_release as cycle
+                    except ImportError:import sergey_release as cycle
+                    risk=max(i['tier'] for i in op['items'])
+                    cycle.notify(s,'request:'+op['id'],cycle.owner(s),
+                        f"Сергей отправил на согласование релиз {cycle.target(base)} · {risk}. "
+                        f"Задач в составе — {len(op['items'])}. Откройте «Управление релизами», "
+                        "выберите этот релиз и нажмите «Открыть стенд». "
+                        "«Согласовать» запустит сборку и автоматический выпуск после успешной проверки Windows.")
+                s.event('release_review_requested',op['id'])
         write(s,'bundle_hold',hold)
         write(s,'bundle_history:'+op['id'],dict(op,result=base))
         write(s,'bundle_op',{})

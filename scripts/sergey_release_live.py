@@ -233,12 +233,19 @@ class Adapter(LiveAdapter):
 def ready(worker):
     s=worker.intake
     hold=b.read(s,'bundle_hold')
-    user=hold.get('reviewed',{}).get('user')
+    user=b.release_actor(s,hold)
     if not user:return
     plan=cycle.proposal(s,user)
     adapter=Adapter(worker,plan['version'])
     scope=adapter.scopes()
-    report=adapter.preflight(plan,scope)
+    if plan.get('policy')==b.SINGLE_APPROVAL:
+        # Windows availability must not block sending a request. Run the full
+        # physical preflight after the owner has authorized this exact plan.
+        b.baseline(plan['base'])
+        b.check(live_build(b.identity(plan['base'],plan['items'])),'bundle_preview_changed')
+        adapter.verify_items(plan)
+        report=dict(busy=False,reason='')
+    else:report=adapter.preflight(plan,scope)
     return dict(plan=b.fingerprint(plan),scope=scope,version=plan['version'],busy=report['busy'],reason=report['reason'])
 
 
@@ -261,12 +268,14 @@ def service(worker):
     hold=b.read(s,'bundle_hold')
     if not hold.get('reviewed'):return False
     if s.db.execute("SELECT 1 FROM preview_queue WHERE stage='queued'").fetchone():return False
-    if time.time()<getattr(worker,'next_release_check',0) and hold['stamp']==getattr(worker,'last_release_stamp',None):return False
-    worker.last_release_stamp=hold['stamp']
+    review=b.fingerprint(hold)
+    if time.time()<getattr(worker,'next_release_check',0) and review==getattr(worker,'last_release_stamp',None):return False
+    worker.last_release_stamp=review
     worker.next_release_check=time.time()+180
     try:
         report=ready(worker)
         b.check(report['scope']==scope,'release_scope_changed')
+        b.check(review==b.fingerprint(b.read(s,'bundle_hold')) and not b.reserved(s) and not b.busy(s))
         s.set_meta('telegram_release_ready',report['plan'])
         s.set_meta('telegram_windows_busy','1' if report['busy'] else '0')
         s.set_meta('telegram_windows_reason',report['reason'])
@@ -278,9 +287,26 @@ def service(worker):
     return False
 
 
+def enable_single_approval(s,current_scope,approved_scope):
+    """Apply an explicitly pinned change of release policy without authorizing any release."""
+    b.check(re.fullmatch(r'[a-f0-9]{64}',approved_scope or '') and current_scope==approved_scope,
+            'release_scope_changed')
+    with s.transaction():
+        b.check(s.meta('owner_preview_only')==s.meta('mini_railway_only')=='1'
+                and s.meta('telegram_pilot_complete') and s.meta('telegram_release_enabled')
+                and not b.reserved(s) and not b.read(s,'bundle_hold').get('reviewed')
+                and not any(run['status']!='complete' for run in cycle.runs(s)),'bundle_changed')
+        s.set_meta('telegram_release_ready','')
+        s.set_meta('telegram_release_hint','')
+        s.set_meta('telegram_release_enabled',approved_scope)
+        s.set_meta('release_approval_policy',b.SINGLE_APPROVAL+':'+approved_scope)
+        s.event('release_policy_enabled',approved_scope)
+
+
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('action',choices=['check','enable-pilot'])
+    parser.add_argument('action',choices=['check','enable-pilot','enable-single-approval'])
+    parser.add_argument('--approved-scope')
     args=parser.parse_args()
     try:from .sergey_preview import PreviewWorker
     except ImportError:from sergey_preview import PreviewWorker
@@ -291,6 +317,12 @@ def main():
     w.state=DeliveryStore.__new__(DeliveryStore)
     w.state.db=sqlite3.connect(Path(w.config['delivery_state']).as_uri()+'?mode=ro',uri=True)
     w.state.db.row_factory=sqlite3.Row
+    if args.action=='enable-single-approval':
+        reader=Adapter.__new__(Adapter)
+        reader.linear=w.linear
+        enable_single_approval(w.intake,reader.scopes(),args.approved_scope)
+        print('Release policy updated. No release started.')
+        return
     report=ready(w)
     b.check(report and report['version']==cycle.VERSION)
     if args.action=='enable-pilot':

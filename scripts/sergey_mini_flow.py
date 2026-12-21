@@ -296,9 +296,15 @@ def release_cards(group,tasks):
             label='Не удалось изменить состав'
         if not label:
             label='Состав подтверждён и готов к публикации' if reviewed else 'Ожидает подтверждения' if len(selected)==len(items) else 'Формируется'
+        if group.get('owner_release') and not pending:
+            if group.get('approval_pending'):label='Ожидает согласования Александра'
+            elif len(selected)==len(items):label='Состав готов к согласованию'
         if group.get('partial'):label='Ваши задачи в составе'
         cards['current']=dict(title=title,base=base,label=label,items=selected,
                               remaining=len(items)-len(selected),reviewed=reviewed,pending=pending)
+        if group.get('owner_release'):
+            cards['current'].update(owner_release=True,risk=group['risk'],approval_pending=group.get('approval_pending',False))
+            for item in selected:item['tier']=next(i['tier'] for i in items if i['number']==item['number'])
         if group.get('retry_item'):
             item=group['retry_item']
             cards['current']['progress']=item['number']+' · '+item['title']
@@ -332,6 +338,12 @@ def pending_create(s,d):
 def snapshot(s,user):
     st=load(s,user)
     v=st['view']
+    if v==['release','current'] and st.get('submitted_release'):
+        # Keep the submitter on this execution when the owner approves in another session.
+        saved=st['submitted_release']
+        run=bundle.read(s,releases.KEY+saved['version'])
+        if run.get('plan',{}).get('submission')==saved['action'] and run['plan']['submitted_by']==user:
+            v=['release',saved['version']]
     name=v[0]
     d=draft(st)
     phase=d['phase'] if d else None
@@ -379,6 +391,7 @@ def snapshot(s,user):
         item=members.get(task['number'])
         if task['number'] in own_requests:task['consent']=own_requests[task['number']]
         if item and task['stage']=='accepted':
+            if bundle.single_approval(s):task['release_tier']=item['tier']
             task['included']=item['included']
             task['consent']=item['approval']
             if group_state.get('pending_number')==task['number']:
@@ -387,7 +400,14 @@ def snapshot(s,user):
                 task['decision_error']=group_state['text']
     if name=='root':
         actions=[('Управление релизами','bundle'),('Создать задачу','new'),('Завести баг','bug'),('Мои задачи','list')]
-        if owner:actions.append(('Управление разработкой','manage'))
+        if owner:
+            actions.append(('Управление разработкой','manage'))
+            if bundle.single_approval(s):
+                pending=bundle.inspect(s,user)
+                if pending.get('approval_pending'):
+                    title='Релиз '+releases.target(bundle.read(s,'owner_preview_base'))+' · '+pending['risk']
+                    out['approval_title']=title
+                    actions.append((title,'release:current'))
         elif not opened:text=policy.PAUSED
     elif name in ('bundle','release'):
         cards=release_cards(group_state,tasks)
@@ -400,7 +420,7 @@ def snapshot(s,user):
         t=None
         if name=='bundle':
             out['releases']=[dict(key=k,title=c['title'],base=c.get('base'),label=c['label'],count=len(c['items']),execution=c.get('execution'),
-                                  published=bool(c.get('published')),reviewed=bool(c.get('reviewed')))
+                                  published=bool(c.get('published')),reviewed=bool(c.get('reviewed')),approval_pending=bool(c.get('approval_pending')))
                              for k,c in cards.items()]
             actions=[(c['title'],'release:'+k) for k,c in cards.items()]
             if 'current' not in cards and not s.meta('bundle_release_lock'):
@@ -419,7 +439,9 @@ def snapshot(s,user):
                         if not item['included'] and item['approval'] in ('not_required','approved'):
                             actions.append(('Принять в релиз '+item['number'],'include:'+item['number']))
                             cards['current'].setdefault('available',[]).append(dict(number=item['number'],title=item['title']))
-                if plan:actions.append(('Выпустить релиз' if plan['risk']<='T2' else 'Подготовить кандидата','launch'))
+                if plan and plan.get('policy')==bundle.SINGLE_APPROVAL:
+                    if owner and group_state.get('preview'):actions.append(('Согласовать','approve_release'))
+                elif plan:actions.append(('Выпустить релиз' if plan['risk']<='T2' else 'Подготовить кандидата','launch'))
                 text=group_state['text']
                 if group_state.get('reviewed') and not plan and owner:
                     text=s.meta('telegram_release_hint')
@@ -427,6 +449,15 @@ def snapshot(s,user):
                     reason=s.meta('telegram_windows_reason') if owner else ''
                     text=(reason or 'Windows пока недоступен для проверки.')+' Бот дождётся освобождения компьютера.'
                 out['preview']=group_state.get('preview')
+                if group_state.get('approval_pending'):
+                    if not owner:text='Состав отправлен Александру. После согласования бот сам выполнит проверку и выпуск.'
+                    elif not plan:text=text or 'Проверяем готовность выпуска. Кнопка согласования появится автоматически.'
+                    elif s.meta('owner_preview_mode')=='ale537-mirror-v1':
+                        text='«Согласовать» запустит учебный выпуск. Проверка Windows и публикация моделируются.'
+                    else:
+                        text='«Согласовать» запустит сборку и автоматическую проверку на Windows. После успешной проверки бот опубликует этот же пакет и уведомит вас и Сергея.'
+                elif group_state.get('owner_release') and not group_state.get('pending') and not text:
+                    text='Уровень выпуска определяется по максимальному риску изменений. Александр согласует весь состав один раз.'
                 if group_state.get('pending')=='developing':
                     text=(text+' ' if text else '')+'Подтвердить состав можно после завершения работы на стенде.'
                 if ((cards['current']['remaining'] and (not group_state.get('pending') or group_state.get('planning'))) or
@@ -437,7 +468,7 @@ def snapshot(s,user):
             actions=[a for a in group_state['commands'] if a[1]=='reconcile']
     elif name=='launch':
         ticket=st.get('launch_ticket',{})
-        if plan and ticket.get('plan')==out['plan_id'] and ticket.get('scope')==s.meta('telegram_release_enabled') and ticket.get('expires',0)>time.time():
+        if plan and not plan.get('policy') and ticket.get('plan')==out['plan_id'] and ticket.get('scope')==s.meta('telegram_release_enabled') and ticket.get('expires',0)>time.time():
             lines=['Релиз '+plan['version']+' · '+plan['risk']]+[i['number']+' · '+i['title'] for i in plan['items']]
             auto=plan['risk']<='T2'
             lines.append('Бот соберёт кандидат, проверит резервную копию и автоматически обновит программу на свободном стенде Windows.' if auto
@@ -783,6 +814,12 @@ def mutate(s,user,p,*,release_reader,build_check=None):
                 try:releases.decide(s,user,cmd,request_id)
                 except DeliveryBlocked:raise Invalid(409,'Запрос изменился.') from None
                 if name=='consent':st['view']=st['stack'].pop()
+            elif cmd=='approve_release':
+                require(name=='release' and st['view']==['release','current'] and policy.role(s,user)=='owner')
+                ticket=dict(plan=screen['plan_id'],scope=s.meta('telegram_release_enabled'),expires=time.time()+30)
+                try:releases.start(s,user,ticket,request_id,command=cmd)
+                except DeliveryBlocked:raise Invalid(409,'Состав изменился. Откройте релиз заново.') from None
+                st.update(view=['release',s.meta('bundle_release_lock')],stack=[['root'],['bundle']])
             elif cmd=='launch':
                 st['launch_ticket']=dict(plan=screen['plan_id'],scope=s.meta('telegram_release_enabled'),expires=time.time()+300)
                 st['stack'].append(st['view'])
@@ -795,7 +832,7 @@ def mutate(s,user,p,*,release_reader,build_check=None):
                 except DeliveryBlocked:raise Invalid(409,'Проверка состава устарела. Откройте релиз заново.') from None
                 st.update(view=['release',s.meta('bundle_release_lock')],stack=[['root'],['bundle']])
             elif cmd in releases.WINDOWS_ACTIONS or cmd in ('retry_release','authorize_public','verified_release','report_release'):
-                version=st['view'][1]
+                version=screen['view'][1]
                 if cmd=='report_release':
                     require(policy.accepting(s),policy.PAUSED)
                     if d and d.get('phase')!='creating' and not d.get('saved'):
@@ -807,6 +844,7 @@ def mutate(s,user,p,*,release_reader,build_check=None):
                     fresh(st,'bug')
                     draft(st)['release_problem']=version
             elif cmd.startswith('release:'):
+                if cmd=='release:current':st.pop('submitted_release',None)
                 st.update(view=['release',cmd.split(':')[1]],stack=[['root'],['bundle']])
             elif cmd.startswith('archive:'):
                 st['stack'].append(st['view'])
@@ -822,7 +860,10 @@ def mutate(s,user,p,*,release_reader,build_check=None):
                     try:
                         if cmd.startswith('include:'):bundle.request(s,user,'include',cmd.split(':')[1])
                         elif cmd=='archive_confirm':bundle.request(s,user,'archive',st['view'][1])
-                        else:bundle.request(s,user,cmd)
+                        else:
+                            op=bundle.request(s,user,cmd,action_id=request_id)
+                            if op.get('policy')==bundle.SINGLE_APPROVAL:
+                                st['submitted_release']=dict(version=releases.target(op['base']),action=request_id)
                     except DeliveryBlocked:raise Invalid(409,'Состав изменился. Проверьте его заново.') from None
                 if cmd=='archive_confirm':
                     st['view']=st['stack'].pop()

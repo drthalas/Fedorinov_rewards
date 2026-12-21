@@ -443,7 +443,7 @@ function taskCount(count,nominative=false) {
   return count+' '+form;
 }
 function releaseStatusLine(release) {
-  const status=release.published || release.reviewed ? 'accepted' : 'decision';
+  const status=release.published || (release.reviewed && !release.approval_pending) ? 'accepted' : 'decision';
   const line=el('span',release.label,'status '+status);
   if(release.base)Object.assign(line.dataset,{releaseBase:release.base,label:release.label,status});
   line.setAttribute('role','status');
@@ -465,10 +465,10 @@ function renderAutoArchive(option,entry){
 function renderReleaseActions(){
   for(const entry of state.actions){
     if(state.release_card?.available?.some(item=>entry.command==='include:'+item.number))continue;
-    if(entry.command.startsWith('include:') || ['review_bundle','reconcile','list','launch','retry_release','authorize_public','verified_release','report_release',
+    if(entry.command.startsWith('include:') || ['review_bundle','reconcile','list','launch','approve_release','retry_release','authorize_public','verified_release','report_release',
         'windows_auto','windows_manual','manual_pass','manual_fail','refresh_backup'].includes(entry.command)){
       const button=actionButton(entry.label,entry.command,['report_release','windows_manual','manual_fail','list'].includes(entry.command)?'secondary':'primary');
-      if(entry.command==='launch')button.dataset.launch='true';
+      if(['launch','approve_release'].includes(entry.command))button.dataset.launch='true';
       screen.append(button);
     }
   }
@@ -479,7 +479,7 @@ function taskListRow(task,command) {
   const title=task.kind==='bug'?'Баг · '+task.number:task.number;
   const header=el('div',undefined,'task-header');
   const label=el('div',title,'task-number');
-  if(task.category)label.append(el('span',task.category,'tier'));
+  if(task.category || task.release_tier)label.append(el('span',task.category || task.release_tier,'tier'));
   const mark=el('span',task.category_pending?'Сохраняем…':task.waiting?'Ожидайте…':task.included?'✓ В составе':'','decision-mark');
   mark.setAttribute('role','status');
   const consent={pending:'На согласовании',approved:'Согласовано',returned:'На доработку',rejected:'Отклонено',missing:'Нужно согласование'};
@@ -596,6 +596,7 @@ function render() {
   if (name === 'root') {
     const root = el('section', undefined, 'home');
     for (const [title, subtitle, symbol, command, variant] of [
+      ...(state.approval_title ? [[state.approval_title,'Ожидает вашего согласования','↗','release:current','']] : []),
       ['Создать задачу', 'Расскажите голосом или текстом', '+', 'new', 'primary'],
       ['Завести баг', 'Сообщите, что работает неправильно', '!', 'bug', 'bug'],
       ['Мои задачи', 'Статусы и проверка', '≡', 'list', ''],
@@ -629,12 +630,13 @@ function render() {
     if(release){
       const panel=el('section',undefined,'panel release-card');
       panel.append(el('h2',release.title),releaseStatusLine(release));
+      if(release.owner_release)panel.append(el('p','Уровень выпуска · '+release.risk,'body-copy release-hint'));
       if(release.items.length && (release.available?.length || release.pending==='developing')){
         panel.append(el('p','В составе','eyebrow'));
       }
       for(const item of release.items){
         const line=el('div',undefined,'field');
-        line.append(el('span',item.number,'task-number'),el('p',item.title));
+        line.append(el('span',item.number+(item.tier?' · '+item.tier:''),'task-number'),el('p',item.title));
         panel.append(line);
       }
       if(release.available?.length){
@@ -666,8 +668,8 @@ function render() {
       }
       screen.append(panel);
       const stand=state.actions.find(entry=>entry.command==='bundle_stand');
-      if(stand && state.preview)screen.append(actionButton(stand.label,stand.command));
-      if(release.reviewed && !release.pending && !state.can_launch){
+      if(stand && state.preview)screen.append(actionButton(stand.label,stand.command,release.owner_release?'secondary':'primary'));
+      if(release.reviewed && !release.owner_release && !release.pending && !state.can_launch){
         const locked=el('button','Выпустить релиз','action secondary locked-action');
         locked.disabled=true;
         locked.setAttribute('aria-disabled','true');
