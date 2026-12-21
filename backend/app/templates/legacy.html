@@ -9,9 +9,6 @@
   {% if not settings.db_exists and tab != "about" %}
     <div class="notice notice-error">База не найдена: {{ settings.rewards_db_path }}</div>
   {% elif tab == "rewards" %}
-    {% set data_folder = settings.rewards_data_dir %}
-    {% set data_folder_name = data_folder.name or data_folder %}
-    <span class="legacy-active-database" title="База · {{ data_folder_name }}">База · {{ data_folder_name }}</span>
     <div class="legacy-layout" data-legacy-rewards-layout>
       <aside class="legacy-sidebar">
         <div class="legacy-panel-title legacy-filter-title"><span class="legacy-panel-heading-icon" aria-hidden="true"></span>Фильтры</div>

@@ -27,6 +27,7 @@ from ..repositories.guides_write import (
     update_guide_level_item,
     update_rank,
 )
+from ..services.app_settings import program_title
 from ..services.guide_images import (
     MAX_GUIDE_IMAGE_BYTES,
     GuideImageValidationError,
@@ -215,11 +216,9 @@ def guides_index(
     focus: str = "",
 ):
     settings = get_settings()
-    return templates.TemplateResponse(
-        request,
-        "guides.html",
-        _context(settings, request, return_to, status, section=section, open_nodes=open, focus=focus),
-    )
+    context = _context(settings, request, return_to, status, section=section, open_nodes=open, focus=focus)
+    context["app_display_name"] = program_title(settings)
+    return templates.TemplateResponse(request, "guides.html", context)
 
 
 @router.get("/guides/ranks/new")

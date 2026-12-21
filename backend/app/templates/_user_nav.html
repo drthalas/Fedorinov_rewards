@@ -51,3 +51,7 @@
     <a class="{% if active_nav == 'about' %}active{% endif %}" href="/legacy?tab=about" data-about-nav>О программе</a>
   </nav>
 </header>
+{% if app_display_name is defined %}
+  {% set database_label = ("База — " ~ app_display_name)|trim %}
+  <span class="legacy-active-database" title="{{ database_label }}">{{ database_label }}</span>
+{% endif %}

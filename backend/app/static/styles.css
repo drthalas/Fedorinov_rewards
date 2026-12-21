@@ -6555,9 +6555,23 @@ body.legacy-rewards-theme::after {
     border-width: 0;
   }
 
-  body.legacy-rewards-theme::before,
-  .legacy-active-database {
+  body.legacy-rewards-theme::before {
     display: none;
+  }
+
+  /* Keep the database name on a compact rail when the full frame collapses. */
+  .legacy-body:has(> .legacy-active-database) {
+    padding-left: 32px;
+  }
+
+  .legacy-body:has(> .legacy-active-database)::before {
+    display: block;
+    inset: 0 auto 0 0;
+    width: 32px;
+  }
+
+  .legacy-active-database {
+    left: 16px;
   }
 
   .legacy-rewards-theme .legacy-app-header::after {

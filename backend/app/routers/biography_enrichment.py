@@ -15,6 +15,7 @@ from ..services import biography_enrichment as service
 from ..services import manual_import_review as manual
 from ..services import manual_review_choices as choices
 from ..services import enrichment_workflow as workflow, enrichment_import_jobs as import_jobs, enrichment_export_jobs as export_jobs
+from ..services.app_settings import program_title
 from ..services.dates import format_birth_year_input
 from ..services.navigation import safe_return_to
 from ..services.write_guard import WriteBlockedError
@@ -48,6 +49,7 @@ def _render(request, *, level='biographies', status_code=200, **context):
             summary_url += '?' + request.url.query
     context['without_awards_url'] = WITHOUT_AWARDS_URL + '?' + urlencode({'return_to': summary_url})
     context['without_biographies_url'] = WITHOUT_BIOGRAPHIES_URL + '?' + urlencode({'return_to': summary_url})
+    context['app_display_name'] = program_title(settings)
     return templates.TemplateResponse(request, 'biography_enrichment.html',
         {'settings': settings, 'level': level, 'base': BASE, 'row_guidance': service.row_guidance, 'year_label':format_birth_year_input, **context}, status_code=status_code)
 
