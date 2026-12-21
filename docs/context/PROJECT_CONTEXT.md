@@ -1,5 +1,13 @@
 # Контекст проекта
 
+## 2.0.48 · 2026-12-21
+
+- Уточнён текст подсказки.
+
+Задачи Linear — ALE-567 r1.
+
+Затронутые файлы — backend/app/templates/biography_enrichment.html, tests/test_ale567_import_hint.py.
+
 ## 2.0.47 · 2026-12-21
 
 - Уточнён текст подсказки.
