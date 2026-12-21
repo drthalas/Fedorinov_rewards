@@ -8330,6 +8330,11 @@ body.legacy-rewards-theme::after {
   font-size: 0.88em;
 }
 
+.workspace-recent-inactive {
+  color: #ffdf4d;
+  font-size: 0.88em;
+}
+
 .workspace-actions {
   display: flex;
   flex-wrap: wrap;

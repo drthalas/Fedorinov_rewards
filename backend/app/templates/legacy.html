@@ -986,7 +986,11 @@
                       {% if active %}aria-current="true" disabled{% endif %}>
                 <span class="workspace-recent-label">
                   <strong>{{ folder.name or folder }}</strong>
-                  {% if active %}<span class="workspace-recent-active">Активна</span>{% endif %}
+                  {% if active %}
+                  <span class="workspace-recent-active">Активна</span>
+                  {% else %}
+                  <span class="workspace-recent-inactive">Не активно</span>
+                  {% endif %}
                 </span>
                 <span class="workspace-recent-path">{{ folder }}</span>
               </button>
