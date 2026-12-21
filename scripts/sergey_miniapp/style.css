@@ -53,12 +53,14 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 .release-count{display:block;margin-top:8px;font-size:.92rem;color:var(--muted)}
 .release-hint{margin:16px 0 0}
 .release-card .field p{line-height:1.5}
+.release-card .field .action{margin-top:12px}
+.release-card .eyebrow{margin-top:24px}
 .release-card .status:before,.release-row .status:before{flex-shrink:0}
 .release-card~.action{display:block}
 .release-card~.action+.action{margin-top:10px}
 .release-card+.locked-action:disabled{margin-top:0}
 .task-entry .task-header{align-items:center;margin-bottom:4px}
-.bundle-toggle{padding:10px 12px;min-height:44px;background:var(--soft);border:0;border-radius:12px;color:var(--accent);font-weight:600;font-size:.92rem}
+.bundle-toggle{flex-shrink:0;white-space:nowrap;padding:10px 12px;min-height:44px;background:var(--soft);border:0;border-radius:12px;color:var(--accent);font-weight:600;font-size:.92rem}
 .bundle-toggle:after{content:"";display:inline-block;width:6px;height:6px;margin:0 2px 3px 10px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg)}
 .bundle-toggle[aria-expanded=true]:after{transform:rotate(225deg);margin-bottom:0}
 .decision-mark{color:var(--accent);font-weight:600;white-space:nowrap}

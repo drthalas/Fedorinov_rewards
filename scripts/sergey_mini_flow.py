@@ -293,6 +293,7 @@ def release_cards(group,tasks):
             label='Не удалось изменить состав'
         if not label:
             label='Состав подтверждён и готов к публикации' if reviewed else 'Ожидает подтверждения' if len(selected)==len(items) else 'Формируется'
+        if group.get('partial'):label='Ваши задачи в составе'
         cards['current']=dict(title=title,base=base,label=label,items=selected,
                               remaining=len(items)-len(selected),reviewed=reviewed,pending=pending)
         if group.get('retry_item'):
@@ -409,6 +410,12 @@ def snapshot(s,user):
             if v[1]=='current':
                 actions=list(group_state['commands'])
                 if retry:actions.insert(0,retry)
+                elif (not group_state.get('text') or group_state.get('partial')) and (
+                        not group_state.get('pending') or group_state.get('planning')):
+                    for item in members.values():
+                        if not item['included'] and item['approval'] in ('not_required','approved'):
+                            actions.append(('Принять в релиз '+item['number'],'include:'+item['number']))
+                            cards['current'].setdefault('available',[]).append(dict(number=item['number'],title=item['title']))
                 if plan:actions.append(('Выпустить релиз' if plan['risk']<='T2' else 'Подготовить кандидата','launch'))
                 text=group_state['text']
                 if group_state.get('reviewed') and not plan and owner:
@@ -417,7 +424,9 @@ def snapshot(s,user):
                     reason=s.meta('telegram_windows_reason') if owner else ''
                     text=(reason or 'Windows пока недоступен для проверки.')+' Бот дождётся освобождения компьютера.'
                 out['preview']=group_state.get('preview')
-                if ((cards['current']['remaining'] and not group_state.get('pending')) or
+                if group_state.get('pending')=='developing':
+                    text=(text+' ' if text else '')+'Подтвердить состав можно после завершения работы на стенде.'
+                if ((cards['current']['remaining'] and (not group_state.get('pending') or group_state.get('planning'))) or
                         group_state.get('active_stage')=='review'):
                     actions.append(('Мои задачи','list'))
         else:
@@ -445,7 +454,7 @@ def snapshot(s,user):
         else:text='Запрос больше не актуален.'
     elif name=='archive':
         item=members.get(v[1])
-        if item and not group_state.get('pending') and group_state['version']==v[2]:
+        if item and not group_state.get('pending') and not group_state.get('partial') and group_state['version']==v[2]:
             text=item['number']+' · '+item['title']+'\n\nИзменение уйдёт с тестового стенда и не попадёт в будущие выпуски. История сохранится. Остальные выбранные задачи останутся в составе. Итоговый состав нужно будет подтвердить заново.'
             actions=[('Подтвердить перенос в архив','archive_confirm'),('Отмена','archive_cancel')]
         else:
@@ -508,13 +517,14 @@ def snapshot(s,user):
                 actions.append(('Сменить категорию','tier:'+number))
             if own_requests.get(number)=='missing':
                 actions.append(('Запросить согласование','ask:'+number))
-            if number in members and not group_state.get('pending'):
+            if number in members and (not group_state.get('pending') or group_state.get('planning')):
                 item=members[number]
                 if not item['included']:
                     if item['approval'] in ('not_required','approved'):actions.append(('Принять в релиз','include:'+number))
                     elif item['approval']=='missing' and not owner:actions.append(('Запросить согласование','ask:'+number))
                     elif item['approval']=='pending' and owner:actions.append(('Рассмотреть запрос','consent:'+number))
-                actions.append(('Добавить в архив','archive:'+number))
+                if not group_state.get('pending') and not group_state.get('partial'):
+                    actions.append(('Добавить в архив','archive:'+number))
         if any(c=='reconcile' for _,c in group_state.get('commands',[])):
             text=group_state['text']
             actions.extend(group_state['commands'])
@@ -571,7 +581,7 @@ def snapshot(s,user):
                     actions.append(retry)
                 if t['preview']:actions.append(('Посмотреть на стенде','stand'))
                 if t['token']:actions.append(('Есть замечания','changes'))
-            if t['stage']=='accepted' and t['number'] in members and not group_state.get('pending'):
+            if t['stage']=='accepted' and t['number'] in members and not group_state.get('pending') and not group_state.get('partial'):
                 actions.append(('В архив','archive:'+t['number']))
             elif t['stage'] not in ('accepted','published'):out['locked']=LATE_ACTIONS[t['stage']]
     elif name=='feedback' and t:

@@ -172,6 +172,51 @@ def cancel_extension(s,row):
     write(s,'bundle_hold',hold)
 
 
+def accepted_items(s,base):
+    """Only accepted revisions. An item back in development loses its old eligibility."""
+    active=s.db.execute('SELECT identifier FROM preview_queue WHERE active=1').fetchone()
+    if not active:
+        check(base['head']==base['current_head'])
+        return parts(s,base)
+    version,*numbers=base['composition']
+    return parts(s,dict(base,composition=[version]+[n for n in numbers if n!=active[0]]))
+
+
+def selection(s,base,items,hold):
+    """An early selection binds one acceptance, not the changing Railway deployment."""
+    decisions=dict(hold.get('decisions',{}))
+    picks=read(s,'bundle_choices')
+    for item in items:
+        n=item['number']
+        pick=picks.get(n)
+        if not pick or not can_include(s,item):continue
+        role=policy.role(s,pick.get('user'))
+        if (role=='owner' or (role=='sergey' and pick['user']==item['user'])) and (
+                pick.get('stamp')==fingerprint([base['production_head'],item])):
+            decisions.setdefault(n,pick)
+    return decisions
+
+
+def select_accepted(s,user,number):
+    """Save intent in the Mini App transaction. Do not start a worker operation."""
+    view=inspect(s,user)
+    check(view.get('planning') and not reserved(s) and not view.get('reviewed'))
+    check(s.meta('owner_preview_only')==s.meta('mini_railway_only')=='1')
+    check(any(i['number']==number and not i['included'] for i in view['items']))
+    base=read(s,'owner_preview_base')
+    item=next((i for i in accepted_items(s,base) if i['number']==number),None)
+    role=policy.role(s,user)
+    check(item and can_include(s,item) and
+          (role=='owner' or (role=='sergey' and item['user']==user)))
+    picks=read(s,'bundle_choices')
+    picks[number]=dict(user=user,at=time.time(),operation=uuid.uuid4().hex,
+                       stamp=fingerprint([base['production_head'],item]))
+    write(s,'bundle_choices',picks)
+    s.set_meta('telegram_release_ready','')
+    s.event('bundle_selected',number+' '+picks[number]['operation'])
+    return picks[number]
+
+
 def inspect(s, user):
     base = read(s,'owner_preview_base')
     op, hold = read(s,'bundle_op'), read(s,'bundle_hold')
@@ -188,9 +233,6 @@ def inspect(s, user):
         result['text']='Идёт выпуск релиза. Новые задачи ждут в очереди.'
         return result
     active=s.db.execute('SELECT * FROM preview_queue WHERE active=1').fetchone()
-    if active and not hold:
-        result['text']='Стенд занят. Завершите проверку текущей задачи, чтобы изменить состав.'
-        return result
     if not base.get('production_head'):
         result['text']='Подготовка общего стенда ещё не завершена.'
         return result
@@ -198,9 +240,14 @@ def inspect(s, user):
         if hold.get('editing'):
             check(active and active['draft_id']==hold['editing'])
             previous=hold['previous_base']
-            items=hold['previous_items']
             check(base['head']==previous['head'] and base['composition']==previous['composition'])
-            stamp=fingerprint([previous,items])
+            stamp=fingerprint([previous,hold['previous_items']])
+            items=accepted_items(s,base)
+            check(items==[i for i in hold['previous_items'] if i['key']!=active['draft_id']])
+        elif active:
+            check(not hold)
+            items=accepted_items(s,base)
+            stamp=fingerprint([base,items])
         else:
             items = parts(s,base)
             check(base['head']==base['current_head'] or
@@ -211,16 +258,19 @@ def inspect(s, user):
     except (KeyError,DeliveryBlocked,IndexError,TypeError):
         result['text']='Данные стенда изменились. Сначала нужна сверка.'
         return result
-    result.update(version=fingerprint([stamp,hold,op,[approval(s,i) for i in items],s.meta('bundle_error'),s.meta('bundle_error_number')]),
+    decisions=selection(s,base,items,hold)
+    result.update(version=fingerprint([stamp,hold,op,decisions,[approval(s,i) for i in items],s.meta('bundle_error'),s.meta('bundle_error_number')]),
                   release=base['composition'][0])
     if not items:
         result['text']='Принятых изменений пока нет.'
         return result
-    if not permitted(s,user,items):
-        result['text']='В составе есть изменения, для которых нужно решение Александра.'
-        return result
-    decisions=hold.get('decisions',{})
-    result['reviewed']=bool(hold.get('reviewed'))
+    partial=not permitted(s,user,items)
+    if partial:
+        items=[i for i in items if policy.role(s,user)=='sergey' and i['user']==user]
+        if not items:return result
+        result.update(partial=True,text='Здесь видны только ваши задачи. Общий состав подтверждает Александр.')
+    result['reviewed']=bool(hold.get('reviewed')) and not partial
+    result['planning']=bool((active or partial) and not op and not hold.get('reviewed'))
     result['items']=[dict(number=i['number'],title=i['title'],approval=approval(s,i),tier=i['tier'],
                           delegated=i['user']!=user,
                           included=bool(hold.get('reviewed') or i['number'] in decisions)) for i in items]
@@ -231,10 +281,13 @@ def inspect(s, user):
             result['active_number']=active['identifier']
             result['active_stage']=active['stage']
             b=json.loads(active['body'])
-            if (active['stage']=='review' and b.get('verified_revision')==active['revision']
+            if (not partial and active['stage']=='review' and b.get('verified_revision')==active['revision']
                     and b.get('deployment_id')==base['current_deployment']
                     and b.get('deployed_head')==base['current_head']==b.get('source_head') and b.get('preview_url')):
                 result.update(preview=b['preview_url'],commands=[('Открыть стенд релиза','bundle_stand')])
+        return result
+    if partial:
+        if op:result['pending']='developing'
         return result
     if op:
         # Keep the last verified rows visible. A pending operation never counts as a decision.
@@ -243,9 +296,9 @@ def inspect(s, user):
         return result
     if hold:
         result['commands']=[('Открыть стенд релиза','bundle_stand')]
-        if not hold.get('reviewed') and all(i['included'] for i in result['items']) and can_review(s,user,items):
-            result['commands'].append(('Подтвердить состав','review_bundle'))
         result['preview']=hold['preview']
+    if not hold.get('reviewed') and all(i['included'] for i in result['items']) and can_review(s,user,items):
+        result['commands'].append(('Подтвердить состав','review_bundle'))
     result['text']=s.meta('bundle_error')
     if result['text']:
         result['error_number']=s.meta('bundle_error_number')
@@ -255,8 +308,10 @@ def inspect(s, user):
 def request(s, user, kind, number=None):
     """Called under BEGIN IMMEDIATE. No client-supplied list or revision."""
     base=read(s,'owner_preview_base')
+    if kind=='include' and busy(s):return select_accepted(s,user,number)
     check(not busy(s) and not reserved(s) and base['head']==base['current_head'])
     original=parts(s,base)
+    if kind=='include' and not permitted(s,user,original):return select_accepted(s,user,number)
     check(original and permitted(s,user,original) and s.meta('mini_railway_only')=='1')
     pins=base.get('pins',{}).copy()
     if kind=='seed':
@@ -267,11 +322,10 @@ def request(s, user, kind, number=None):
     else:
         check(base.get('production_head') and kind in ('archive','include','review_bundle'))
         hold=read(s,'bundle_hold')
-        check(kind!='review_bundle' or hold)
         check(not hold or hold['stamp']==fingerprint([base,original]))
         if kind in ('include','review_bundle'):
             check(not hold.get('reviewed'))
-            decisions=hold.get('decisions',{})
+            decisions=selection(s,base,original,hold)
             if kind=='include':
                 check(number in base['composition'][1:] and number not in decisions)
                 check(can_include(s,next(i for i in original if i['number']==number)))
@@ -287,6 +341,7 @@ def request(s, user, kind, number=None):
             items=[i for i in chosen if i['number'] not in removed],at=time.time())
     if kind in ('include','review_bundle','archive'):
         op.update(number=number,prior_hold=hold)
+        if kind=='review_bundle':op['selection']=decisions
     s.set_meta('bundle_serial',str(serial))
     s.set_meta('bundle_error','')
     s.set_meta('bundle_error_number','')
@@ -296,7 +351,10 @@ def request(s, user, kind, number=None):
 
 
 def guard(s,op):
-    if op['kind']=='review_bundle':check(can_review(s,op['user'],op['original']))
+    if op['kind']=='review_bundle':
+        check(can_review(s,op['user'],op['original']))
+        if 'selection' in op:
+            check(selection(s,op['base'],op['original'],op['prior_hold'])==op['selection'])
     if op['kind']=='include':check(can_include(s,next(i for i in op['items'] if i['number']==op['number'])))
     if 'prior_hold' in op:
         check(read(s,'bundle_hold')==op['prior_hold'])
@@ -474,6 +532,7 @@ def finish(s,op,base,preview):
         if op['kind']=='include':
             hold['decisions'][op['number']]=dict(user=op['user'],at=time.time(),operation=op['id'],stamp=hold['stamp'])
         if op['kind']=='review_bundle':
+            if 'selection' in op:hold['decisions']=op['selection']
             hold['reviewed']=dict(user=op['user'],at=time.time(),stamp=hold['stamp'])
         write(s,'bundle_hold',hold)
         write(s,'bundle_history:'+op['id'],dict(op,result=base))

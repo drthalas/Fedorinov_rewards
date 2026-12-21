@@ -457,6 +457,7 @@ function renderAutoArchive(option,entry){
 }
 function renderReleaseActions(){
   for(const entry of state.actions){
+    if(state.release_card?.available?.some(item=>entry.command==='include:'+item.number))continue;
     if(entry.command.startsWith('include:') || ['review_bundle','reconcile','list','launch','retry_release','authorize_public','verified_release','report_release',
         'windows_auto','windows_manual','manual_pass','manual_fail','refresh_backup'].includes(entry.command)){
       const button=actionButton(entry.label,entry.command,['report_release','windows_manual','manual_fail','list'].includes(entry.command)?'secondary':'primary');
@@ -621,11 +622,25 @@ function render() {
     if(release){
       const panel=el('section',undefined,'panel release-card');
       panel.append(el('h2',release.title),releaseStatusLine(release));
+      if(release.items.length && (release.available?.length || release.pending==='developing')){
+        panel.append(el('p','В составе','eyebrow'));
+      }
       for(const item of release.items){
         const line=el('div',undefined,'field');
         line.append(el('span',item.number,'task-number'),el('p',item.title));
         panel.append(line);
       }
+      if(release.available?.length){
+        panel.append(el('p','Можно добавить','eyebrow'));
+        for(const item of release.available){
+          const entry=state.actions.find(action=>action.command==='include:'+item.number);
+          if(!entry)continue;
+          const line=el('div',undefined,'field');
+          line.append(el('p',item.title),actionButton(entry.label,entry.command));
+          panel.append(line);
+        }
+      }
+      if(release.progress && release.pending==='developing')panel.append(el('p','На стенде, пока вне состава','eyebrow'));
       if(release.progress)panel.append(el('p',release.progress,'body-copy release-hint'));
       if(release.retry_at){
         const clock=el('p','','muted release-hint');

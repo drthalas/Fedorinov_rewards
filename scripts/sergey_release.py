@@ -209,20 +209,20 @@ def notify(s,key,user,text):
 
 
 def requests(s):
-    if b.reserved(s) or b.busy(s):return {}
+    if b.reserved(s):return {}
     base=b.read(s,'owner_preview_base')
-    if not base.get('production_head') or base.get('current_head')!=base['head']:return {}
+    if not base.get('production_head'):return {}
     try:
-        return {i['number']:i for i in b.parts(s,base) if b.approval(s,i)=='pending'}
+        return {i['number']:i for i in b.accepted_items(s,base) if b.approval(s,i)=='pending'}
     except (DeliveryBlocked,KeyError,ValueError):return {}
 
 
 def decide(s,user,command,request_id):
     verb,n=command.split(':')
-    b.check(not b.reserved(s) and not b.busy(s))
+    b.check(not b.reserved(s))
     base=b.read(s,'owner_preview_base')
-    b.check(base['head']==base['current_head'])
-    item=next((i for i in b.parts(s,base) if i['number']==n),None)
+    b.check(base.get('production_head'))
+    item=next((i for i in b.accepted_items(s,base) if i['number']==n),None)
     b.check(item and item['tier'] in ('T3','T4') and policy.role(s,item['user'])=='sergey')
     old=b.approval(s,item)
     if verb=='ask':
@@ -493,6 +493,7 @@ def complete(s,run):
              released_preview=b.identity(old,p['items']))
     b.write(s,'owner_preview_base',new)
     b.write(s,'bundle_hold',{})
+    b.write(s,'bundle_choices',{})
     s.set_meta('bundle_release_lock','')
     s.set_meta('telegram_pilot_complete',run['id'])
     s.event('release_complete',run['id'])
