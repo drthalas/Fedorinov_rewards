@@ -64,7 +64,10 @@ def serve_tunnel(name,port,ready,stopped):
                 else:raise RuntimeError('no tunnel address')
                 if not chunk or not match:raise RuntimeError('no tunnel address')
                 url=match[0].decode()
-                for attempt in range(12):
+                # An immediate lookup may cache NXDOMAIN before the new name
+                # is published. Keep this tunnel alive through DNS propagation.
+                if stopped.wait(8):return
+                for attempt in range(60):
                     if stopped.is_set() or child.poll() is not None:break
                     try:
                         ready(url)
@@ -73,8 +76,8 @@ def serve_tunnel(name,port,ready,stopped):
                             if selector.select(1) and not os.read(child.stdout.fileno(),8192):break
                         break
                     except Exception as exc:
-                        if attempt in (0,5,11):print(name,'readiness',type(exc).__name__,flush=True)
-                        stopped.wait(2)
+                        if attempt in (0,12,30,59):print(name,'readiness',type(exc).__name__,flush=True)
+                        stopped.wait(3)
         except Exception as exc:print(name,'tunnel',type(exc).__name__,flush=True)
         finally:
             if child.poll() is None:child.terminate()
