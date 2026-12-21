@@ -19,7 +19,7 @@ const draftMenuContent = document.querySelector('#draft-menu-content');
 const notice = document.querySelector('#notice');
 const releaseIndicator = document.querySelector('#published-release');
 const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
-let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
+let state, busy = false, scratchTimer, inputCache = new Map(), capture;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
 let poll = 0, pendingPoll = false;
@@ -117,43 +117,132 @@ async function saveScratch() {
   clearTimeout(scratchTimer);
   const field = document.querySelector('textarea');
   const key = state?.input_key;
-  if (!field || !key) return;
+  if (!field || !key || state.dictating || field.value.length>4000) return;
   remember();
   await request('/api/action', {command:'scratch', input_key:key, version:state.version, text:field.value});
   const label = document.querySelector('.saved');
-  if (label) label.textContent = field.value ? 'Черновик сохранён' : '';
+  if (label && field.isConnected && !capture && !state.dictating) label.textContent = field.value ? 'Черновик сохранён' : '';
 }
-async function upload(file, kind) {
-  if (!file || file.size > 15*1024*1024) return tell('Выберите файл до 15 МБ.');
-  const reader = new FileReader();
-  reader.onerror = () => tell('Не удалось прочитать файл.');
-  const version = state.version;
-  reader.onload = () => {
-    if (version !== state.version) return tell('Экран изменился. Выберите файл ещё раз.');
-    const text = document.querySelector('textarea')?.value || '';
-    act(kind==='photo'?'attach':state.view[0]==='feedback'?'dictate':'input',
-        {kind, text, data:reader.result.split(',')[1]});
-  };
-  reader.readAsDataURL(file);
+function draftHint(field){
+  if(state.dictating)return 'Расшифровываем запись. Текст появится в поле выше.';
+  if(field.value.length>field.maxLength)return 'Сократите текст до 4000 символов.';
+  return state.speech_status || (field.value?'Черновик сохранён':'');
 }
-function stopRecording(discard = false) {
-  if (!recorder || recorder.state==='inactive') return;
-  const active = recorder;
-  active.onstop = () => {
-    active.stream.getTracks().forEach(track=>track.stop());
-    recorder = null;
-    audioStream = null;
-    if (!discard) upload(new Blob(active.parts,{type:active.mimeType}), 'voice');
+function lockControls(){
+  const pending=Boolean(state?.dictating);
+  const locked=Boolean(busy || capture || pending);
+  const voice=screen.querySelector('[data-microphone]');
+  const recording=capture?.step==='recording';
+  if(voice){
+    voice.classList.toggle('recording',recording);
+    voice.textContent=recording?'Остановить запись'
+      : capture?.step==='permission'?'Подключаем микрофон…'
+      : pending?'Расшифровываем…'
+      : capture?'Обрабатываем…':'Записать голосом';
+  }
+  for(const button of document.querySelectorAll('button')){
+    button.disabled=button.getAttribute('aria-disabled')==='true' ||
+      (locked && !(recording && button===voice));
+  }
+  const field=screen.querySelector('textarea');
+  if(field)field.disabled=locked;
+  for(const input of screen.querySelectorAll('input[type=file]'))input.disabled=locked;
+  const hint=screen.querySelector('.saved');
+  if(hint){
+    if(recording)hint.textContent='Идёт запись. Остановите её, чтобы проверить текст.';
+    else if(capture?.step==='permission')hint.textContent='Разрешите доступ к микрофону.';
+    else if(capture)hint.textContent='Обрабатываем запись или файл…';
+    else if(field)hint.textContent=draftHint(field);
+  }
+  if(locked)draftMenu.open=false;
+  draftMenu.inert=locked;
+  if(tg?.isVersionAtLeast('6.1')){
+    if(locked || back.hidden)tg.BackButton.hide();else tg.BackButton.show();
+  }
+}
+
+async function upload(file,kind){
+  if(busy || capture || state.dictating)return;
+  if(!file?.size || file.size>15*1024*1024){
     render();
-  };
-  active.stop();
+    return tell(file?.size?'Выберите файл до 15 МБ.':'Запись пуста. Попробуйте ещё раз.');
+  }
+  const {version,input_key}=state;
+  const text=screen.querySelector('textarea')?.value || '';
+  if(text.length>4000){render();return tell('Сократите текст до 4000 символов.');}
+  capture={step:'reading'};
+  lockControls();
+  try{
+    const data=await new Promise((resolve,reject)=>{
+      const reader=new FileReader();
+      reader.onerror=reader.onabort=reject;
+      reader.onload=()=>resolve(reader.result.split(',')[1]);
+      reader.readAsDataURL(file);
+    });
+    if(version!==state.version || input_key!==state.input_key)return tell('Экран изменился. Выберите файл ещё раз.');
+    capture=null;
+    await act(kind==='photo'?'attach':'dictate',{kind,text,data,input_key});
+  }catch{
+    tell('Не удалось прочитать файл. Попробуйте ещё раз.');
+  }finally{
+    capture=null;
+    lockControls();
+  }
+}
+
+function stopRecording(discard=false){
+  if(!capture || capture.step==='reading')return;
+  if(discard)capture.discard=true;
+  if(capture.step!=='recording')return;
+  capture.step='stopping';
+  lockControls();
+  clearTimeout(capture.timer);
+  if(capture.recorder.state!=='inactive')capture.recorder.stop();
+}
+
+async function startRecording(){
+  if(capture || busy || state.dictating)return;
+  remember();
+  clearTimeout(scratchTimer);
+  const active={step:'permission',parts:[]};
+  capture=active;
+  lockControls();
+  try{
+    active.stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    if(active.discard || document.hidden)throw new Error();
+    const recorder=new MediaRecorder(active.stream);
+    active.recorder=recorder;
+    recorder.ondataavailable=event=>{if(event.data.size)active.parts.push(event.data);};
+    recorder.onerror=()=>{active.failed=true;stopRecording();};
+    recorder.onstop=()=>{
+      clearTimeout(active.timer);
+      active.stream.getTracks().forEach(track=>track.stop());
+      if(capture!==active)return;
+      capture=null;
+      if(active.discard || active.failed){
+        render();
+        tell('Запись прервана. Попробуйте ещё раз.');
+        return;
+      }
+      upload(new Blob(active.parts,{type:recorder.mimeType}),'voice');
+    };
+    recorder.start();
+    active.step='recording';
+    active.timer=setTimeout(()=>stopRecording(),179000);
+    lockControls();
+    notice.hidden=true;
+  }catch{
+    active.stream?.getTracks().forEach(track=>track.stop());
+    capture=null;
+    render();
+    tell('Запись недоступна. Прикрепите аудиофайл или напишите текст.');
+  }
 }
 async function act(command, extra = {}, retryPayload) {
-  if (busy || !state) return;
+  if (busy || !state || capture || state.dictating) return;
   busy = true;
-  document.querySelectorAll('button').forEach(button => { button.disabled = true; });
+  lockControls();
   remember();
-  if (recorder) stopRecording(true);
   clearTimeout(scratchTimer);
   const payload = retryPayload || {id:crypto.randomUUID(), version:state.version, command, ...extra,
     ...(draftCommands.includes(command) ? {draft_key:state.draft_key} : {}),
@@ -166,9 +255,9 @@ async function act(command, extra = {}, retryPayload) {
   if(pendingLabel)pendingLabel.textContent=command==='review_bundle'?'Подтверждаем состав…':'Ожидайте…';
   let submitted = false;
   try {
-    if (payload.command === 'dictate') tell('Расшифровываю…');
+    if (payload.command === 'dictate') notice.hidden=true;
     if (payload.command === 'confirm') tell('Проверяем текущий релиз…');
-    if (!retryPayload && command !== 'input') await saveScratch();
+    if (!retryPayload && !['input','dictate'].includes(command)) await saveScratch();
     submitted = true;
     const result = await request('/api/action', payload);
     if (payload.command === 'confirm') {
@@ -176,19 +265,14 @@ async function act(command, extra = {}, retryPayload) {
       releaseVersion = payload.release_version;
       releaseStatus = 'confirmed';
     }
-    if (payload.command === 'dictate' && oldKey) {
-      inputCache.set(oldKey, result.input);
-      try { localStorage.setItem('tasks-input:' + oldKey, result.input); } catch {}
-    }
     if ((payload.command === 'input' || payload.command === 'cancel' || payload.command.startsWith('clarify:')
         || draftCommands.includes(payload.command)) && oldKey) {
-      try { localStorage.removeItem('tasks-input:' + oldKey); } catch {}
+      try { localStorage.removeItem('tasks-input:' + oldKey); localStorage.removeItem('tasks-input:'+oldKey+':speech'); } catch {}
       inputCache.delete(oldKey);
     }
     notice.hidden = true;
     syncStatus.hidden=true;
     showState(result);
-    if (payload.command === 'dictate') tell('Расшифровываю…');
   } catch (error) {
     if (error.body?.release_version) {
       releaseRequest++;
@@ -211,7 +295,7 @@ async function act(command, extra = {}, retryPayload) {
   } finally {
     if(pendingLabel?.isConnected)pendingLabel.textContent=previousLabel;
     busy = false;
-    document.querySelectorAll('button').forEach(button => { button.disabled = button.getAttribute('aria-disabled')==='true'; });
+    lockControls();
   }
 }
 function actionButton(label, command, variant = 'primary') {
@@ -304,32 +388,16 @@ function inputForm() {
     for(const choice of screen.querySelectorAll('[aria-pressed]'))choice.setAttribute('aria-pressed',String(choice.textContent===field.value));
     remember();
     const label = document.querySelector('.saved');
-    if (label) label.textContent = field.value ? 'Сохраняем…' : '';
+    if (label) label.textContent = field.value.length>field.maxLength ? draftHint(field) : field.value ? 'Сохраняем…' : '';
     clearTimeout(scratchTimer);
     scratchTimer = setTimeout(() => saveScratch().catch(() => {}), 500);
   };
   wrapper.append(field);
   {
     const tools = el('div', undefined, 'input-tools');
-    const voice = el('button', recorder ? 'Остановить запись' : 'Записать голосом', 'tool');
-    if (recorder) voice.classList.add('recording');
-    voice.onclick = async () => {
-      if (recorder) { stopRecording(); return; }
-      try {
-        audioStream = await navigator.mediaDevices.getUserMedia({audio:true});
-        recorder = new MediaRecorder(audioStream);
-        recorder.parts=[];
-        const active=recorder;
-        recorder.ondataavailable=e=>{if(e.data.size)active.parts.push(e.data);};
-        recorder.start();
-        voice.textContent = 'Остановить запись';
-        voice.classList.add('recording');
-        tell('Запись идёт. Остановите запись для расшифровки.');
-      } catch {
-        audioStream?.getTracks().forEach(track => track.stop());
-        tell('Запись недоступна. Прикрепите голосовой файл или напишите текст.');
-      }
-    };
+    const voice=el('button','Записать голосом','tool');
+    voice.dataset.microphone='true';
+    voice.onclick=()=>capture ? stopRecording() : startRecording();
     tools.append(voice);
     for(const [label,kind,accept] of [['Скриншот','photo','image/png,image/jpeg,image/webp'],['Аудиофайл','voice','audio/*,.ogg,.m4a,.webm']]){
       const button=el('button',label,'tool');
@@ -346,10 +414,13 @@ function inputForm() {
   }
   const send = el('button', question ? 'Отправить ответ' : 'Отправить', 'action primary');
   send.onclick = () => {
+    if(field.value.length>field.maxLength)return tell('Сократите текст до 4000 символов.');
     if (!field.value.trim() && !state.files.length) { field.focus(); return; }
     act('input', {kind:'text', text:field.value});
   };
-  wrapper.append(send, el('div', field.value ? 'Черновик сохранён' : '', 'saved'));
+  const feedback=el('div',draftHint(field),'saved');
+  feedback.setAttribute('role','status');
+  wrapper.append(send,feedback);
 
   return wrapper;
 }
@@ -455,8 +526,20 @@ function showState(next) {
   const enteredMenu = state && state.view[0] !== 'root' && next.view[0] === 'root';
   const published = next.release_card?.published && !state?.release_card?.published;
   const finished = next.release_card?.label==='Опубликован' && state?.release_card?.label!=='Опубликован';
-  if (next.speech_status && next.speech_status!==state?.speech_status) {
-    inputCache.set(next.input_key,next.input);tell(next.speech_status);
+  if(next.speech_id && next.input_key && next.speech_id!==state?.speech_id){
+    const key='tasks-input:'+next.input_key;
+    const applied=key+':speech';
+    let seen=false;
+    try{seen=localStorage.getItem(applied)===next.speech_id;}catch{}
+    if(!seen || state?.dictating){
+      // A new transcript supersedes the cached pre-recording value only once.
+      inputCache.set(next.input_key,next.input);
+      try{
+        localStorage.setItem(key,next.input);
+        localStorage.setItem(applied,next.speech_id);
+      }catch{}
+      notice.hidden=true;
+    }
   }
   state = next;
   try {
@@ -490,9 +573,6 @@ function render() {
   back.hidden = !state.back || ['problem','reset_draft'].includes(name);
   back.textContent = name === 'leave_draft' ? 'Продолжить' : 'Назад';
   home.hidden = ['root','leave_draft'].includes(name);
-  if (tg?.isVersionAtLeast('6.1')) {
-    if (state.back && !['problem','reset_draft'].includes(name)) tg.BackButton.show(); else tg.BackButton.hide();
-  }
   screen.replaceChildren();
   if (name === 'root') {
     const root = el('section', undefined, 'home');
@@ -683,7 +763,7 @@ function render() {
     field.focus({preventScroll:true});
     field.setSelectionRange(caret,caret);
   }
-  if (busy) document.querySelectorAll('button').forEach(button => {button.disabled=true;});
+  lockControls();
 }
 function updateRetryClock(clock){
   if(!clock)return;
@@ -692,13 +772,13 @@ function updateRetryClock(clock){
   if(clock.textContent!==text)clock.textContent=text;
 }
 async function refresh(force = false) {
-  if (authorizationFailed || ((pendingPoll || busy) && !force)) return;
+  if (authorizationFailed || capture || ((pendingPoll || busy) && !force)) return;
   const sequence=++poll;
   pendingPoll=true;
   const previous=state;
   try {
     const next = await request('/api/state');
-    if (sequence!==poll || previous!==state || ((busy || recorder) && !force)) return;
+    if (sequence!==poll || previous!==state || capture || (busy && !force)) return;
     syncStatus.hidden=true;
     if (!state || next.version !== state.version || force) { remember(); showState(next); }
   } catch (error) {
@@ -720,13 +800,13 @@ back.onclick = () => act('back');
 home.onclick = () => act('home');
 if (tg?.isVersionAtLeast('6.1')) tg.BackButton.onClick(() => act('back'));
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && recorder) stopRecording(true);
+  if (document.hidden && capture?.step==='recording') stopRecording(true);
   if (!document.hidden) {
     refresh();
     refreshRelease();
   }
 });
-window.addEventListener('pagehide', () => { if(recorder) stopRecording(true); });
+window.addEventListener('pagehide', () => stopRecording(true));
 refresh();
 refreshRelease();
 setInterval(()=>{

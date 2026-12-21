@@ -213,7 +213,103 @@ class MiniTests(unittest.TestCase):
         flow.classify_analysis(d)
         self.assertEqual(d['tier'],'T4')
 
-    def test_silence_then_text_preserves_source_and_recovers(self):
+    def voice(self,text='',command='dictate'):
+        return self.send(command,kind='voice',text=text,data=flow.base64.b64encode(b'OggS-synthetic').decode())
+
+    def transcribe(self,words):
+        class Engine:
+            private_dir=self.path.parent
+            def transcribe(self,path):
+                if isinstance(words,Exception):raise words
+                return dict(text=words)
+            def analyze(self,d):raise AssertionError('Dictation was submitted')
+        self.assertTrue(flow.analyze_next(self.s,22,Engine()))
+        self.assertFalse(flow.analyze_next(self.s,22,Engine()))
+        return flow.snapshot(self.s,22)
+
+    def test_voice_preview_survives_reload_and_requires_explicit_send(self):
+        start=self.send('new')
+        pending=self.voice('Вводная')
+        duplicate=self.last
+        self.assertTrue(pending['dictating'])
+        self.assertEqual(pending['input_key'],start['input_key'])
+        for cmd in ('home','back','restart','input','dictate','attach','scratch'):
+            with self.assertRaises(flow.Invalid):
+                self.send(cmd,kind='text',input_key=start['input_key'],text='устаревший ввод')
+        self.restart()
+        result=self.transcribe('Первая часть')
+        self.assertEqual(result['input'],'Вводная\nПервая часть')
+        self.assertFalse(result['dictating'])
+        self.assertEqual(result['phase'],'empty')
+        self.assertEqual(flow.mutate(self.s,22,duplicate,release_reader=None)['input'],result['input'])
+        self.assertEqual(flow.draft(flow.load(self.s,22))['sources'],[])
+        self.assertEqual(self.s.db.execute('SELECT COUNT(*) FROM outbox').fetchone()[0],0)
+        self.assertEqual(self.s.db.execute('SELECT COUNT(*) FROM preview_queue').fetchone()[0],0)
+        pic=flow.base64.b64encode(b'\x89PNG\r\n\x1a\nTEMP').decode()
+        self.send('attach',kind='photo',data=pic)
+        self.voice('Исправленная часть')
+        again=self.transcribe('Вторая часть')
+        self.assertNotEqual(result['speech_id'],again['speech_id'])
+        self.assertEqual(again['input'],'Исправленная часть\nВторая часть')
+        self.assertEqual(len(again['files']),1)
+        self.assertEqual(self.send('input',kind='text',text='Итог')['phase'],'analyzing')
+        source=flow.draft(flow.load(self.s,22))['sources']
+        self.assertEqual(len(source),1)
+        self.assertEqual(source[0]['text'],'Итог')
+        self.assertEqual(source[0]['files'],again['files'])
+        self.assertNotIn('audio',source[0])
+
+    def test_old_voice_action_no_longer_submits_unreviewed_audio(self):
+        self.send('new')
+        self.assertTrue(self.voice('Начало',command='input')['dictating'])
+        state=self.transcribe(ValueError('audio_unintelligible'))
+        self.assertIn('не удалось',state['speech_status'].lower())
+        self.assertEqual(state['input'],'Начало')
+        self.assertEqual(state['phase'],'empty')
+        self.assertFalse(flow.draft(flow.load(self.s,22))['sources'])
+        self.voice('Начало')
+        self.assertEqual(self.transcribe('Конец')['input'],'Начало\nКонец')
+
+    def test_voice_is_bound_to_question_details_and_current_input(self):
+        self.ready()
+        more=self.send('details')
+        with self.assertRaises(flow.Invalid):
+            self.send('dictate',kind='voice',input_key='another',data='bad')
+        self.voice()
+        result=self.transcribe('Уточнение')
+        self.assertEqual(result['input_key'],more['input_key'])
+        self.assertEqual(result['input'],'Уточнение')
+        self.assertEqual(self.send('back')['phase'],'ready')
+        st=flow.load(self.s,22)
+        d=flow.draft(st)
+        d['phase']='question'
+        d['analysis']['questions']=['Где?']
+        flow.save(self.s,22,st)
+        self.voice()
+        question=self.transcribe('На главном экране')
+        self.assertEqual(question['phase'],'question')
+        self.assertEqual(question['input'],'На главном экране')
+        self.assertEqual(len(flow.draft(flow.load(self.s,22))['sources']),1)
+
+    def test_feedback_voice_does_not_change_acceptance_or_queue(self):
+        self.accepted()
+        initial=flow.row(self.s,self.key)
+        self.send('changes')
+        self.voice('Исправить')
+        result=self.transcribe('подпись')
+        self.assertEqual(result['input'],'Исправить\nподпись')
+        self.assertEqual(flow.row(self.s,self.key),initial)
+        self.assertIsNone(self.send('cancel')['speech_status'])
+
+    def test_long_transcript_remains_editable_but_cannot_be_submitted_untrimmed(self):
+        self.send('bug')
+        self.voice('Описание')
+        state=self.transcribe('а'*4000)
+        self.assertGreater(len(state['input']),4000)
+        with self.assertRaises(flow.Invalid):self.send('input',kind='text',text=state['input'])
+        self.assertEqual(self.send('input',kind='text',text='Короче')['phase'],'analyzing')
+
+    def test_preexisting_transcribing_job_recovers_from_silence(self):
         class Engine:
             private_dir=self.path.parent
             def transcribe(self,path):raise ValueError('audio_unintelligible')
@@ -221,7 +317,12 @@ class MiniTests(unittest.TestCase):
                 assert d['sources'][1]['text']=='Текст вместо тишины'
                 return d,dict(ready=False,questions=['Какой экран?'],screen='',actual='',expected='',surface='локальный интерфейс',scope=[],acceptance=[],frozen=[],tier='T1',tier_reason='локально')
         self.send('new')
-        self.send('input',kind='voice',data=flow.base64.b64encode(b'OggS-silence').decode())
+        # A job persisted before voice input became review-only still needs recovery.
+        st=flow.load(self.s,22)
+        d=flow.draft(st)
+        flow.add_source(d,dict(id='old',kind='voice'),'',[])
+        d['sources'][-1]['audio']='old.ogg'
+        flow.save(self.s,22,st)
         flow.analyze_next(self.s,22,Engine())
         self.assertEqual(flow.snapshot(self.s,22)['phase'],'error')
         self.send('details')

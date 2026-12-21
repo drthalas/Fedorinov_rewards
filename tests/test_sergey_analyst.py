@@ -159,6 +159,27 @@ class ContextualTests(unittest.TestCase):
                       {**ready(), "ready": False, "questions": []}, {**ready(), "title": "bad\u200b§§§§"}]:
             with self.assertRaises(AnalysisError):validate_result(value)
 
+    def test_transcription_decodes_bounded_audio_without_overwriting_wav(self):
+        folder=Path(self.temp.name)
+        engine=CodexAnalyst(Path(__file__).resolve().parents[1],folder/'private',None)
+        original=folder/'input.wav'
+        original.write_bytes(b'original')
+        with tempfile.TemporaryDirectory() as work:
+            dest=Path(work)/'decoded.wav'
+            def decode(args,timeout):
+                if args[0]=='ffmpeg':
+                    self.assertIn('181',args)
+                    self.assertEqual(args[-1],str(dest))
+                    dest.write_bytes(b'decoded')
+                else:
+                    self.assertEqual(args[0],'ffprobe')
+                    self.assertEqual(args[-1],str(dest))
+                    return type('Probe',(),{'stdout':'181.0'})()
+            with patch.object(engine,'run',side_effect=decode):
+                with self.assertRaisesRegex(AnalysisError,'audio_duration_invalid'):
+                    engine._recognize(original,Path(work),folder/'cache','dummy')
+        self.assertEqual(original.read_bytes(),b'original')
+
     def test_media_download_rejects_path_traversal_without_network(self):
         engine = CodexAnalyst(Path(__file__).resolve().parents[1], Path(self.temp.name) / "private", None)
         class FakeTelegram:

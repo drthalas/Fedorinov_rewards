@@ -528,8 +528,11 @@ def snapshot(s,user):
     version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
                                       out.get('tier_item'),out.get('draft_summary'),out.get('auto_archive'),out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
                                       saved if name=='list' else None,actions,text,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
-    if name=='feedback' and st.get('dictation'):text='Расшифровываю голос…'
-    return dict(speech_status=st.get('speech_status'),view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
+    pending=bool(key and st.get('dictation',{}).get('key')==key)
+    speech=st.get('speech_result',{})
+    if not key or speech.get('key')!=key or pending:speech={}
+    return dict(dictating=pending,speech_status=speech.get('message'),speech_id=speech.get('id'),
+                view=v,version=version,phase=phase,back=name!='root',text=text,task=t,tasks=tasks,
                 drafts=saved,input_key=key,input=st['scratch'].get(key,''),draft_key=st['current'],
                 actions=[dict(label=l,command=c) for l,c in actions],
                 files=(st.get('feedback_files',[]) if name=='feedback' else d['files'] if d and name in ('draft','details') else []),
@@ -570,6 +573,8 @@ def mutate(s,user,p,*,release_reader):
     cmd=p.get('command')
     require(isinstance(cmd,str))
     request_id=p.get('id','')
+    # Old WebViews used input for microphone recordings. Never let that submit a draft.
+    if cmd=='input' and p.get('kind')=='voice':cmd='dictate'
     if cmd!='scratch':
         require(isinstance(request_id,str) and re.fullmatch('[a-f0-9-]{36}',request_id))
     receipt=f'mini-action:{user}:{request_id}'
@@ -601,6 +606,7 @@ def mutate(s,user,p,*,release_reader):
         if cmd in ('new','bug','confirm','reset_draft','save_and_start') and policy.role(s,user)=='sergey' and not policy.accepting(s):
             raise Invalid(403,policy.PAUSED)
         require(p.get('version')==screen['version'])
+        require(not screen['dictating'],'Дождитесь расшифровки записи.')
         name=screen['view'][0]
         d=draft(st)
         key=screen['input_key']
@@ -609,6 +615,8 @@ def mutate(s,user,p,*,release_reader):
         if cmd=='scratch':
             require(key and key==p.get('input_key'))
             st['scratch'][key]=text
+            if st.get('speech_result',{}).get('key')==key:
+                st.pop('speech_result',None)
             s.set_meta('mini:'+str(user),json.dumps(st,ensure_ascii=False))
             return {'ok':True}
         choices={a['command'] for a in screen['actions']+screen['draft_options']}
@@ -645,9 +653,12 @@ def mutate(s,user,p,*,release_reader):
                 require(p.get('file') in files)
                 files.remove(p['file'])
             elif cmd=='dictate':
-                require(kind=='voice' and name=='feedback')
-                st.pop('speech_status',None)
-                st['dictation']={'file':material(s,user,p),'key':key}
+                require(kind=='voice' and p.get('input_key',key)==key and not st.get('dictation'))
+                require(s.meta('paused')!='1','Обработка временно приостановлена. Текст сохранён.')
+                # One atomic snapshot of the editor and its recording, no analyst job.
+                if 'text' in p:st['scratch'][key]=text
+                st.pop('speech_result',None)
+                st['dictation']=dict(file=material(s,user,p),key=key,id=request_id)
             elif name=='feedback':
                 t=screen['task']
                 require(not st.get('dictation') and text and kind=='text' and checked==st.get('feedback_binding')==binding(s,user,t['id']))
@@ -671,10 +682,9 @@ def mutate(s,user,p,*,release_reader):
                 require(s.db.execute("UPDATE preview_queue SET stage='feedback',active=1,owner=NULL,lease_until=0,updated=? WHERE draft_id=? AND stage=? AND revision=?",
                         (time.time(),t['id'],checked['stage'],checked['revision'])).rowcount==1)
             else:
-                require(kind in ('voice','text','photo') and (text or kind=='voice' or files))
+                require(kind in ('text','photo') and (text or files))
                 require(len(d['sources'])<30)
                 add_source(d,p,text,files)
-                if kind=='voice':d['sources'][-1]['audio']=material(s,user,p)
                 st['view']=['draft']
                 st['scratch'].pop(key,None)
         else:
@@ -852,14 +862,22 @@ def analyze_next(s,user,engine):
     speech=st.get('dictation')
     folder=engine.private_dir/'uploads'/str(user)
     if speech:
-        try:words=engine.transcribe(folder/speech['file'])['text']
-        except Exception:words=''
+        message='Не удалось распознать речь. Повторите запись.'
+        try:
+            words=safe_text(engine.transcribe(folder/speech['file'])['text']).strip()
+        except Exception as error:
+            words=''
+            message={'audio_duration_invalid':'Нужна запись длительностью от 0,25 секунды до трёх минут.',
+                     'audio_unintelligible':message}.get(
+                         str(error),'Не удалось расшифровать запись. Попробуйте ещё раз или введите текст.')
         with s.transaction():
             st=load(s,user)
             if st.get('dictation')==speech:
                 k=speech['key']
-                if words:st['scratch'][k]=(st['scratch'].get(k,'')+' '+words).strip()
-                st['speech_status']='Расшифровка готова' if words else 'Не удалось распознать речь. Повторите запись.'
+                if words:
+                    st['scratch'][k]=(st['scratch'].get(k,'').rstrip()+'\n'+words).strip()
+                    message='Расшифровка готова. Проверьте текст перед отправкой.'
+                st['speech_result']=dict(id=speech.get('id') or uuid.uuid4().hex,key=k,message=message)
                 del st['dictation']
                 save(s,user,st)
         return True

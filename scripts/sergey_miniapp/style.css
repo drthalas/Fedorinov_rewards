@@ -75,3 +75,8 @@ header{position:relative}.draft-menu{margin:0;color:var(--ink)}.draft-menu>summa
 .archive-option .status {margin:4px 0 0}
 .archive-option .hint {margin:10px 0 0}
 .archive-result {border-top:1px solid var(--line);margin:12px 0 0;padding-top:12px;font-size:.9rem}
+
+.input-tools .recording{background:#b13732;color:#fff;border-color:transparent}
+.input-tools .recording::before{content:"";display:inline-block;width:10px;height:10px;border-radius:2px;background:currentColor;margin-right:8px}
+.input-form textarea:disabled,.draft-menu[inert]{opacity:.55}
+.input-form .saved{overflow-wrap:anywhere;line-height:1.45;margin-top:8px}

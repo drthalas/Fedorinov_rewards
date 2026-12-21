@@ -208,17 +208,22 @@ class CodexAnalyst:
             data = json.loads(cache.read_text())
             if data.get("sha256") == digest and data.get("model") == self.whisper_model.name:
                 return data
-        wav = path.with_suffix(".wav")
-        prefix = path.with_suffix(".whisper")
+        # MediaRecorder can produce streaming WebM without duration metadata.
+        # Measure the bounded decoded audio, never overwrite a WAV upload in place.
+        with tempfile.TemporaryDirectory(prefix="mini-speech-") as work:
+            return self._recognize(path, Path(work), cache, digest)
+
+    def _recognize(self, path: Path, work: Path, cache: Path, digest: str) -> dict:
+        wav = work / "decoded.wav"
+        prefix = work / "decoded.whisper"
         try:
+            self.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-t", "181",
+                      "-vn", "-ar", "16000", "-ac", "1", str(wav)], timeout=30)
             probe = self.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                                    "-of", "default=nw=1:nk=1", str(path)],
-                                   timeout=15)
+                              "-of", "default=nw=1:nk=1", str(wav)], timeout=15)
             duration = float(probe.stdout.strip())
             if not 0.25 <= duration <= 180:
                 raise AnalysisError("audio_duration_invalid")
-            self.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", str(path), "-ar", "16000",
-                      "-ac", "1", str(wav)], timeout=30)
             level = self.run(["ffmpeg", "-hide_banner", "-nostdin", "-i", str(wav), "-af",
                               "volumedetect", "-f", "null", "-"], timeout=30)
             match = re.search(r"mean_volume: (-?[\d.]+|\-inf) dB", level.stderr)
@@ -237,8 +242,6 @@ class CodexAnalyst:
             raise
         except Exception:
             raise AnalysisError("transcription_failed") from None
-        finally:
-            wav.unlink(missing_ok=True)
 
     def prepare(self, draft: dict) -> tuple[dict, list[Path]]:
         draft = json.loads(json.dumps(draft))
