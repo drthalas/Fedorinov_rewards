@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 from . import sergey_mirror as mirror
 from .sergey_mirror_stand import Stand,proxy
@@ -33,9 +34,12 @@ def verify(cfg,bot):
 
 
 def public_content(url,path):
-    # Reuse the production HTTPS probe without loading its runtime or credentials.
-    from .sergey_miniapp_runtime import public_content as fetch
-    return fetch(url,path)
+    # The Mac Telegram client needs working system DNS. A fallback resolver
+    # can see a valid tunnel while this machine still cannot open its menu.
+    check(re.fullmatch(r'https://[a-z0-9-]+\.trycloudflare\.com',url))
+    with urllib.request.urlopen(url+path,timeout=8) as response:
+        check(response.geturl()==url+path)
+        return response.read(2*1024*1024)
 
 
 def serve_tunnel(name,port,ready,stopped):
@@ -60,7 +64,7 @@ def serve_tunnel(name,port,ready,stopped):
                 else:raise RuntimeError('no tunnel address')
                 if not chunk or not match:raise RuntimeError('no tunnel address')
                 url=match[0].decode()
-                for attempt in range(24):
+                for attempt in range(12):
                     if stopped.is_set() or child.poll() is not None:break
                     try:
                         ready(url)
@@ -69,7 +73,7 @@ def serve_tunnel(name,port,ready,stopped):
                             if selector.select(1) and not os.read(child.stdout.fileno(),8192):break
                         break
                     except Exception as exc:
-                        if attempt in (0,10,23):print(name,'readiness',type(exc).__name__,flush=True)
+                        if attempt in (0,5,11):print(name,'readiness',type(exc).__name__,flush=True)
                         stopped.wait(2)
         except Exception as exc:print(name,'tunnel',type(exc).__name__,flush=True)
         finally:

@@ -15,24 +15,19 @@ import time
 import urllib.request
 import urllib.error
 
-if __package__:
-    from .sergey_intake import service_lock, Store, Telegram, protected_config, safe_text, Linear
-    from .sergey_analyst import CodexAnalyst
-    from .sergey_mini_flow import process_jobs
-    from .sergey_miniapp import ASSETS, build_id, make_server, published_version
-    from .sergey_linear_archive import ArchiveClient, monitor
-else:
-    from sergey_intake import service_lock, Store, Telegram, protected_config, safe_text, Linear
-    from sergey_analyst import CodexAnalyst
-    from sergey_mini_flow import process_jobs
-    from sergey_miniapp import ASSETS, build_id, make_server, published_version
-    from sergey_linear_archive import ArchiveClient, monitor
+from sergey_intake import service_lock
+from sergey_intake import Store, Telegram, protected_config, safe_text, Linear
+from sergey_analyst import CodexAnalyst
+from sergey_mini_flow import process_jobs
 PRIVATE = Path(__file__).resolve().parents[1] / 'data/sergey-intake'
 
 
 def verify_bot(bot, config):
     if bot.call('getMe', {})['username'] != 'dev_rewards_bot':
         raise RuntimeError('Unexpected bot identity')
+
+from sergey_miniapp import ASSETS, build_id, make_server, published_version
+from sergey_linear_archive import ArchiveClient, monitor
 
 PORT = 18747
 CLOUDFLARED = '/opt/homebrew/bin/cloudflared'
