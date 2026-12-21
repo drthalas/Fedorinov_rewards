@@ -140,7 +140,13 @@ If an unrelated historical test fails, reproduce on base. Do not edit an already
 still fail after your edit. Record those failures in summary. Include focused existing modules in tests only
 if they have at least one passing test and no regression. A new failure always blocks delivery. Do not edit
 security, credentials, updater, persistence logic, migrations, infrastructure or project rules.
-Only product source, help and relevant new tests belong in the tree. Other artifacts go in /tmp.
+Edit only backend/app/templates/*.html, backend/app/static/*.css or *.js, ordinary product
+routers/services, help and focused new tests/test_*.py modules. Never delete existing files.
+Existing tests/test_ale546_workspace.py, tests/test_ale475_person_import.py and tests/test_about_release_2041.py
+are protected; import fixtures read-only, write a NEW separate test for any additional assertions.
+Do not edit workspace, configuration, database, authorization, security, migration, update or backup
+modules. For display-only work use templates and styles and preserve active status and handlers.
+Keep generated files, caches, scratch scripts and artifacts outside /work in /tmp.
 You can create your own fake databases, files and media. Use python and Chromium via Playwright
 (browser = pw.chromium.launch(executable_path='/usr/bin/chromium', headless=True)).
 For UI tasks, run a real browser check. A disposable pre-seeded server can be started via
@@ -149,6 +155,9 @@ For static text, return interactive=false, browser_path as exact product path, e
 anchor (new label or unchanged neighbor), absent_text if removed. For interactions or visual layout,
 also write /tmp/qa_browser.py implementing def check(page, origin): that navigates, performs the actual
 actions and asserts the acceptance result with Python Playwright sync_api. Set interactive=true.
+Never skip an acceptance criterion if the default disposable profile has insufficient fixtures.
+Use additional synthetic fixtures and a separate test module as needed. Do not edit the supplied
+server or alter its guards. Do not simulate expected markup. Keep production and test data separate.
 The script is replayed with a fresh Chromium page on a clean server, no shell or sleep needed.
 For non-UI return empty browser fields. Use tests/test_*.py names only; infrastructure, release regression test_about_release_2041 and fixtures are protected. tests lists actual focused module names like tests.test_about_settings.
 Do not skip failing checks. Review git diff and untracked files. Leave your edits in /work.

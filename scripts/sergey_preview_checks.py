@@ -116,7 +116,8 @@ def failure_signature(text,root):
     text=re.sub(r'\btmp[a-z0-9_]{8}\b','TEMP',text)
     # unittest assertIn prints the entire dynamic HTML / JSON response, including
     # timestamps and generated tokens. Retain the expected value and traceback.
-    text=re.sub(r"(?m)^(E\s+AssertionError: .{1,300}? not found in )(?:'<!doctype html>|'\{\"confirmed\":).*$",r'\1<response>',text)
+    text=re.sub(r"(?m)^(E[ \t]+AssertionError: .{1,300}? (?:not found in|unexpectedly found in) "
+                r"'(?:<!doctype html>|\{% extends [^}\n]{1,160}%\}|\{\"confirmed\":)).*$",r'\1<response>',text)
     return hashlib.sha256(text.encode()).hexdigest()
 
 
@@ -145,11 +146,32 @@ def failures(cases):
     return {k:v for k,v in cases.items() if v not in ('passed','skipped')}
 
 
-def compare(current,baseline):
+def report_cases(names,root):
+    # Paths, assertion values, logs and parameterized ids may contain arbitrary text.
+    ids=set(sorted(n for n in names if len(n)<=200 and re.fullmatch(
+        r'tests\.test_\w+(?:\.\w+){1,5}',n,re.ASCII))[:5])
+    if not ids or not (root/'results.xml').is_file():return
+    for entry in ET.parse(root/'results.xml').iter('testcase'):
+        name=entry.get('classname','')+'.'+entry.get('name','')
+        if name not in ids:continue
+        reason=''
+        for node in entry:
+            if node.tag not in ('failure','error'):continue
+            msg=node.get('message','')
+            match=re.match(r'(AssertionError|AttributeError|TypeError|ValueError|KeyError|IndexError|NameError|RuntimeError)\b',msg)
+            if match:reason=' '+match[1]
+            attr=re.fullmatch(r"AttributeError: '\w+' object has no attribute '([a-zA-Z_]\w{0,59})'",msg,re.ASCII)
+            if attr:reason+=' missing_attribute='+attr[1]
+        print('TEMP_TEST '+name+reason,file=sys.stderr)
+
+
+def compare(current,baseline,root=None):
     # A missing test, new skip or changed failure is never a clean baseline.
     if not baseline.keys()<=current.keys():raise RuntimeError('preview_suite_changed')
-    for test,status in current.items():
-        if status!='passed' and status!=baseline.get(test):raise RuntimeError('preview_regression')
+    changed=[test for test,status in current.items() if status!='passed' and status!=baseline.get(test)]
+    if changed:
+        if root:report_cases(changed,root)
+        raise RuntimeError('preview_regression')
 
 
 def tests(work,original,root,dependency_dir,plan,tier,base):
@@ -167,6 +189,7 @@ def tests(work,original,root,dependency_dir,plan,tier,base):
     issues=failures(current)
     for selected_test in plan['tests']:
         if not any(status=='passed' and name.startswith(selected_test+'.') for name,status in current.items()):
+            report_cases([name for name in current if name.startswith(selected_test+'.')],root)
             raise RuntimeError('preview_suite_failed')
     if issues or "skipped" in current.values():
         # Compare with the exact base of the staged edits, never a previous unrelated release.
@@ -174,7 +197,7 @@ def tests(work,original,root,dependency_dir,plan,tier,base):
             baseline=Path(tmp).resolve()
             source=baseline/'product'
             base_snapshot(original,source,base)
-            compare(current,test_report(source,baseline,dependency_dir,paths,timeout))
+            compare(current,test_report(source,baseline,dependency_dir,paths,timeout),root)
     return dict(tests=len(current),baseline_failures=len(issues),baseline_cases=sorted(issues),
                 passed=list(current.values()).count('passed'),skipped=list(current.values()).count('skipped'))
 

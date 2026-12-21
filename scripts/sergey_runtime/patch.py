@@ -55,6 +55,14 @@ def label_test(old,new,edits):
     return bool(pairs) and ast.dump(a)==ast.dump(b)
 
 
+def rejected_file(path,files):
+    # Report only a tracked, known filename. Never echo an arbitrary generated path.
+    error=RuntimeError('protected_or_invalid_product_path')
+    if path in files and re.fullmatch(r'(?:tests/test_|backend/app/)[a-zA-Z0-9_/-]+\.(?:py|js|css|html)',path):
+        error.hint='Do not edit '+path+'. Use a permitted product file or add a new independent test.'
+    return error
+
+
 def proposal(p,files,after,result,allowed,maintenance_copy,copy_only,danger,safe_text):
     if set(files)-set(after):raise RuntimeError('protected_or_invalid_product_path')
     plan=dict(engine='codex-v1',binding=key(p),branch=p['branch'],edits=[],new_tests=[],browser_actions=[],
@@ -72,11 +80,11 @@ def proposal(p,files,after,result,allowed,maintenance_copy,copy_only,danger,safe
         test=re.fullmatch(r'tests/test_[a-zA-Z0-9_]+\.py',path)
         if test:
             if path in ('tests/test_about_release_2041.py','tests/test_ale546_workspace.py','tests/test_ale475_person_import.py') or 'sergey_' in path:
-                raise RuntimeError('protected_or_invalid_product_path')
+                raise rejected_file(path,files)
             if path in files and not label_test(files[path].decode(),after[path].decode(),plan['edits']):
-                raise RuntimeError('protected_or_invalid_product_path')
+                raise rejected_file(path,files)
             plan['new_tests'].append(path)
-        elif not allowed(path):raise RuntimeError('protected_or_invalid_product_path')
+        elif not allowed(path):raise rejected_file(path,files)
         old=files.get(path,b'').decode()
         new=after[path].decode()
         if '\0' in new:raise RuntimeError('codex_invalid_tree')

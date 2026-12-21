@@ -138,7 +138,14 @@ class CodexAnalyst:
                                  'preview_suite_failed','preview_database_failed','preview_snapshot_invalid','preview_sandbox_unavailable',
                                  'preview_isolation_failed','preview_browser_timeout','preview_checks_timeout','temp_browser_runtime_failed',
                                  'temp_runtime_timeout','preview_removed_text_present','focused_test_missing'):
-                        if code in lines or 'RuntimeError: '+code in lines:raise AnalysisError(code)
+                        if code not in lines and 'RuntimeError: '+code not in lines:continue
+                        error=AnalysisError(code)
+                        if code in ('preview_regression','preview_suite_failed'):
+                            names=sorted(x for x in lines if len(x)<=320 and re.fullmatch(
+                                r'TEMP_TEST tests\.test_\w+(?:\.\w+){1,5}(?: (?:Assertion|Attribute|Type|Value|Key|Index|Name|Runtime)Error'
+                                r'(?: missing_attribute=[a-zA-Z_]\w{0,59})?)?',x,re.ASCII))
+                            error.hint='\n'.join(names[:5])
+                        raise error
                     raise AnalysisError('preview_checks_failed')
                 if "not supported when using Codex with a ChatGPT account" in stdout + stderr:
                     raise AnalysisError("codex_model_not_supported")

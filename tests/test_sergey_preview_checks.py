@@ -84,6 +84,37 @@ class PreviewTesterTests(unittest.TestCase):
         self.assertEqual(signature('one',123),signature('one',456))
         self.assertNotEqual(signature('one',123),signature('two',123))
 
+    def test_html_failure_signature_keeps_cause_expected_template_and_traceback(self):
+        for head in ("unexpectedly found in '<!doctype html>",'not found in \'{% extends "base.html" %}'):
+            def sig(tail,head=head,expected='label',where='file.py:12'):
+                return checks.failure_signature(f"{where}\nE   AssertionError: '{expected}' {head}{tail}'",self.root)
+            self.assertEqual(sig('page'),sig('changed page'))
+            self.assertNotEqual(sig('page'),sig('page',expected='other'))
+            self.assertNotEqual(sig('page'),sig('page',where='file.py:13'))
+            self.assertNotEqual(sig('page'),sig('page',head=head.replace('base.html','other.html').replace('unexpectedly ','not ')))
+        self.assertNotEqual(sig('one',head="not found in '"),sig('two',head="not found in '"))
+
+    def test_regression_hints_are_bounded_and_do_not_relay_diagnostics(self):
+        import contextlib,io
+        (self.root/'results.xml').write_text("""<testsuite>
+            <testcase classname="tests.test_menu.Menu" name="test_label">
+            <failure message="AttributeError: 'Settings' object has no attribute 'data_dir'">private</failure></testcase>
+            <testcase classname="tests.test_menu.Menu" name="test_label[private]"><failure/></testcase>
+            </testsuite>""")
+        test='tests.test_menu.Menu.test_label'
+        stderr=io.StringIO()
+        with contextlib.redirect_stderr(stderr),self.assertRaisesRegex(RuntimeError,'preview_regression'):
+            checks.compare({test:'error:new',test+'[private]':'error:new'},{test:'passed'},self.root)
+        runner=CodexAnalyst.__new__(CodexAnalyst)
+        runner._lock=threading.Lock()
+        runner._stopping=False
+        with patch('scripts.sergey_analyst.subprocess.Popen') as popen:
+            popen.return_value.communicate.return_value=('',stderr.getvalue()+'TEMP_TEST tests.test_bad.a private\nRuntimeError: preview_regression\n')
+            popen.return_value.returncode=1
+            with self.assertRaisesRegex(AnalysisError,'^preview_regression$') as result:
+                runner.run([sys.executable,'sergey_preview_checks.py'],timeout=3)
+            self.assertEqual(result.exception.hint,'TEMP_TEST '+test+' AttributeError missing_attribute=data_dir')
+
     def test_maintenance_text_cannot_change_handler(self):
         path='backend/app/templates/enrichment_statistics.html'
         before={path:'<button type="button">Скачать</button>'}

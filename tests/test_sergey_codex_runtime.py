@@ -109,6 +109,103 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(session,'base_files',return_value=self.before):
             self.assertEqual(self.a.read_proposal(None,plan)[3],'T3')
 
+    def simulate(self,outputs,reviews):
+        a=self.a
+        a.guard=Mock()
+        a.state=DeliveryStore(self.root/'temp.sqlite')
+        self.addCleanup(a.state.db.close)
+        a.runner=Mock()
+        a.config=dict(accepted_base_head=self.p['base_head'])
+        a.command=Mock()
+        a.git=Mock(return_value='')
+        a.progress=Mock()
+        a.focused=Mock(return_value={'ok':True})
+        a.model=Mock(side_effect=reviews)
+        self.dest=a.folder/'plan-r1.json'
+        self.develop=Mock(side_effect=outputs)
+        for obj,key,value in [(session,'base_files',Mock(return_value=self.before)),(session,'develop',self.develop)]:
+            p=patch.object(obj,key,value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.job=dict(id='TEMP')
+
+    def test_rejected_protected_test_is_discarded_and_rewritten(self):
+        protected='tests/test_ale546_workspace.py'
+        self.before[protected]=b'assert original'
+        self.after[protected]=self.before[protected]
+        invalid={**self.after,protected:b'assert False'}
+        self.simulate([(self.result,invalid),(self.result,self.after)],
+                      [dict(within_task=True,protected=False,tier='T2',qa_ok=True,reason='ok')])
+        self.a.engineer(self.job,self.root,self.dest)
+        self.assertEqual(self.develop.call_count,2)
+        self.assertEqual(self.develop.call_args.args[2],self.before)
+        self.assertIn(protected,self.develop.call_args.args[3])
+        self.assertNotIn('assert False',(self.a.folder/'codex-0.json').read_text())
+        self.assertEqual([x['path'] for x in json.loads(self.dest.read_text())['edits']],[self.name])
+        self.assertEqual(self.a.state.operation('TEMP','codex_verified')['body']['attempt'],2)
+        self.a.focused.assert_called_once()
+
+    def test_qa_rejection_returns_evidence_and_never_asks_owner(self):
+        self.p['tier']='T3'
+        new='tests/test_new.py'
+        self.after[new]=b'def test_new(): assert 1'
+        better={**self.after,new:b'def test_new(): assert 2'}
+        self.simulate([(self.result,self.after),(self.result,better)],
+            [dict(within_task=True,protected=False,qa_ok=False,reason='Cover the second profile',tier='T3'),
+             dict(within_task=True,protected=False,qa_ok=True,reason='ok',tier='T3')])
+        with patch.object(session,'replay',return_value=dict(new_tests=[new])) as replay:
+            self.a.engineer(self.job,self.root,self.dest)
+        self.assertEqual(replay.call_count,2)
+        self.assertEqual(self.develop.call_args.args[2],self.after)
+        self.assertIn('Cover the second profile',self.develop.call_args.args[3])
+        self.assertIn('isolated_replay',self.a.model.call_args.args[0])
+        self.assertIn(new,self.a.model.call_args.args[0])
+        self.assertEqual(self.a.focused.call_args.args[3],'T3')
+        self.assertEqual(self.a.state.operation('TEMP','codex_verified')['body']['tier'],'T3')
+
+    def test_rejected_diff_cannot_be_approved_by_repeating_it(self):
+        self.simulate([(self.result,self.after),(dict(self.result,expect_text='Another check'),self.after)],
+            [dict(within_task=False,protected=False,tier='T2',qa_ok=True,reason='out of scope')])
+        for _ in range(2):
+            with self.assertRaisesRegex(DeliveryBlocked,'codex_scope_rejected'):
+                self.a.engineer(self.job,self.root,self.dest)
+        self.a.model.assert_called_once()
+        self.a.focused.assert_not_called()
+        self.assertEqual(self.develop.call_count,2)
+        self.assertEqual(self.develop.call_args.args[2],self.before)
+        self.assertFalse(self.dest.exists())
+        self.assertIsNone(self.a.state.operation('TEMP','codex_verified'))
+
+    def test_no_protected_payload_persisted_after_exhaustion(self):
+        bad={**self.after,'backend/app/services/updater.py':b'unsafe'}
+        self.simulate([(self.result,bad)]*2,[])
+        with self.assertRaisesRegex(DeliveryBlocked,'protected_or_invalid_product_path'):
+            self.a.engineer(self.job,self.root,self.dest)
+        self.assertEqual(self.develop.call_count,2)
+        self.a.model.assert_not_called()
+        self.a.focused.assert_not_called()
+        self.assertIsNone(self.a.state.operation('TEMP','codex_verified'))
+        self.assertFalse(self.dest.exists())
+
+    def test_transient_model_stop_resumes_without_reusing_old_base(self):
+        self.p.update(resume='trusted-retry',resume_feedback='Start over')
+        (self.a.folder/'codex-0.json').write_text('{"binding": {}}')
+        self.simulate([RuntimeError('codex_failed'),(self.result,self.after)],
+                 [dict(within_task=True,protected=False,qa_ok=True,tier='T1',reason='ok')])
+        self.a.engineer(self.job,self.root,self.dest)
+        self.assertEqual(self.develop.call_count,2)
+        self.assertEqual(self.develop.call_args_list[0].args[3],'Start over')
+        self.assertEqual((self.a.folder/'codex-0.json').read_text(),'{"binding": {}}')
+        self.assertEqual(self.a.state.operation('TEMP','codex_verified')['body']['attempt'],2)
+
+    def test_cancel_during_repair_cannot_create_receipt(self):
+        self.simulate([(self.result,{**self.after,'.env':b'bad'}),(self.result,self.after)],[])
+        self.a.guard.side_effect=[None,None,DeliveryBlocked('preview_issue_cancelled')]
+        with self.assertRaisesRegex(DeliveryBlocked,'preview_issue_cancelled'):
+            self.a.engineer(self.job,self.root,self.dest)
+        self.assertEqual(self.develop.call_count,1)
+        self.assertIsNone(self.a.state.operation('TEMP','codex_verified'))
+
     def test_repair_restart_and_exact_commit(self):
         a=self.a
         work=a.source_folder=self.root/'source'
@@ -137,6 +234,9 @@ class RuntimeTests(unittest.TestCase):
         a.review=Mock(return_value=('T1','T1'))
         a.command=lambda args,cwd=None,timeout=None:subprocess.check_output(args,cwd=cwd,text=True,stderr=subprocess.PIPE)
         a.focused=Mock(side_effect=[RuntimeError('preview_page_missing'),{'ok':True}])
+        guide=Mock()
+        guide.request.side_effect=[DeliveryBlocked('codex_stage_unavailable'),{'action':'push_preview_and_verify_railway'}]
+        a.state.worker=Mock(steward=guide)
         job={'id':'TEMP'}
         dest=a.folder/'plan-r1.json'
         with patch.object(session,'develop',side_effect=[(dict(self.result,browser_path='/wrong'),self.after),
@@ -152,6 +252,9 @@ class RuntimeTests(unittest.TestCase):
         with patch('scripts.sergey_preview.confirmed_mini',return_value=True),patch('scripts.sergey_preview.row',return_value=row),patch('scripts.sergey_preview.job_id',return_value='TEMP'),patch.object(session,'develop',side_effect=AssertionError):
             body=a.implement(job)
             self.assertEqual(a.implement(job),body)
+            self.assertEqual(guide.request.call_count,2)
+            self.assertEqual(guide.request.call_args_list[0],guide.request.call_args_list[1])
+            self.assertEqual(a.state.operation('TEMP','preview_push')['status'],'done')
             self.assertEqual(git('rev-list','--count','HEAD'),'2')
             self.assertEqual(git('rev-parse','HEAD'),body['source_head'])
             self.assertEqual(target.read_bytes(),self.after[self.name])

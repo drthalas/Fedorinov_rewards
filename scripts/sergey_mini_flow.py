@@ -14,14 +14,14 @@ from pathlib import Path
 try:
     from .sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS, BUG_LABEL_ID
     from .sergey_delivery import contract_hash, DeliveryBlocked
-    from .sergey_preview import row, STAGES, stop_reason
+    from .sergey_preview import row, STAGES, stop_reason, stage_label, resume_valid
     from .sergey_recheck import binding, live_build
     from .sergey_ui import local_stage
     from . import sergey_tiers as tiers
 except ImportError:
     from sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS, BUG_LABEL_ID
     from sergey_delivery import contract_hash, DeliveryBlocked
-    from sergey_preview import row, STAGES, stop_reason
+    from sergey_preview import row, STAGES, stop_reason, stage_label, resume_valid
     from sergey_recheck import binding, live_build
     from sergey_ui import local_stage
     import sergey_tiers as tiers
@@ -175,7 +175,7 @@ def sergey_card(s,user,number):
                 try:validate_route(dict(browser_path=path))
                 except RuntimeError:pass
                 else:preview=ORIGIN+path
-    return dict(number=number,kind='delegated',title=sections[1],stage=stage,label=STAGES[stage],
+    return dict(number=number,kind='delegated',title=sections[1],stage=stage,label=stage_label(stage,body),
                 tier=body['tier'],revision=r['revision'],fields=fields,reason=reason,preview=preview)
 
 
@@ -1062,7 +1062,11 @@ def preflight(worker,r):
         if issue['state']['type'] in ('completed','canceled'):
             worker.update(r,'cancelled',active=0)
             return False
-        verify_binding(issue,r,d,worker.config['linear_states']['queue' if r['revision']==1 else 'review'])
+        expected='queue' if r['revision']==1 else 'review'
+        if body.get('resume'):
+            if not resume_valid(s,r,body):raise DeliveryBlocked('mini_job_binding_mismatch')
+            expected='working'
+        verify_binding(issue,r,d,worker.config['linear_states'][expected])
         if (policy.role(s,r['user_id'])!=d['role'] or d.get('owner_preview_mode')!=worker.config['mode_id'] or body['confirmation_update']!=d['confirmation_update']
                 or body['tier']!=d['tier'] or body['contract']!=contract(d)['description']):
             raise DeliveryBlocked('mini_queue_binding_mismatch')

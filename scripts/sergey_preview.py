@@ -30,7 +30,7 @@ SCHEMA='''CREATE TABLE IF NOT EXISTS preview_queue(
  stage TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 0,owner TEXT,fence INTEGER NOT NULL DEFAULT 0,
  lease_until REAL NOT NULL DEFAULT 0,body TEXT NOT NULL,updated REAL NOT NULL);
  CREATE UNIQUE INDEX IF NOT EXISTS one_owner_preview ON preview_queue(active) WHERE active=1;'''
-STAGES={'queued':'В очереди','planning':'Подготовка реализации','implementing':'В работе','deploying':'Обновляем тестовый стенд','verifying':'Проверяем на тестовом стенде','review':'Готово к проверке','feedback':'Нужны исправления','revision_sync':'Сохранение новой постановки','accept_requested':'Сохраняем приёмку','accepted':'Принято на тестовом стенде','needs_owner':'Нужно решение Александра','blocked':'Остановлено','cancelled':'Отменено'}
+STAGES={'deferred':'Ожидает приёмки предыдущей задачи','queued':'В очереди','planning':'Подготовка реализации','implementing':'В работе','deploying':'Обновляем тестовый стенд','verifying':'Проверяем на тестовом стенде','review':'Готово к проверке','feedback':'Нужны исправления','revision_sync':'Сохранение новой постановки','accept_requested':'Сохраняем приёмку','accepted':'Принято на тестовом стенде','needs_owner':'Нужно решение Александра','blocked':'Остановлено','cancelled':'Отменено'}
 TERMINAL={'accepted','cancelled'}
 
 
@@ -56,6 +56,87 @@ def confirmed_mini(s,r):
 
 
 def job_id(r):return f"owner-preview:{r['draft_id']}:r{r['revision']}"
+
+
+def defer_after_acceptance(worker,number,predecessor):
+    """Operator-only recovery of an uncommitted attempt. No role or review is granted."""
+    s=worker.intake
+    with s.transaction():
+        bundle.check(s.meta('owner_preview_only')==s.meta('mini_railway_only')=='1'
+                     and not bundle.reserved(s) and not s.meta('bundle_hold'))
+        def find(n):
+            rows=s.db.execute('SELECT * FROM preview_queue WHERE identifier=?',(n,)).fetchall()
+            bundle.check(len(rows)==1 and confirmed_mini(s,rows[0]))
+            return dict(rows[0])
+        r=find(number)
+        other=find(predecessor)
+        body=json.loads(r['body'])
+        check=json.loads(other['body'])
+        bundle.check(r['stage']=='needs_owner' and not r['active'] and not body.get('history')
+                     and not body.get('source_head') and not body.get('deployed_head')
+                     and body.get('blocked_stage')=='planning'
+                     and body.get('blocker') in ('actual_diff_requires_owner_decision','protected_or_invalid_product_path')
+                     and body['validated']['hash']==r['contract_hash'] and body['mode']==worker.config['mode_id'])
+        bundle.check(not worker.state.db.execute('SELECT 1 FROM operations WHERE job_id=?',(job_id(r),)).fetchone())
+        base=bundle.read(s,'owner_preview_base')
+        bundle.check(other['stage']=='review' and other['active']
+                     and check['verified_revision']==other['revision']
+                     and check['source_head']==check['deployed_head']==base['current_head']
+                     and check['deployment_id']==base['current_deployment'])
+        record=dict(id=uuid.uuid4().hex,number=number,revision=r['revision'],contract=r['contract_hash'],
+                    previous=body.pop('blocker'),after=other['draft_id'],after_number=predecessor,at=time.time())
+        body.pop('blocked_stage')
+        body['resume']=record
+        bundle.write(s,'preview_resume:'+job_id(r),record)
+        bundle.check(worker.update(r,'deferred',body,active=0))
+        s.event('preview_deferred',number+' after '+predecessor)
+
+
+def resume_valid(s,r,body):
+    decision=body.get('resume')
+    return (bool(decision) and decision==bundle.read(s,'preview_resume:'+job_id(r))
+            and r['identifier']==decision['number'] and r['revision']==decision['revision']
+            and r['contract_hash']==decision['contract'] and confirmed_mini(s,r))
+
+
+def activate_deferred(s):
+    """Called under the worker's claim transaction after the previous task releases the slot."""
+    deferred=s.db.execute("SELECT * FROM preview_queue WHERE stage='deferred' AND active=0 ORDER BY rowid").fetchall()
+    if not deferred:return
+    base=bundle.read(s,'owner_preview_base')
+    for r in deferred:
+        body=json.loads(r['body'])
+        if not resume_valid(s,r,body):continue
+        target=body['resume']
+        previous=row(s,target['after'])
+        if not previous or previous['identifier']!=target['after_number'] or previous['stage']!='accepted':continue
+        if not any(item['key']==target['after'] for item in bundle.parts(s,base)):continue
+        s.db.execute("UPDATE preview_queue SET stage='queued',updated=? WHERE draft_id=? AND stage='deferred'",
+                     (time.time(),r['draft_id']))
+        s.event('preview_retry_queued',r['identifier'])
+
+
+PREVIEW_STEPS={
+    'develop':'Codex разрабатывает изменение',
+    'repair':'Codex дорабатывает решение',
+    'replay':'Проверяем новые тесты и интерфейс',
+    'review':'Проверяем изменения и границы задачи',
+    'tests':'Выполняем проверки проекта',
+    'publish':'Готовим выкладку на стенд',
+    'recheck_publish':'Codex повторно проверяет готовность к выкладке',
+    'reconnect':'Повторно проверяем доступность стенда',
+}
+
+
+def stage_label(stage,body):
+    if stage=='deferred':
+        return 'Ждём приёмки '+body['resume']['after_number']
+    if stage in ('queued','planning','implementing','deploying','verifying'):
+        label=PREVIEW_STEPS.get(body.get('preview_step'))
+        if label:
+            attempt=body.get('preview_attempt',0)
+            return label+(' · попытка '+str(attempt) if attempt>1 else '')
+    return STAGES[stage]
 
 
 def accepted_message(r,body):
@@ -103,7 +184,11 @@ def stop_reason(code):
     if code=='preview_browser_failed':return 'Браузер не подтвердил ожидаемый результат на странице. Заявка сохранена.'
     if code=='preview_checks_failed':return 'Не прошли проверки на временных данных. Заявка сохранена.'
     if code in ('actual_diff_requires_owner_decision','protected_or_invalid_product_path','protected_or_network_change_requires_owner'):
-        return 'Александру нужно проверить границы изменения.'
+        return 'Не найден допустимый вариант правки без изменения защищённых файлов или операций. Стенд не изменён.'
+    if code in ('codex_scope_rejected','codex_protected_proposal'):
+        return 'Не удалось подготовить безопасную правку в границах задачи. Стенд не изменён.'
+    if code=='codex_qa_rejected':
+        return 'После доработки тесты не подтвердили все условия задачи. Стенд не изменён.'
     if code=='accepted_preview_no_longer_deployed':
         return 'На тестовом стенде уже другая версия. Нужна повторная проверка.'
     if code and code.startswith(('preview_linear','mini_')):
@@ -134,11 +219,13 @@ def card(s,d):
         if d['id'] in candidates:return 'Ожидает выбора Owner','Включите ранее подтверждённую задачу в текущий preview-пилот.',False,{},[[{'text':'Включить в Owner-пилот','callback_data':'p:adopt:'+d['id']}]],''
         return None
     if s.meta('archive:'+d['id']):return 'В архиве','Снято со стенда. В следующие выпуски не войдёт.',True,{},[],''
-    b=json.loads(r['body']);title=STAGES[r['stage']];action='Мы сообщим, когда результат будет готов.'
+    b=json.loads(r['body']);title=stage_label(r['stage'],b);action='Мы сообщим, когда результат будет готов.'
     cached=s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],d['user_id'])).fetchone()
     cancelled=cached and json.loads(cached[0])['state']['type']=='canceled'
     if cancelled:return 'Отменено','Сервис сверяет остановку; новых действий не требуется.',True,{'railway':b.get('preview_url')},[],''
-    if r['stage']=='queued':action='Ждёт завершения проверки текущего общего стенда.'
+    if r['stage']=='deferred':action='После приёмки предыдущего результата бот сам продолжит разработку.'
+    elif r['stage']=='queued' and b.get('preview_step')=='reconnect':action='Проверка повторится автоматически.'
+    elif r['stage']=='queued':action='Ждёт завершения проверки текущего общего стенда.'
     elif r['stage']=='review':action='Посмотрите результат на тестовом стенде и примите его или отправьте замечания.'
     elif r['stage']=='feedback':action='Добавьте замечания и явно закончите описание; затем подтвердите новую постановку.'
     elif r['stage']=='accepted':action='Результат принят на тестовом стенде.'
@@ -257,7 +344,7 @@ def complete_revision(s,payload):
             history[field]=b.pop(field,None)
         if history['accepted_at']:b['original_base']=b['deployed_head']
         b.update(confirmation_update=d['confirmation_update'],url=d['issue_url'])
-        for field in ('deployment_id','verified_revision','source_head','preview_url','data_preserved','assistant','recheck'):
+        for field in ('deployment_id','verified_revision','source_head','preview_url','data_preserved','assistant','recheck','preview_step','preview_attempt','probe_attempt','resume'):
             b.pop(field,None)
     b['history'].append(history)
     b.update(contract=payload['description'],tier=payload['tier'],base_head=b.get('deployed_head') or b.get('base_head'));b.pop('review_token',None)
@@ -272,6 +359,20 @@ class Facade:
     def __init__(self,worker,r):self.worker=worker;self.r=r
     def operation(self,*a,**k):return self.worker.state.operation(*a,**k)
     def event(self,*a):return self.worker.state.event(*a)
+    def progress(self,job,step,attempt):
+        s=self.worker.intake
+        with s.transaction():
+            r=row(s,self.r['draft_id'])
+            if (not r or r['owner']!=self.worker.owner or r['fence']!=job['fence']
+                    or r['stage'] not in ('planning','implementing') or not r['active']
+                    or r['lease_until']<=time.time() or job_id(r)!=job['id']
+                    or r['contract_hash']!=self.r['contract_hash']):
+                raise DeliveryBlocked('preview_lease_lost')
+            body=json.loads(r['body'])
+            body.update(preview_step=step,preview_attempt=attempt)
+            if not self.worker.update(r,r['stage'],body):raise DeliveryBlocked('preview_lease_lost')
+            s.event('preview_progress',job['id']+':'+step+':'+str(attempt))
+
     def guard(self,job):
         current=row(self.worker.intake,self.r['draft_id'])
         if (not current or current['owner']!=self.worker.owner or current['fence']!=job['fence'] or current['revision']!=self.r['revision'] or current['lease_until']<=time.time()):raise DeliveryBlocked('preview_lease_lost')
@@ -310,6 +411,7 @@ class PreviewWorker:
             if bundle.reserved(self.intake):return None
             r=self.intake.db.execute('SELECT * FROM preview_queue WHERE active=1').fetchone()
             if not r:
+                if self.intake.meta('mini_railway_only')=='1':activate_deferred(self.intake)
                 candidates=self.intake.db.execute("""SELECT * FROM preview_queue
                     WHERE stage='queued' AND active=0 AND json_extract(body,'$.mode')=?
                     AND json_extract(body,'$.tier') IN ('T1','T2','T3','T4') ORDER BY rowid""",
@@ -335,7 +437,7 @@ class PreviewWorker:
                     s.set_meta('release_worker_pulse',str(time.time()))
         finally:s.db.close()
     def update(self,r,stage,body=None,active=None):
-        if active==0 and stage in ('cancelled','needs_owner'):
+        if active==0 and stage in ('cancelled','needs_owner','blocked'):
             with self.intake.transaction():
                 changed=self._update(r,stage,body,active)
                 if changed:bundle.cancel_extension(self.intake,r)
@@ -437,6 +539,12 @@ class PreviewWorker:
             c.update(expected_deployment=base['current_deployment'],origin=self.config['origin'],playwright_module=self.config['playwright_module'],test_python=self.config['test_python'],dependency_dir=self.config.get('dependency_dir',''),accepted_base_head=body.get('original_base') or base['head'])
             c['pilot']={'issue_id':r['identifier'],'issue_uuid':r['issue_id'],'draft_id':r['draft_id'],'revision':r['revision'],'contract_hash':r['contract_hash'],'base_head':body['base_head'],
                         'tier':body['tier'],'description':body['contract'],'branch':body['branch']}
+            if body.get('resume'):
+                bundle.check(resume_valid(self.intake,r,body),'mini_job_binding_mismatch')
+                c['pilot'].update(resume=body['resume']['id'],resume_feedback=(
+                    'The previous attempt stopped during independent review. Start over on this current base. '
+                    'Use isolated test fixtures for all required scenarios, including multiple profiles if relevant. '
+                    'Do not skip any criterion. Preserve settings, active data and existing tests.'))
             a=DynamicPreviewAdapter(Facade(self,r),c,self.credentials);self.adapters[key]=a
         return self.adapters[key]
 
@@ -473,8 +581,8 @@ class PreviewWorker:
         if self.intake.meta('owner_preview_only')!='1' or self.intake.meta('owner_preview_mode')!=self.config['mode_id']:return
         self.reconcile_notifications()
         counts={x['stage']:x['n'] for x in self.intake.db.execute('SELECT stage,count(*) n FROM preview_queue WHERE user_id=? GROUP BY stage',(self.config['owner_id'],))}
-        active=self.intake.db.execute('SELECT identifier,stage FROM preview_queue WHERE active=1').fetchone()
-        self.intake.set_meta('delivery_status',(active['identifier']+' · '+STAGES[active['stage']] if active else 'Нет активных задач.')+f" В очереди: {counts.get('queued',0)}. Приём Сергея: {'открыт' if policy.accepting(self.intake) else 'на паузе'}.")
+        active=self.intake.db.execute('SELECT identifier,stage,body FROM preview_queue WHERE active=1').fetchone()
+        self.intake.set_meta('delivery_status',(active['identifier']+' · '+stage_label(active['stage'],json.loads(active['body'])) if active else 'Нет активных задач.')+f" В очереди: {counts.get('queued',0)}. Приём Сергея: {'открыт' if policy.accepting(self.intake) else 'на паузе'}.")
         if self.intake.meta('paused')=='1' or self.intake.meta('delivery_paused')=='1':return
         if time.time()<getattr(self,'retry_after',0):return
         if self.intake.meta('tier_operation'):
@@ -525,7 +633,9 @@ class PreviewWorker:
                     if not body.get('history'):
                         try:from .sergey_recheck import live_build
                         except ImportError:from sergey_recheck import live_build
-                        bundle.check(live_build(bundle.identity(base,bundle.parts(self.intake,base))),'bundle_preview_changed')
+                        bundle.check(live_build(bundle.identity(base,bundle.parts(self.intake,base)),report_unavailable=True),'bundle_preview_changed')
+                body.pop('probe_attempt',None)
+                body.pop('preview_step',None)
                 if not body.get('deployed_head') and not body.get('history'):body['base_head']=base['head'];body['original_base']=base['head']
                 body['composition']=list(dict.fromkeys(base['composition']+[r['identifier']]))
                 if not self.update(r,'planning',body):return
@@ -537,7 +647,9 @@ class PreviewWorker:
                     [job_id(r),r['contract_hash'],body['source_head'],deployment]),'codex_receipt_changed')
             if stage in {'planning','implementing'}:
                 self.sync(r,'working')
-                body.update(a.implement(job));self.update(r,'deploying',body)
+                body.update(a.implement(job))
+                for field in ('preview_step','preview_attempt','resume'):body.pop(field,None)
+                self.update(r,'deploying',body)
             elif stage=='deploying':
                 base=json.loads(self.intake.meta('owner_preview_base'))
                 if base.get('production_head') and not self.state.operation(job['id'],'deployment'):bundle.baseline(base)
@@ -571,11 +683,27 @@ class PreviewWorker:
                 code='preview_verification_failed'
                 self.intake.event('preview_verify_error',job_id(r)+':'+type(error).__name__)
             if code=='paused':return
+            mini=self.intake.meta('mini_railway_only')=='1'
+            if (mini and stage=='queued' and (isinstance(error,(subprocess.TimeoutExpired,TimeoutError,
+                    ConnectionError,subprocess.CalledProcessError)) or code=='bundle_railway_unavailable' or isinstance(error,DeliveryBlocked) and str(error)=='bundle_git_ls-remote')
+                    and body.get('probe_attempt',0)<2):
+                body['probe_attempt']=body.get('probe_attempt',0)+1
+                body['preview_step']='reconnect'
+                self.update(r,stage,body)
+                self.retry_after=time.time()+5*body['probe_attempt']
+                return
             if self.recover_preview(r,stage,body,code):return
-            body.pop('assistant',None)
-            body.pop('recheck',None)
-            body['blocker']=code;body['blocked_stage']=stage;need_owner=code in {'actual_diff_requires_owner_decision','protected_or_invalid_product_path','protected_or_network_change_requires_owner'}
-            if not self.update(r,'needs_owner' if need_owner else 'blocked',body,active=0 if need_owner and not body.get('deployed_head') else r['active']):return
+            for field in ('assistant','recheck','preview_step','preview_attempt'):
+                body.pop(field,None)
+            body['blocker']=code;body['blocked_stage']=stage
+            need_owner=not mini and code in {'actual_diff_requires_owner_decision','protected_or_invalid_product_path','protected_or_network_change_requires_owner'}
+            # A rejected draft with no external effect cannot occupy the shared stand.
+            unused=(mini and stage in ('queued','planning','implementing') and not body.get('history')
+                    and not body.get('deployed_head') and not body.get('source_head')
+                    and not self.state.operation(job_id(r),'preview_push')
+                    and not self.state.operation(job_id(r),'deployment'))
+            release_slot=unused or (need_owner and not body.get('deployed_head'))
+            if not self.update(r,'needs_owner' if need_owner else 'blocked',body,active=0 if release_slot else r['active']):return
             self.intake.enqueue('preview-blocker:'+job_id(r)+':'+code,'telegram',{'chat_id':r['user_id'],'text':r['identifier']+' · '+stop_reason(code)})
     def reconcile_notifications(self):
         # Restore the report after a crash between checkpoint commit and outbox insert.

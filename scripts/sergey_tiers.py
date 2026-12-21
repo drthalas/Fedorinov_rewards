@@ -5,13 +5,13 @@ try:
     from . import sergey_bundle as bundle, sergey_policy as policy
     from .sergey_delivery import contract_hash, DeliveryBlocked
     from .sergey_intake import LABEL_IDS, ApiError
-    from .sergey_preview import confirmed_mini, STAGES
+    from .sergey_preview import confirmed_mini, stage_label, resume_valid, job_id
     from .sergey_recheck import QUERY
 except ImportError:
     import sergey_bundle as bundle, sergey_policy as policy
     from sergey_delivery import contract_hash, DeliveryBlocked
     from sergey_intake import LABEL_IDS, ApiError
-    from sergey_preview import confirmed_mini, STAGES
+    from sergey_preview import confirmed_mini, stage_label, resume_valid, job_id
     from sergey_recheck import QUERY
 
 OP='tier_operation'
@@ -49,7 +49,7 @@ def options(s,user,number):
     op=bundle.read(s,OP)
     return dict(number=number,title=body['contract'].splitlines()[2],tier=body['tier'],
                 floor=body.get('actual_tier'),stamp=stamp(r),pending=op.get('number')==number,
-                editable=not bundle.reserved(s),error=op.get('error') if op.get('number')==number else None)
+                editable=not bundle.reserved(s) and not (body.get('resume') and r['active']),error=op.get('error') if op.get('number')==number else None)
 
 
 def delegated(s,user):
@@ -59,7 +59,7 @@ def delegated(s,user):
         r=lookup(s,rec[0])
         if r and policy.role(s,r['user_id'])=='sergey':
             body=json.loads(r['body'])
-            result.append(dict(number=r['identifier'],kind='delegated',stage=r['stage'],label=STAGES[r['stage']],
+            result.append(dict(number=r['identifier'],kind='delegated',stage=r['stage'],label=stage_label(r['stage'],body),
                                title=body['contract'].splitlines()[2],tier=body['tier']))
     return result
 
@@ -130,6 +130,11 @@ def sync(worker,op):
             old_items=bundle.parts(s,base)
             old_item=next(i for i in old_items if i['number']==r['identifier'])
             s.set_meta('inclusion:'+bundle.fingerprint(old_item),'')
+        if body.get('resume') and r['stage'] in ('deferred','queued'):
+            # Only a verified Owner category change can rebind a waiting retry.
+            bundle.check(not r['active'] and resume_valid(s,r,body))
+            body['resume'].update(contract=target['contract_hash'])
+            bundle.write(s,'preview_resume:'+job_id(r),body['resume'])
         body.update(tier=op['tier'],contract=desc,category_event=op['action'])
         if body.get('validated'):
             body['validated'].update(hash=target['contract_hash'],labels=[x['name'] for x in issue['labels']['nodes']])
