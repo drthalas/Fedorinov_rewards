@@ -307,7 +307,11 @@ function actionButton(label, command, variant = 'primary') {
     draftMenu.open = false;
     if(command==='stand'||command==='bundle_stand'){
       const preview=command==='stand'?state.task?.preview:state.preview;
-      if(!preview)return;
+      if(!preview){
+        tell('Ссылка на стенд пока недоступна. Обновляю карточку…');
+        refresh(true);
+        return;
+      }
       if(tg?.isVersionAtLeast('6.1'))tg.openLink(preview);
       else window.open(preview,'_blank','noopener');
     }else act(command);
@@ -809,7 +813,11 @@ async function refresh(force = false) {
     const next = await request('/api/state');
     if (sequence!==poll || previous!==state || capture || (busy && !force)) return;
     syncStatus.hidden=true;
-    if (!state || next.version !== state.version || force) { remember(); showState(next); }
+    // Mirror tickets rotate independently of the task revision. Keep the
+    // action version stable so refreshing a link cannot invalidate acceptance.
+    const newLink = rehearsal && state &&
+      (next.task?.preview !== state.task?.preview || next.preview !== state.preview);
+    if (!state || next.version !== state.version || force || newLink) { remember(); showState(next); }
   } catch (error) {
     if(sequence!==poll || previous!==state || (busy && !force))return;
     if ([401,403].includes(error.status)) authorizationFailed = true;

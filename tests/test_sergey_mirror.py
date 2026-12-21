@@ -13,7 +13,7 @@ import urllib.error
 import uuid
 
 from scripts import sergey_mirror as m, sergey_mirror_runtime as runtime
-from scripts.sergey_mirror_stand import safe
+from scripts.sergey_mirror_stand import Stand,safe
 from scripts import sergey_mini_flow as flow,sergey_miniapp as web,sergey_intake as intake
 from scripts.sergey_delivery import DeliveryBlocked
 
@@ -121,6 +121,28 @@ class Mirror(unittest.TestCase):
         self.assertEqual(sim.execute('channel',run)['sha256'],package['sha256'])
         (worker.home/'releases/synthetic/test-only.zip').write_bytes(b'changed')
         with self.assertRaises(DeliveryBlocked):sim.execute('channel',run)
+
+    def test_result_link_for_creator_and_owner_renews_without_version_change(self):
+        stand=Stand(self.path.parent,None,{})
+        stand.identity={'number':'TEST-1'}
+        stand.public='https://stand.example.invalid'
+        self.mirror.stand=stand
+        def screen(shared):
+            task=dict(number='TEST-1',url='private',preview=m.ORIGIN+'/legacy?tab=rewards')
+            return self.mirror.screen(dict(version='v1',task=task,tasks=[task] if shared else []))
+        view=screen(True)
+        link=view['task']['preview']
+        self.assertTrue(link.startswith(stand.public+'/visit/'))
+        self.assertEqual(view['tasks'][0]['preview'],link)
+        self.assertNotIn('url',view['task'])
+        self.assertEqual(screen(False)['task']['preview'],link)
+        with patch('scripts.sergey_mirror_stand.time.monotonic',return_value=time.monotonic()+601):
+            renewed=screen(True)
+            self.assertEqual(renewed['version'],view['version'])
+            self.assertNotEqual(link,renewed['task']['preview'])
+            self.assertTrue(renewed['task']['preview'].startswith(stand.public+'/visit/'))
+        self.assertIsNone(self.mirror.screen(dict(preview=link))['preview'])
+        self.assertIsNone(self.mirror.screen(dict(preview='https://example.org/'))['preview'])
 
     def test_no_external_preview_paths(self):
         for path in ('https://example.invalid','//example.org','/updates/apply','/runtime/','/health','/preview/identity','/a\\b'):

@@ -66,8 +66,12 @@ class Interface:
 
     def screen(self,result):
         # The isolated preview has its own origin. Never forward a production link.
+        # snapshot() can return the very same object in task and tasks.
+        # Convert each object once. Stand.link rejects already-issued external URLs.
+        seen=set()
         for item in [result,result.get('task'),*result.get('tasks',[])]:
-            if not item:continue
+            if not item or id(item) in seen:continue
+            seen.add(id(item))
             item.pop('url',None)
             if item.get('preview'):
                 item['preview']=self.stand.link(item['preview'])
