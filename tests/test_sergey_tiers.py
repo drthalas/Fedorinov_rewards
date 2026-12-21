@@ -78,6 +78,69 @@ class CategoryTests(unittest.TestCase):
         if self.lost:raise ApiError('unknown result')
         return dict(issueUpdate=dict(success=True))
 
+    def test_owner_reads_submitted_task_without_private_data_or_acceptance(self):
+        self.make_issue()
+        r=flow.row(self.s,self.key)
+        body=json.loads(r['body'])
+        body.update(review_token='PRIVATE-ACCEPT',deployed_head='abc',source_head='abc',
+                    verified_revision=1,deployment_id='dep',preview_path='/legacy?tab=about',
+                    preview_url='https://kavaleris-rewards.up.railway.app/legacy?tab=about')
+        self.s.db.execute("UPDATE preview_queue SET stage='review',active=1,body=?",(json.dumps(body),))
+        bundle.write(self.s,'owner_preview_base',dict(current_head='abc',current_deployment='dep'))
+        self.send('list')
+        view=self.send('show_delegated')
+        self.assertIn('inspect:ALE-900',[a['command'] for a in view['actions']])
+        card=self.send('inspect:ALE-900')
+        self.assertEqual(card['view'],['sergey_task','ALE-900'])
+        task=card['task']
+        self.assertEqual(task['label'],'Готово к проверке')
+        self.assertEqual(dict(task['fields'])['Ожидается'],'Режим работы')
+        self.assertEqual(task['preview'],body['preview_url'])
+        self.assertEqual([x['command'] for x in card['actions']],['stand'])
+        for val in (self.key,'PRIVATE-ACCEPT','Происхождение','закрытого черновика','Диалог'):
+            self.assertNotIn(val,json.dumps(card,ensure_ascii=False))
+        for cmd in ('changes','accept','archive:ALE-900','include:ALE-900','tier:ALE-900','task:ALE-900'):
+            with self.assertRaises(flow.Invalid):self.send(cmd)
+        self.assertEqual(flow.row(self.s,self.key)['stage'],'review')
+        bundle.write(self.s,'owner_preview_base',dict(current_head='other',current_deployment='new'))
+        self.assertIsNone(flow.snapshot(self.s,22)['task']['preview'])
+        self.s.db.close()
+        self.s=self.worker.intake=Store(self.path)
+        self.assertEqual(flow.snapshot(self.s,22)['view'],card['view'])
+        self.assertEqual(self.send('back')['list_kind'],'delegated')
+        with self.assertRaises(flow.Invalid):self.send('inspect:ALE-900',11)
+
+    def test_owner_reads_stopped_task_and_loses_access_if_removed(self):
+        self.make_issue()
+        self.s.db.execute("""UPDATE preview_queue SET stage='needs_owner',
+            body=json_set(body,'$.blocker','actual_diff_requires_owner_decision')""")
+        self.send('list')
+        self.send('show_delegated')
+        result=self.send('inspect:ALE-900')
+        self.assertEqual(result['task']['stage'],'needs_owner')
+        self.assertIn('Проверка изменений',result['task']['reason'])
+        self.assertFalse(result['actions'])
+        self.s.set_meta('archive:'+self.key,'hidden')
+        changed=flow.snapshot(self.s,22)
+        self.assertIsNone(changed['task'])
+        self.assertIn('списке',changed['text'])
+        self.assertFalse(changed['actions'])
+
+    def test_inspection_does_not_replace_personal_cards_or_category_actions(self):
+        self.make_issue(accepted=True)
+        self.send('list')
+        with self.assertRaises(flow.Invalid):self.send('inspect:ALE-900')
+        self.send('show_delegated')
+        task=self.send('inspect:ALE-900')['task']
+        self.assertEqual(task['stage'],'accepted')
+        self.assertNotIn('token',task)
+        self.send('back')
+        self.assertEqual(self.send('tier:ALE-900')['tier_item']['tier'],'T1')
+        self.send('list',11)
+        personal=self.send('task:ALE-900',11)
+        self.assertEqual(personal['view'],['card',self.key])
+        self.assertIn('changes',[x['command'] for x in personal['actions']])
+
     def test_owner_can_edit_sergey_without_private_materials_and_reconcile(self):
         self.make_issue()
         view=self.send('list',11)

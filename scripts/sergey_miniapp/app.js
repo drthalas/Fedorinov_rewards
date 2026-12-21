@@ -27,7 +27,7 @@ const syncStatus = el('p', '', 'panel body-copy');
 syncStatus.setAttribute('role','status');
 syncStatus.hidden = true;
 screen.before(syncStatus);
-const titles = {tier:'Категория задачи',launch:'Подтверждение выпуска',consent:'Согласование',release:'Состав релиза',bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
+const titles = {tier:'Категория задачи',launch:'Подтверждение выпуска',consent:'Согласование',release:'Состав релиза',bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',sergey_task:'Задача Сергея',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
@@ -343,6 +343,12 @@ function taskPanel(task) {
   const head = el('div', undefined, 'task-header');
   head.append(el('span', task.kind==='bug' ? 'Баг · '+task.number : task.number, 'task-number'), el('span', task.tier, 'tier'));
   panel.append(head, el('h1', task.title), status(task));
+  if(task.kind==='delegated'){
+    if(task.reason)field(panel,'Причина остановки',task.reason);
+    if(task.stage==='review')field(panel,'Приёмка','Результат проверяет Сергей.');
+    for(const [label,value] of task.fields)field(panel,label,cardCopy(value));
+    return panel;
+  }
   if (task.tier_reason) field(panel,'Сложность',cardCopy(task.tier_reason));
   if (task.base_release) field(panel, 'Релиз при создании', task.base_release);
   if (['review','accepted'].includes(task.stage) && state.actions.length) {
@@ -498,10 +504,15 @@ function taskListRow(task,command) {
       options.append(actionButton(entry.label,entry.command,/^(include|ask|consent):/.test(entry.command)?'primary':'secondary'));
     }
   }
-  const link=el(task.kind==='delegated'?'div':'button',undefined,'task-link');
+  const link=el('button',undefined,'task-link');
   link.setAttribute('aria-label',title+' '+task.title+' '+task.label);
   link.append(el('strong',task.title),status(task));
-  if(task.kind!=='delegated')link.onclick=()=>act(command);
+  link.onclick=()=>act(command);
+  if(task.kind==='delegated'){
+    row.onclick=event=>{
+      if(!event.target.closest('button,.actions'))link.click();
+    };
+  }
   row.append(header,link,options);
   if(task.category_floor && task.category_floor>task.category){
     row.append(el('p','Для выпуска по риску кода применяется '+task.category_floor+'.','hint'));
@@ -685,13 +696,13 @@ function render() {
                       el('span',draft.pending || 'Продолжить описание',draft.pending?'status decision':'status'));
         button.onclick = () => act(entry.command);
         actions.append(button);
-      } else if (entry.command.startsWith('task:')) {
-        const task = state.tasks.find(task => task.number === entry.command.slice(5));
+      } else if (/^(task|inspect):/.test(entry.command)) {
+        const task = state.tasks.find(task => task.number === entry.command.split(':')[1]);
         actions.append(taskListRow(task,entry.command));
       } else actions.append(actionButton(entry.label, entry.command, 'secondary'));
     }
     screen.append(actions);
-  } else if (name === 'card') {
+  } else if (name === 'card' || (name==='sergey_task' && state.task)) {
     screen.append(taskPanel(state.task));
   } else if (state.creation_issue) {
     const panel=el('section',undefined,'panel');

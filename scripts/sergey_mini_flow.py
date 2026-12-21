@@ -14,14 +14,14 @@ from pathlib import Path
 try:
     from .sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS, BUG_LABEL_ID
     from .sergey_delivery import contract_hash, DeliveryBlocked
-    from .sergey_preview import row, STAGES
+    from .sergey_preview import row, STAGES, stop_reason
     from .sergey_recheck import binding, live_build
     from .sergey_ui import local_stage
     from . import sergey_tiers as tiers
 except ImportError:
     from sergey_intake import Store, safe_text, classify, PARENT_ID, PROJECT_ID, TEAM_ID, OWNER_LINEAR_ID, LABEL_IDS, BUG_LABEL_ID
     from sergey_delivery import contract_hash, DeliveryBlocked
-    from sergey_preview import row, STAGES
+    from sergey_preview import row, STAGES, stop_reason
     from sergey_recheck import binding, live_build
     from sergey_ui import local_stage
     import sergey_tiers as tiers
@@ -128,6 +128,55 @@ def accepted_analysis(contract_text):
     return dict(title=contract_text.splitlines()[2],screen=fields.get('Где меняется',''),
                 scope=[fields.get('Объём','')],acceptance=[fields.get('Как проверить','')],
                 frozen=[fields.get('Сохранить','')])
+
+
+def sergey_card(s,user,number):
+    """Owner projection of the submitted contract only. Never read the other user's editor."""
+    if policy.role(s,user)!='owner':return None
+    r=tiers.lookup(s,number)
+    if not r or policy.role(s,r['user_id'])!='sergey':return None
+    body=json.loads(r['body'])
+    contract_text=body['contract']
+    if contract_hash(contract_text)!=r['contract_hash']:return None
+    stage=r['stage']
+    # Stop before provenance, dialogue IDs and any later feedback.
+    sections=contract_text.partition('\n\n## Происхождение')[0].split('\n\n')
+    if len(sections)<2:return None
+    fields=[]
+    for section in sections[2:]:
+        label,sep,value=section.partition(' — ')
+        if sep and label in ('Где меняется','Где возникает','Сейчас','Фактически','Ожидается','Объём','Сохранить','Как проверить'):
+            fields.append([label,value])
+        elif section=='## Шаги воспроизведения':
+            fields.append(['Шаги воспроизведения',''])
+        elif fields and fields[-1][0]=='Шаги воспроизведения' and not fields[-1][1]:
+            fields[-1][1]=section
+    reason=''
+    if stage in ('needs_owner','blocked'):
+        reason={
+            'actual_diff_requires_owner_decision':'Проверка изменений не пройдена. Нужно сверить результат с постановкой и требованиями к тестам.',
+            'protected_or_invalid_product_path':'Проверка допустимых файлов не пройдена. Выкладка остановлена.',
+            'protected_or_network_change_requires_owner':'Обнаружено защищённое изменение. Выкладка остановлена.',
+        }.get(body.get('blocker'),stop_reason(body.get('blocker')))
+    preview=None
+    if stage in ('review','accepted'):
+        base=bundle.read(s,'owner_preview_base')
+        if (body.get('verified_revision')==r['revision'] and body.get('deployment_id')
+                and body['deployment_id']==base.get('current_deployment') and body.get('source_head')
+                and body['source_head']==body.get('deployed_head')==base.get('current_head')):
+            try:
+                from .sergey_delivery_railway import ORIGIN
+                from .sergey_preview_checks import validate_route
+            except ImportError:
+                from sergey_delivery_railway import ORIGIN
+                from sergey_preview_checks import validate_route
+            path=body.get('preview_path')
+            if isinstance(path,str) and body.get('preview_url')==ORIGIN+path:
+                try:validate_route(dict(browser_path=path))
+                except RuntimeError:pass
+                else:preview=ORIGIN+path
+    return dict(number=number,kind='delegated',title=sections[1],stage=stage,label=STAGES[stage],
+                tier=body['tier'],revision=r['revision'],fields=fields,reason=reason,preview=preview)
 
 
 def task_info(s,user):
@@ -420,7 +469,7 @@ def snapshot(s,user):
         group=st.get('list_kind','task')
         saved[:0]=[dict(id=k,kind=x.get('kind','task'),title=x['analysis']['title'],pending=status)
                    for k,x in reversed(st['drafts'].items()) if (status:=pending_create(s,x))]
-        # The owner sees confirmed task summaries only. No draft, media or acceptance token.
+        # List only confirmed task summaries. Details use a separate read-only view.
         delegated=[dict(number=i['number'],title=i['title'],kind='delegated',stage='accepted',
                         label='Принято на тестовом стенде',included=i['included'],consent=i['approval'],
                         waiting=group_state.get('pending_number')==i['number'],
@@ -446,15 +495,15 @@ def snapshot(s,user):
         out.update(list_kind=group,counts=counts)
         saved=[x for x in saved if x['kind']==group]
         tasks=[x for x in tasks if category(x)==group]
-        items=[(x['title'],'resume_saved:'+x['id']) for x in saved]+[(x['title'],'task:'+x['number']) for x in tasks]
+        items=[(x['title'],'resume_saved:'+x['id']) for x in saved]+[(x['title'],('inspect:' if x['kind']=='delegated' else 'task:')+x['number']) for x in tasks]
         page=min(v[1],max(0,(len(items)-1)//5))
         v=['list',page]
         actions=items[page*5:page*5+5]+[('Доработки','show_tasks'),('Баги','show_bugs')]
         if archived:actions.append(('Архив','show_archive'))
         if delegated:actions.append(('Задачи Сергея','show_delegated'))
         for _,cmd in items[page*5:page*5+5]:
-            if not cmd.startswith('task:'):continue
-            number=cmd[5:]
+            if not cmd.startswith(('task:','inspect:')):continue
+            number=cmd.split(':',1)[1]
             if owner and next(x for x in tasks if x['number']==number).get('category_editable'):
                 actions.append(('Сменить категорию','tier:'+number))
             if own_requests.get(number)=='missing':
@@ -503,6 +552,10 @@ def snapshot(s,user):
                 actions=[('Мои задачи','list')]
         if phase not in ('empty','question') and name=='draft':key=None
 
+    elif name=='sergey_task':
+        t=sergey_card(s,user,v[1])
+        if not t:text='Задача больше недоступна в этом списке. Вернитесь назад.'
+        elif t['preview']:actions=[('Посмотреть на стенде','stand')]
     elif name=='created' and t:
         actions=[('Открыть задачу','open'),('Мои задачи','list')]
     elif name=='card' and t:
@@ -582,7 +635,7 @@ def mutate(s,user,p,*,release_reader):
     if cmd in ('changes','input','accept'):
         initial=snapshot(s,user)
         if cmd in ('changes','accept') or initial['view'][0]=='feedback':
-            require(initial['version']==p.get('version') and initial['task'])
+            require(initial['version']==p.get('version') and initial['task'] and initial['task'].get('id'))
             checked=binding(s,user,initial['task']['id'])
             require(checked and (cmd!='accept' or checked['stage']=='review'))
             try:valid=live_build(checked)
@@ -795,6 +848,11 @@ def mutate(s,user,p,*,release_reader):
                 st['stack'].append(st['view'])
                 st.update(current=cmd.split(':')[1],view=['draft'])
                 if draft(st)['phase']!='creating':st['view']=[draft(st).get('saved_view','draft')]
+            elif cmd.startswith('inspect:'):
+                number=cmd.split(':',1)[1]
+                require(name=='list' and screen.get('list_kind')=='delegated' and sergey_card(s,user,number))
+                st['stack'].append(screen['view'])
+                st['view']=['sergey_task',number]
             elif cmd.startswith('task:') or cmd=='open':
                 t=screen['task'] if cmd=='open' else next(x for x in screen['tasks'] if x['number']==cmd[5:])
                 require(t['kind']!='delegated')
