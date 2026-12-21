@@ -69,7 +69,8 @@ def encode(value):
     return (json.dumps(value,ensure_ascii=False,indent=2)+'\n').encode()
 
 
-def notes(plan):
+def notes(plan,*,read_git=None):
+    read_git=read_git or b.git
     if plan['version']=='2.0.41' and plan['base']['head']=='1d8931231ed39628fbf604ed9eb3c6b978bb13c9':
         return [PILOT_NOTES[i['number']] for i in plan['items']]
     # Derive public descriptions only from maintained product surfaces, never
@@ -78,10 +79,10 @@ def notes(plan):
             'rewards':'наград','guides':'справочников','booklet':'буклетов','about':'раздела «О программе»'}
     changes=[]
     for item in plan['items']:
-        names=b.git('diff','--name-only',item['head']+'^',item['head']).decode().splitlines()
+        names=read_git('diff','--name-only',item['head']+'^',item['head']).decode().splitlines()
         if names==[TEMPLATE]:
-            before=b.git('show',item['head']+'^:'+TEMPLATE).decode()
-            after=b.git('show',item['head']+':'+TEMPLATE).decode()
+            before=read_git('show',item['head']+'^:'+TEMPLATE).decode()
+            after=read_git('show',item['head']+':'+TEMPLATE).decode()
             labels_about=[
                 ('<dt>Режим работы</dt>','<dt>Рабочий режим</dt>','Подпись режима на вкладке «О программе» изменена на «Рабочий режим».'),
                 ('<p class="about-team-role">Разработка проекта</p>','<p class="about-team-role">Разработчики</p>',
@@ -122,13 +123,14 @@ def public_sentence(value):
             and words[0].istitle() and all(w in PUBLIC_WORDS and w.islower() for w in words[1:]))
 
 
-def editorial_options(plan):
+def editorial_options(plan,*,read_git=None):
     """Use only the accepted product history. Titles, requests and private proofs stay out."""
+    read_git=read_git or b.git
     changes, files = [], {}
-    for index, (item, default) in enumerate(zip(plan['items'], notes(plan), strict=True)):
+    for index, (item, default) in enumerate(zip(plan['items'], notes(plan,read_git=read_git), strict=True)):
         head = item['head']
         b.check(re.fullmatch('[a-f0-9]{40}', head), 'knowledge_missing')
-        raw = b.git('diff', '--no-ext-diff', '--no-textconv', '-U0', head+'^', head, '--',
+        raw = read_git('diff', '--no-ext-diff', '--no-textconv', '-U0', head+'^', head, '--',
                     'backend/app/templates', 'backend/app/static', 'backend/app/services',
                     'backend/app/routers', 'HELP_RU.md', 'README.md').decode(errors='replace')
         lines = [line[:400] for line in raw.splitlines() if line.startswith(('+', '-'))

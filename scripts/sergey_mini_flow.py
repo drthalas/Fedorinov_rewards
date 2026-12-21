@@ -98,6 +98,8 @@ def contract(d):
         f"Диалог `{d['id']}` · ревизия {d['revision']} · {d['tier']} · релиз {d['base_release']}",
         'Подтверждение в Telegram Mini App `'+d['confirmation_update']+'`',
         'Разрешена только проверка на закрытом Railway. Выпуск запрещён.'])
+    if d.get('owner_preview_mode')=='ale537-mirror-v1':
+        desc=desc.replace('Telegram ALE-528 · @dev_rewards_bot · Mini App','Учебный контур · @dev_kavaler_bot · Mini App')
     if d.get('feedback_binding'):
         prior=d['feedback_binding']
         desc+='\n\n## Замечание к сборке r'+str(prior['revision'])+'\n\n'+d['feedback'][-1]
@@ -170,6 +172,7 @@ def sergey_card(s,user,number):
             except ImportError:
                 from sergey_delivery_railway import ORIGIN
                 from sergey_preview_checks import validate_route
+            if s.meta('owner_preview_mode')=='ale537-mirror-v1':ORIGIN='https://preview.invalid'
             path=body.get('preview_path')
             if isinstance(path,str) and body.get('preview_url')==ORIGIN+path:
                 try:validate_route(dict(browser_path=path))
@@ -632,7 +635,7 @@ def add_source(d,p,text,files):
     if 'TEST/ALE-528' in text:d['test_only']=True
 
 
-def mutate(s,user,p,*,release_reader):
+def mutate(s,user,p,*,release_reader,build_check=None):
     cmd=p.get('command')
     require(isinstance(cmd,str))
     request_id=p.get('id','')
@@ -648,7 +651,7 @@ def mutate(s,user,p,*,release_reader):
             require(initial['version']==p.get('version') and initial['task'] and initial['task'].get('id'))
             checked=binding(s,user,initial['task']['id'])
             require(checked and (cmd!='accept' or checked['stage']=='review'))
-            try:valid=live_build(checked)
+            try:valid=(build_check or live_build)(checked)
             except Exception:raise Invalid(503,'Стенд не отвечает. Ввод сохранён, повторите проверку.') from None
             require(valid,'Сборка стенда изменилась. Откройте актуальную карточку.')
     if cmd in ('new','bug','confirm','reset_draft','save_and_start') and policy.role(s,user)=='sergey' and not policy.accepting(s):

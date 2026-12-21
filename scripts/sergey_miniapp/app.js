@@ -10,6 +10,9 @@ if (qa) {
   sessionStorage.setItem('mini-qa', qa);
   history.replaceState(null, '', location.pathname);
 }
+// The server authenticates the real operator before mapping a role in the separate test store.
+const rehearsal = document.documentElement.hasAttribute('data-mirror');
+const actor = rehearsal && sessionStorage.getItem('mirror-role')==='owner' ? 'owner' : 'sergey';
 const screen = document.querySelector('#screen');
 const back = document.querySelector('#back');
 const home = document.querySelector('#home');
@@ -50,7 +53,7 @@ async function request(path, data) {
   try {
     const response = await fetch(path, {
       method:data ? 'POST' : 'GET',
-      headers:{Authorization:auth, ...(data ? {'Content-Type':'application/json'} : {})},
+      headers:{Authorization:auth, ...(rehearsal ? {'X-Mirror-Role':actor} : {}), ...(data ? {'Content-Type':'application/json'} : {})},
       body:data ? JSON.stringify(data) : undefined, signal:controller.signal,
     });
     let result;
@@ -821,6 +824,27 @@ async function refresh(force = false) {
   } finally {
     if(sequence===poll)pendingPoll=false;
   }
+}
+if(rehearsal){
+  const panel=el('aside',undefined,'mirror-bar');
+  panel.append(el('strong','ТЕСТ'));
+  for(const [role,title] of [['sergey','Сергей'],['owner','Александр']]){
+    const button=el('button',title);
+    button.setAttribute('aria-pressed',String(actor===role));
+    button.onclick=async()=>{
+      if(role===actor || busy || capture || state?.dictating)return;
+      clearTimeout(scratchTimer);
+      try{
+        remember();
+        await saveScratch();
+        sessionStorage.setItem('mirror-role',role);
+        location.reload();
+      }catch{ tell('Не удалось сохранить черновик. Повторите переключение.'); }
+    };
+    panel.append(button);
+  }
+  panel.append(el('span',document.documentElement.dataset.mirror));
+  document.querySelector('#app').prepend(panel);
 }
 back.onclick = () => act('back');
 home.onclick = () => act('home');

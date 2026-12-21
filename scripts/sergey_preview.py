@@ -576,6 +576,20 @@ class PreviewWorker:
         self.retry_after=time.time()+10
         return True
 
+    def background(self):
+        if self.intake.meta('telegram_release_enabled'):
+            try:from .sergey_release_live import service
+            except ImportError:from sergey_release_live import service
+            if service(self):return True
+        return bundle.tick(self)
+
+    def verify_base(self,base,check_stand):
+        bundle.baseline(base)
+        if check_stand:
+            try:from .sergey_recheck import live_build
+            except ImportError:from sergey_recheck import live_build
+            bundle.check(live_build(bundle.identity(base,bundle.parts(self.intake,base)),report_unavailable=True),'bundle_preview_changed')
+
     def tick(self):
         self.intake.set_meta('owner_preview_worker_heartbeat',str(time.time()));self.intake.set_meta('owner_preview_worker_mode',self.config['mode_id'])
         if self.intake.meta('owner_preview_only')!='1' or self.intake.meta('owner_preview_mode')!=self.config['mode_id']:return
@@ -589,11 +603,7 @@ class PreviewWorker:
             try:from . import sergey_tiers
             except ImportError:import sergey_tiers
             if sergey_tiers.tick(self):return
-        if self.intake.meta('telegram_release_enabled'):
-            try:from .sergey_release_live import service
-            except ImportError:from sergey_release_live import service
-            if service(self):return
-        if bundle.tick(self):return
+        if self.background():return
         r=self.claim()
         if not r:return
         body=json.loads(r['body']);stage=r['stage']
@@ -629,11 +639,7 @@ class PreviewWorker:
             if stage=='queued':
                 base=json.loads(self.intake.meta('owner_preview_base'))
                 if base.get('production_head'):
-                    bundle.baseline(base)
-                    if not body.get('history'):
-                        try:from .sergey_recheck import live_build
-                        except ImportError:from sergey_recheck import live_build
-                        bundle.check(live_build(bundle.identity(base,bundle.parts(self.intake,base)),report_unavailable=True),'bundle_preview_changed')
+                    self.verify_base(base,not body.get('history'))
                 body.pop('probe_attempt',None)
                 body.pop('preview_step',None)
                 if not body.get('deployed_head') and not body.get('history'):body['base_head']=base['head'];body['original_base']=base['head']
@@ -652,7 +658,7 @@ class PreviewWorker:
                 self.update(r,'deploying',body)
             elif stage=='deploying':
                 base=json.loads(self.intake.meta('owner_preview_base'))
-                if base.get('production_head') and not self.state.operation(job['id'],'deployment'):bundle.baseline(base)
+                if base.get('production_head') and not self.state.operation(job['id'],'deployment'):self.verify_base(base,False)
                 result=a.deploy(job)
                 if result:
                     body.pop('recheck',None)

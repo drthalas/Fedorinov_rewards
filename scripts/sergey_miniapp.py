@@ -81,7 +81,7 @@ def build_id():
     return subprocess.check_output(['git', '-C', str(ASSETS.parents[1]), 'rev-parse', 'HEAD'], text=True).strip()
 
 
-def make_server(address, state_path, token, owner_id, *, qa_key=None, release_reader=None, sergey_id=None):
+def make_server(address, state_path, token, owner_id, *, qa_key=None, release_reader=None, sergey_id=None, mirror=None):
     if qa_key and (address[0]!='127.0.0.1' or not state_path.name.startswith('temp-')):
         raise ValueError('QA requires a separate temporary database')
     identity = build_id()
@@ -93,6 +93,11 @@ def make_server(address, state_path, token, owner_id, *, qa_key=None, release_re
             ('index.html', 'text/html'), ('app.js', 'text/javascript'), ('style.css', 'text/css'),
         )
     }
+
+    if mirror is not None:
+        if qa_key or sergey_id is not None or not mirror.bound(state_path,owner_id,token):
+            raise ValueError('invalid mirror binding')
+        mirror.decorate(assets)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = 'MiniApp'
@@ -126,6 +131,8 @@ def make_server(address, state_path, token, owner_id, *, qa_key=None, release_re
             store = Store(state_path, read_only=self.command=="GET")
             with closing(store.db):
 
+                if mirror is not None:
+                    user=mirror.actor(user,self.headers.get('X-Mirror-Role'),store)
                 if self.command == 'POST':
                     try:
                         size = int(self.headers.get('Content-Length', '0'))
@@ -136,8 +143,11 @@ def make_server(address, state_path, token, owner_id, *, qa_key=None, release_re
                             raise ValueError
                     except (ValueError, TypeError):
                         raise Rejected(400, 'Некорректный запрос.') from None
+                    if mirror is not None:
+                        return mirror.action(store,user,payload,release_reader)
                     return mutate(store, user, payload, release_reader=release_reader)
-                return snapshot(store, user)
+                result=snapshot(store,user)
+                return mirror.screen(result) if mirror is not None else result
 
         def do_GET(self):
             try:

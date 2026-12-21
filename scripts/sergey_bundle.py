@@ -399,17 +399,20 @@ def validate(worker, op, check_live=True):
         check(worker.issue(r)['state']['id']==worker.config['linear_states']['review'],'bundle_linear_changed')
 
 
-def replay(worker,items,product):
+def replay(worker,items,product,*,repository=None):
     """Reapply only each accepted task's own commits to a throwaway Git index."""
+    def command(*args,**kwargs):
+        if repository is not None:kwargs['cwd']=repository
+        return git(*args,**kwargs)
     plans=[]
     with tempfile.TemporaryDirectory() as tmp:
         env=dict(os.environ,GIT_INDEX_FILE=str(Path(tmp)/'index'))
-        git('read-tree',product,env=env)
+        command('read-tree',product,env=env)
         for i in items:
             r=worker.intake.db.execute('SELECT body FROM preview_queue WHERE draft_id=?',(i['key'],)).fetchone()
             b=json.loads(r[0])
             first=b['history'][0]['head'] if b['history'] else i['head']
-            parent=git('rev-parse',first+'^').decode().strip()
+            parent=command('rev-parse',first+'^').decode().strip()
             for rev in range(1,i['revision']+1):
                 key=f"owner-preview:{i['key']}:r{rev}"
                 def receipt(name,status='sent'):
@@ -418,20 +421,20 @@ def replay(worker,items,product):
                     return op['body']
                 head=receipt('implementation')['source_head']
                 focused=receipt('focused','done')['files']
-                check(git('rev-list','--parents','-1',head).decode().split()==[head,parent])
-                check(set(git('diff','--name-only',parent,head).decode().splitlines())==set(focused))
+                check(command('rev-list','--parents','-1',head).decode().split()==[head,parent])
+                check(set(command('diff','--name-only',parent,head).decode().splitlines())==set(focused))
                 for path,sha in focused.items():
-                    check(hashlib.sha256(git('show',head+':'+path)).hexdigest()==sha)
+                    check(hashlib.sha256(command('show',head+':'+path)).hexdigest()==sha)
                 if rev==i['revision']:
                     after=receipt('verification')['after']
                     check(head==i['head']==after['source_head'] and after['code_matches_manifest']
                           and receipt('deployment')['id']==i['deployment'])
                     plans.append((i, list(focused)))
                 parent=head
-            patch=git('diff','--binary',first+'^',i['head'])
+            patch=command('diff','--binary',first+'^',i['head'])
             check(patch,'bundle_dependency')
-            git('apply','--cached','--whitespace=nowarn','-',data=patch,env=env)
-        return git('write-tree',env=env).decode().strip(),plans
+            command('apply','--cached','--whitespace=nowarn','-',data=patch,env=env)
+        return command('write-tree',env=env).decode().strip(),plans
 
 
 class Fence:
