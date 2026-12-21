@@ -1,5 +1,6 @@
 """Synthetic jobs only. No credentials, processes, live deliveries or release artifacts."""
 import json
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -272,6 +273,212 @@ class SupervisedRelease(unittest.TestCase):
         model.side_effect=paused
         self.assertEqual(self.advance()['status'],'blocked')
         self.assertNotIn('package',self.api.calls)
+
+    def test_first_edge_timeout_waits_for_codex_without_failure_notice(self):
+        self.start()
+        prepared=self.advance(3)
+        prepared['receipts']['channel']['sha256']='sha'
+        prepared['receipts']['package'].update(version='2.0.41',files={'page':'expected'})
+        b.write(self.s,cycle.KEY+'2.0.41',prepared)
+        (self.root/'request.json').write_text(json.dumps(dict(version='2.0.41',previous='2.0.40',
+              files={'page':'expected'},sha256='sha')))
+        model=self.enable()
+        seen=[]
+        def outside():
+            other=Store(self.path,read_only=True)
+            try:
+                run=b.read(other,cycle.KEY+'2.0.41')
+                view=cycle.card(other,22,run)
+                notices=other.db.execute("SELECT COUNT(*) FROM outbox WHERE key LIKE 'release:blocked:%'").fetchone()[0]
+                seen.append((run['status'],view['label'],view['progress'],view['actions'],notices))
+            finally:
+                other.db.close()
+        def decide(runner,case,files):
+            outside()
+            return answer(runner,case,files)
+        model.side_effect=decide
+        execute=self.api.execute
+        def delayed(stage,run):
+            cycle.phase('edge_ready')
+            outside()
+            (self.root/'bat-intent.json').write_text(json.dumps(dict(task='ALE528-'+run['id']+'-BAT')))
+            raise subprocess.TimeoutExpired(['ssh','DO_NOT_LOG'],60)
+        self.api.execute=delayed
+        run=self.advance(1)
+        outside()
+        self.assertEqual([x[0] for x in seen],['running','running','diagnosing','waiting'])
+        self.assertEqual(seen[0][1],'Проверка Codex')
+        self.assertIn('готовность Edge',seen[1][2])
+        self.assertEqual(seen[2][1],'Codex проверяет этап')
+        self.assertEqual(seen[3][1],'Ожидаем повторной сверки')
+        self.assertTrue(all(not x[3] and x[4]==0 for x in seen))
+        self.assertNotIn('Сервис временно',str(seen))
+        self.assertNotIn('DO_NOT_LOG',json.dumps(run))
+        self.assertEqual(run['recovery']['action'],'resume_session')
+        self.assertEqual(run['incident']['operation'],'edge_ready')
+        self.assertEqual(run['incident']['timeout'],60)
+        self.assertEqual(model.call_args.args[1]['evidence']['incident'],run['incident'])
+        def resumed(stage,current):
+            cycle.phase('edge_ready')
+            outside()
+            return execute(stage,current)
+        self.api.execute=resumed
+        self.s.db.close()
+        self.s=self.worker.intake=Store(self.path)
+        self.worker.steward=guide.Steward(self.s,Mock())
+        run['retry_at']=0
+        b.write(self.s,cycle.KEY+'2.0.41',run)
+        result=self.advance(1)
+        self.assertEqual(seen[-1][1],'Повторная сверка')
+        self.assertIn('готовность Edge',seen[-1][2])
+        self.assertNotIn('Сервис временно',seen[-1][2])
+        self.assertEqual(model.call_count,2)
+        self.assertEqual(result['stage'],'authorize')
+        self.assertTrue(result['receipts']['windows']['success'])
+        self.assertTrue(any(x.get('recovered') for x in result['events']))
+        self.assertFalse(result.get('error'))
+
+    def test_no_terminal_copy_or_notifications_before_codex_stops(self):
+        self.start()
+        self.advance(3)
+        model=self.enable()
+        during=[]
+        def veto(runner,case,files):
+            if case.get('failure'):
+                active=self.record()
+                during.append((cycle.card(self.s,22,active),self.s.db.execute(
+                    "SELECT COUNT(*) FROM outbox WHERE key LIKE 'release:blocked:%'").fetchone()[0]))
+                return dict(action='stop',reason='conflict',notes=[],checks=[]),1
+            return answer(runner,case,files)
+        model.side_effect=veto
+        self.api.fail='windows'
+        run=self.advance()
+        self.assertEqual(len(during),1)
+        self.assertEqual(during[0][1],0)
+        self.assertNotIn('GitHub найдена',during[0][0]['progress'])
+        self.assertFalse(during[0][0]['actions'])
+        self.assertEqual(run['status'],'blocked')
+        card=cycle.card(self.s,22,run)
+        self.assertIn('GitHub найдена',card['progress'])
+        self.assertIn('retry_release',dict(card['actions']).values())
+        self.assertEqual(self.s.db.execute("SELECT COUNT(*) FROM outbox WHERE key LIKE 'release:blocked:%'").fetchone()[0],1)
+        self.assertNotIn('merge',self.api.calls)
+
+    def test_install_wait_is_not_an_incident_and_never_resubmits(self):
+        self.start()
+        self.advance(3)
+        model=self.enable()
+        with patch.object(self.api,'execute',side_effect=cycle.Wait('windows_installing')):
+            run=self.advance(1)
+        self.assertEqual(model.call_count,1)
+        self.assertTrue(run['verify_only'])
+        self.assertFalse(run.get('incident'))
+        card=cycle.card(self.s,22,run)
+        self.assertEqual(card['label'],'Установка обновления')
+        self.assertTrue(card['retry_at'])
+        with patch.object(win,'start_session') as start,patch.object(win,'edge') as edge:
+            with self.assertRaisesRegex(DeliveryBlocked,'windows_uncertain'):
+                win.verify(self.root,run,{},None,{},'',self.root/'apply-intent.json',None,None)
+            start.assert_not_called()
+            edge.assert_not_called()
+
+    def test_missing_or_foreign_session_cannot_launch_bat(self):
+        run=dict(id='a'*32,receipts=dict(package={}),recovery=dict(action='resume_session'))
+        ready=self.root/'bat-intent.json'
+        with patch.object(win,'start_session') as start,patch.object(win,'edge') as edge:
+            for marker in (None, 'ALE528-'+'b'*32+'-BAT'):
+                if marker:ready.write_text(json.dumps(dict(task=marker)))
+                with self.assertRaisesRegex(DeliveryBlocked,'windows_uncertain'):
+                    win.verify(self.root,run,{},None,{},'',self.root/'apply-intent.json',ready,None)
+            start.assert_not_called()
+            edge.assert_not_called()
+
+    def test_no_post_intent_or_manual_switch_to_auto(self):
+        evidence={'bat-intent.json':True}
+        options=guide.recovery_options
+        self.assertFalse(options('windows','remote_unavailable',True,evidence))
+        evidence['session_matches']=True
+        self.assertEqual(options('windows','remote_unavailable',True,evidence),['resume_session'])
+        self.assertEqual(options('windows','remote_unavailable',True,evidence,True),['observe_manual'])
+        evidence['apply-intent.json']=True
+        self.assertEqual(options('windows','remote_unavailable',True,evidence),['verify_installed'])
+        self.assertEqual(options('windows','windows_verify_timeout',True,evidence),['verify_installed'])
+        self.assertFalse(options('windows','windows_edge_form',True,evidence))
+        self.assertFalse(options('windows','windows_failed',True,evidence))
+
+    def test_stale_worker_status_is_not_shown_as_live(self):
+        self.start()
+        run=self.record()
+        self.s.set_meta('release_worker_pulse',str(run['at']))
+        with patch('time.time',return_value=run['at']+70):
+            self.assertEqual(cycle.card(self.s,22,run)['label'],'Статус не обновляется')
+            self.s.set_meta('release_worker_pulse',str(run['at']+69))
+            self.assertEqual(cycle.card(self.s,22,run)['label'],cycle.STEPS['preflight'])
+        self.s.set_meta('delivery_paused','1')
+        self.assertEqual(cycle.card(self.s,22,run)['label'],'Обработка приостановлена')
+
+    def test_second_interruption_after_submit_is_verify_only(self):
+        self.start()
+        run=self.advance(3)
+        run['receipts']['package'].update(version='2.0.41',files={'page':'expected'})
+        run['receipts']['channel']['sha256']='sha'
+        b.write(self.s,cycle.KEY+'2.0.41',run)
+        model=self.enable()
+        (self.root/'bat-intent.json').write_text(json.dumps(dict(task='ALE528-'+run['id']+'-BAT')))
+        (self.root/'request.json').write_text(json.dumps(dict(version='2.0.41',previous='2.0.40',
+              files={'page':'expected'},sha256='sha')))
+        with patch.object(self.api,'execute',side_effect=TimeoutError()):
+            first=self.advance(1)
+        self.assertEqual(first['recovery']['action'],'resume_session')
+        (self.root/'apply-intent.json').write_text('{}')
+        with patch.object(self.api,'execute',side_effect=cycle.Wait('windows_installing')):
+            installing=self.resume()
+        self.assertTrue(installing['verify_only'])
+        self.assertNotIn('recovery',installing)
+        with patch.object(self.api,'execute',side_effect=cycle.Wait('windows_verify_timeout')):
+            verified=self.resume()
+        self.assertEqual(verified['recovery']['action'],'verify_installed')
+        self.assertEqual(model.call_count,3)
+        self.assertIn('без повторного запуска установки',cycle.card(self.s,22,verified)['progress'])
+        self.assertEqual(self.resume()['status'],'complete')
+        self.assertEqual(self.api.calls.count('windows'),1)
+
+    def test_candidate_changed_between_diagnosis_and_resume(self):
+        self.start()
+        run=self.advance(3)
+        run['receipts']['package'].update(version='2.0.41',files={'page':'expected'})
+        run['receipts']['channel']['sha256']='sha'
+        (self.root/'bat-intent.json').write_text(json.dumps(dict(task='ALE528-'+run['id']+'-BAT')))
+        req=dict(version='2.0.41',previous='2.0.40',files={'page':'expected'},sha256='sha')
+        request=self.root/'request.json'
+        request.write_text(json.dumps(req))
+        self.assertTrue(guide.session_matches(self.root,run))
+        run['recovery']=dict(action='resume_session')
+        with patch.object(win,'start_session') as start,patch.object(win,'edge') as edge:
+            for changed in (dict(version='2.0.42'),dict(previous='2.0.39'),dict(sha256='foreign'),
+                            dict(files={'page':'changed'})):
+                request.write_text(json.dumps(dict(req,**changed)))
+                with self.assertRaisesRegex(DeliveryBlocked,'windows_uncertain'):
+                    win.verify(self.root,run,{},None,{},'',self.root/'apply-intent.json',
+                               self.root/'bat-intent.json',None)
+            start.assert_not_called()
+            edge.assert_not_called()
+
+    def test_receipt_must_exist_before_showing_feedback(self):
+        self.start()
+        self.api.crash='notify_primary'
+        with self.assertRaises(KeyboardInterrupt):self.advance()
+        view=cycle.card(self.s,11,self.record())
+        self.assertNotIn('подтверждение Сергея',view['progress'])
+        self.assertEqual(view['actions'],[])
+        self.assertIn('подтверждение Сергея',cycle.card(self.s,11,self.advance())['progress'])
+
+    def test_recovery_schema_prevents_ready_reason(self):
+        normal=guide.schema(['verify_automatic_update'])
+        recovery=guide.schema(['resume_session'],diagnostic=True)
+        self.assertIn('ready',normal['properties']['reason']['enum'])
+        self.assertNotIn('ready',recovery['properties']['reason']['enum'])
+        self.assertIn('transport',recovery['properties']['reason']['enum'])
 
     def test_interrupted_diagnosis_is_parked(self):
         self.start()

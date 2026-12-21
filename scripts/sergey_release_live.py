@@ -36,6 +36,7 @@ class Adapter(LiveAdapter):
         self.linear=worker.linear
 
     def scopes(self):
+        cycle.phase('linear_read')
         result={}
         for name in ('ALE-528','ALE-534'):
             data=self.linear.call('query($id:String!){issue(id:$id){description state{type}}}',{'id':name})['issue']
@@ -46,6 +47,7 @@ class Adapter(LiveAdapter):
         return b.fingerprint(result)
 
     def verify_items(self,p):
+        cycle.phase('linear_read')
         for item in p['items']:
             row=dict(self.worker.intake.db.execute('SELECT * FROM preview_queue WHERE draft_id=?',(item['key'],)).fetchone())
             for revision in range(1,item['revision']+1):
@@ -62,7 +64,9 @@ class Adapter(LiveAdapter):
         v=p['version']
         b.check(v==cycle.target(base) and v==self.release_version)
         b.check(self.scopes()==scope,'release_scope_changed')
+        cycle.phase('git_read')
         b.baseline(base)
+        cycle.phase('railway_read')
         b.check(live_build(b.identity(base,p['items'])),'bundle_preview_changed')
         self.verify_items(p)
         tree,_=b.replay(self.worker,p['items'],base['production_head'])
@@ -70,10 +74,12 @@ class Adapter(LiveAdapter):
         self.git('merge-base','--is-ancestor',base['production_head'],base['head'])
         b.check(self.git('remote','get-url','origin') in ('git@github.com:'+REPO+'.git','https://github.com/'+REPO+'.git'))
         b.check(not any('sergey_' in f for f in self.git('ls-tree','-r','--name-only',base['head']).splitlines()))
+        cycle.phase('github_read')
         latest=self.api('releases/latest')
         b.check(latest['tag_name']=='v'+base['composition'][0] and not self.release()
                 and 'refs/tags/v'+v not in self.refs(),'release_conflict')
         b.check(json.loads(self.command(['gh','api','repos/'+REPO]))['permissions']['push'],'release_conflict')
+        cycle.phase('linear_read')
         states=self.linear.call('query($id:String!){team(id:$id){states{nodes{id type}}}}',{'id':TEAM_ID})['team']['states']['nodes']
         done=[x['id'] for x in states if x['type']=='completed']
         b.check(len(done)==1,'linear_changed')
@@ -83,6 +89,7 @@ class Adapter(LiveAdapter):
         b.check(not (rc.CHANNEL/'artifacts'/f'FedorinovRewards_WebPreview_v{v}.zip').exists(),'candidate_conflict')
         with urllib.request.urlopen(rc.LAN+'/latest.json',timeout=6) as response:
             b.check(response.read()==(rc.CHANNEL/'latest.json').read_bytes(),'candidate_conflict')
+        cycle.phase('windows_probe')
         host=windows.probe()
         b.check(host['version']=='APP_VERSION = "'+base['composition'][0]+'"','windows_failed')
         return dict(channel=channel,bat=host['bat'],busy=host['busy'],reason=windows.busy_reason(host),latest=latest['id'],done=done[0],
@@ -112,6 +119,7 @@ class Adapter(LiveAdapter):
             self.config.update(manifest=str(self.work/'dist/latest.json'),artifact=str(self.work/'dist'/package['filename']))
             b.check(self.git('rev-parse','HEAD^')==p['base']['head'] and self.git('rev-parse','HEAD^{tree}')==package['tree'])
             self.git('merge-base','--is-ancestor',p['base']['production_head'],package['head'])
+        cycle.phase('git_read')
         refs=self.refs()
         main=refs.get('refs/heads/main')
         tag=refs.get('refs/tags/v'+p['version'])
@@ -121,11 +129,13 @@ class Adapter(LiveAdapter):
         b.check('merge' not in run['receipts'] or main==expected,'release_conflict')
         b.check(not tag or ('tag' in run['intent'] and tag==expected),'release_conflict')
         b.check('tag' not in run['receipts'] or tag==expected,'release_conflict')
+        cycle.phase('github_read')
         latest=self.api('releases/latest')
         b.check(latest['id']==pre['latest'] or ('publish' in run['intent'] and
                 latest['id']==run['receipts']['record']['release_id']),'release_conflict')
         if stage in ('package','channel','windows','merge','publish'):
             self.verify_items(p)
+            cycle.phase('railway_read')
             b.check(live_build(b.identity(p['base'],p['items'])),'bundle_preview_changed')
         if stage in ('windows','merge','publish'):
             b.check(sha(rc.CHANNEL/'latest.json')==run['receipts']['channel']['manifest']
@@ -136,6 +146,7 @@ class Adapter(LiveAdapter):
         if 'windows' in run['receipts']:
             notes=(self.work/'release_notes'/(p['version']+'.md')).read_text()
             rc.atomic(self.root/'release-notes.md',(notes+'\nALE-528 artifact '+fingerprint(self.binding(run))+'\n').encode(),True)
+        cycle.phase('github_read')
         if 'record' in run['receipts']:
             current=self.release()
             b.check(current and current['id']==run['receipts']['record']['release_id']
@@ -198,16 +209,19 @@ class Adapter(LiveAdapter):
             active_channel=rc.snapshot_channel(p['base']['composition'][0]) if not (self.root/'channel-intent').exists() else None
             if active_channel:
                 b.check(active_channel==run['receipts']['preflight']['channel'],'candidate_conflict')
+            cycle.phase('windows_probe')
             host=windows.prepare_stand(self.root,self.worker.config,lambda:cycle.active(self.worker.intake,run))
             windows.ensure_idle(host)
             b.check(host['bat']==run['receipts']['preflight']['bat'] and
                     host['version']=='APP_VERSION = "'+p['base']['composition'][0]+'"','windows_failed')
+            cycle.phase('channel')
             rc.atomic(self.root/'channel-intent',run['id'].encode(),True)
             return rc.candidate(self.root,run)
         if stage=='windows':
             def guard():
                 cycle.active(self.worker.intake,run)
                 self.check(run)
+            cycle.phase('windows_prepare')
             if cycle.windows_mode(self.worker.intake,run)=='manual':
                 return windows.manual(self.root,run,guard)
             return windows.perform(self.root,run,self.worker.config,guard)

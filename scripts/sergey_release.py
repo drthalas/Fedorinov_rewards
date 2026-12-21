@@ -3,6 +3,7 @@ import json
 import re
 import time
 import uuid
+from contextvars import ContextVar
 
 try:
     from . import sergey_bundle as b, sergey_policy as policy, sergey_steward as steward
@@ -85,6 +86,118 @@ ERRORS={
     'release_risk_changed':'Уровень риска изменился. Нужна повторная проверка состава.',
     'previous_release_problem':'Сергей сообщил о проблеме в предыдущей версии. Требуется решение Александра.',
 }
+
+
+# Only fixed identifiers may reach the UI, the event history or a diagnostic turn.
+ACTIVITY = {
+    'validate': 'Сверяем условия выпуска',
+    'reconcile': 'Сверяем результат операции',
+    'linear_read': 'Проверяем задачи в Linear',
+    'git_read': 'Сверяем ветку и тег',
+    'github_read': 'Проверяем версию на GitHub',
+    'railway_read': 'Сверяем сборку на Railway',
+    'windows_probe': 'Проверяем доступность Windows',
+    'windows_prepare': 'Готовим сеанс проверки Windows',
+    'windows_bat': 'Запускаем программу через BAT',
+    'windows_session': 'Сверяем запущенный сеанс Windows',
+    'edge_ready': 'Проверяем готовность Edge',
+    'windows_capture': 'Сверяем исходную версию программы',
+    'windows_backup': 'Создаём и проверяем резервную копию',
+    'edge_apply': 'Проверяем пакет и передаём запрос обновления',
+    'windows_restart': 'Проверяем установку и перезапуск',
+    'windows_files': 'Сверяем установленные файлы и данные',
+    'edge_verify': 'Проверяем обновлённую программу в Edge',
+    'windows_cleanup': 'Завершаем проверочный сеанс Windows',
+    'windows_manual': 'Сверяем состояние ручной проверки',
+}
+UNEXPECTED_WAITS = {
+    'windows_uncertain','windows_verify_timeout','windows_edge_connect','windows_edge_page',
+    'windows_edge_manifest','windows_edge_form',
+}
+_REPORT = ContextVar('telegram_release_progress',default=None)
+
+
+def phase(name):
+    """Report within the current serialized worker only, never during idle preflight."""
+    report=_REPORT.get()
+    if report:
+        report(name)
+
+
+def incident(run,code,exc):
+    step=run.get('activity',run['stage'])
+    if step not in ACTIVITY and step not in STEPS:step=run['stage']
+    kind=type(exc).__name__
+    if kind not in ('ReadRetry','ApiError','TimeoutExpired','URLError','TimeoutError',
+                    'ConnectionError','ConnectionResetError','DeliveryBlocked','Wait'):
+        kind='other'
+    data=dict(operation=step,kind=kind,code=code,
+              elapsed=max(0,int(time.time()-run.get('activity_at',time.time()))))
+    limit=getattr(exc,'timeout',None)
+    if kind=='TimeoutExpired' and type(limit) in (float,int) and 0<limit<=3600:
+        data['timeout']=int(limit)
+    return data
+
+
+def failure_text(code,final):
+    if final:
+        stopped={
+            'windows_verify_timeout':'Edge не завершил проверку установленной версии.',
+            'windows_uncertain':'Не удалось подтвердить результат установки. Не запускайте обновление повторно.',
+            'windows_installing':'Нет подтверждения перезапуска. Не запускайте обновление повторно.',
+            'github_pending':'GitHub не подтвердил операцию. Нужна сверка результата.',
+            'remote_unavailable':'Не удалось завершить сверку. Проверьте доступность сервиса.',
+        }
+        if code in stopped:return stopped[code]
+    return ERRORS.get(code,'Не удалось завершить этап. Нужна проверка Александра.')
+
+
+def present_activity(run,label,progress):
+    stage=run['stage']
+    state=run['status']
+    task=ACTIVITY.get(run.get('activity'),STEPS[stage])
+    assistant=run.get('assistant')
+    reason=run.get('error')
+    public='Опубликован · ' if 'publish' in run['receipts'] else ''
+    last=run.get('incident',{})
+    where=ACTIVITY.get(last.get('operation'),STEPS[stage])
+    if state=='diagnosing':
+        title='Codex проверяет этап'
+        message=('Codex готовит исправление для проверки Александром.' if assistant=='repair'
+                 else 'Codex изучает журнал. Дождитесь результата.')
+        return public+title, where+'. '+message
+    if state=='running' and assistant=='review':
+        return public+'Проверка Codex', STEPS[stage]+'. Codex проверяет условия этапа.'
+    if state=='waiting' and (reason in UNEXPECTED_WAITS or reason in ('remote_unavailable','codex_stage_unavailable')
+                             or assistant=='recheck'):
+        if reason=='codex_stage_unavailable':
+            return public+'Ожидаем Codex', STEPS[stage]+'. Проверку Codex повторим автоматически.'
+        text=where+'. '
+        if assistant=='recheck':text+='Codex запросил повторную сверку. '
+        if run.get('recovery',{}).get('action')=='verify_installed':
+            text+='Проверим результат без повторного запуска установки.'
+        elif run.get('recovery',{}).get('action')=='reconcile':
+            text+='Проверим результат без повторной отправки.'
+        else:text+='Проверка продолжится автоматически.'
+        return public+'Ожидаем повторной сверки',text
+    if state=='waiting' and reason in ('windows_installing','windows_busy','windows_offline',
+                                        'windows_cleanup_wait','github_pending','public_parity_pending'):
+        return {
+            'windows_installing': ('Установка обновления','Запрос принят. Ждём перезапуска программы.'),
+            'windows_busy': ('Ждём готовности Windows',progress),
+            'windows_offline': ('Ждём подключения Windows','Проверка продолжится после подключения.'),
+            'windows_cleanup_wait': ('Завершаем проверку Windows',progress),
+            'github_pending': ('Сверяем результат на GitHub','Ждём подтверждения уже отправленного запроса.'),
+            'public_parity_pending': (public+'Сверяем пакет','Ждём доступности файлов обновления.'),
+        }[reason]
+    if state=='running' and run.get('activity'):
+        if run.get('last_wait') in ('manual_launch','manual_update'):
+            return label,progress
+        if run.get('checking_again'):
+            return public+'Повторная сверка',task+'. Дождитесь результата.'
+        if task!=STEPS[stage]:
+            return label,task+'.'
+    return label,progress
 
 
 def owner(s):
@@ -212,8 +325,8 @@ def card(s,user,run):
     if not error and gate.get('cleanup'):
         progress=('Windows · '+gate['previous']+' → '+gate['version']+
                   '. Проверены перезапуск, код и данные. Стенд свободен.')
-    if error:
-        progress+='\n'+ERRORS.get(error,'Не удалось завершить этап. Нужна проверка Александра.')
+    if error and run['status'] in ('blocked','manual_refresh','waiting'):
+        progress+='\n'+failure_text(error,run['status']=='blocked')
         if user==owner(s) and run.get('detail'):progress+='\n'+run['detail']
     actions=[]
     if run['status']=='choose_windows':
@@ -240,7 +353,8 @@ def card(s,user,run):
         actions.append(('Повторить сверку','retry_release'))
     if run['stage']=='authorize' and run['status']=='approval' and user==owner(s):
         actions.append(('Разрешить публикацию','authorize_public'))
-    if public and 'parity' in run['receipts']:
+    label,progress=present_activity(run,label,progress)
+    if public and 'parity' in run['receipts'] and 'notify_primary' in run['receipts']:
         feedback=b.read(s,'release_feedback:'+plan['version'])
         progress+=('\n' if progress else '')+{'ok':'Сергей подтвердил работу версии.',
             'problem':'Сергей сообщил о проблеме.'}.get(feedback.get('answer'),'Ожидается подтверждение Сергея.')
@@ -248,18 +362,33 @@ def card(s,user,run):
             actions.extend([('Обновил, всё работает','verified_release'),('Сообщить о проблеме','report_release')])
     if run['status']=='approval' and user==owner(s):
         progress='Windows обновлён с '+run['receipts']['windows']['previous']+' до '+plan['version']+'. Проверены перезапуск, файлы и сохранность данных. Публикация отправит проверенный пакет в GitHub и уведомления обоим получателям.'
-    if run.get('assistant') in steward.STATUS:
-        progress=(progress+'\n' if progress else '')+steward.STATUS[run['assistant']]
+    if run.get('assistant')=='recovered':
+        progress=(progress+'\n' if progress else '')+steward.STATUS['recovered']
+    if run['status']=='blocked' and run.get('incident'):
+        where=ACTIVITY.get(run['incident']['operation'])
+        if where:progress+='\nПоследний шаг — '+where[0].lower()+where[1:]+'.'
     if user==owner(s) and run['status']=='blocked' and run.get('repair_draft'):
         progress+='\n'+steward.STATUS['draft']
     if user==owner(s) and run.get('diagnosis') in steward.REASONS and run['status']=='blocked':
         progress+='\nCodex · '+steward.REASONS[run['diagnosis']]
+    waiting=run['status']=='waiting'
+    if run['status'] in ('waiting','running','diagnosing') and s.meta('bundle_release_lock')==plan['version']:
+        pulse=float(s.meta('release_worker_pulse') or s.meta('telegram_release_heartbeat') or 0)
+        if s.meta('paused')=='1' or s.meta('delivery_paused')=='1':
+            label='Обработка приостановлена'
+            progress='Последний этап — '+step.lower()+'.'
+            waiting=False
+        elif pulse and time.time()-max(pulse,run.get('at',0))>60:
+            label='Статус не обновляется'
+            progress='Обработчик не отвечает. Последний этап — '+step.lower()+'.'
+            waiting=False
     visible=[i for i in plan['items'] if user==owner(s) or i['user']==user]
     if public and not visible:
         visible=[dict(number='Изменение',title=line) for line in run['receipts']['package'].get('public_notes',[])]
     return dict(title='Релиз '+plan['version'],label=label,published=public,execution=True,
                 items=[dict(number=i['number'],title=i['title']) for i in visible],
                 progress=progress,actions=actions,completed=[STEPS[k] for k in STEPS if k in run['receipts']],
+                retry_at=run.get('retry_at') if waiting else None,
                 fingerprint=b.fingerprint(run))
 
 
@@ -297,6 +426,7 @@ def respond(s,user,version,cmd,request_id):
             run['review_retry']=request_id
     run.pop('diagnosis',None)
     run.pop('assistant',None)
+    run.pop('incident',None)
     run.update(status='running',error=None,retry_at=0)
     run.pop('since',None)
     b.write(s,KEY+version,run)
@@ -413,11 +543,21 @@ def diagnose(worker, adapter, run, code, exc):
         active(s, run)
         case = steward.release_case(run, stage)
         evidence = steward.signals(getattr(adapter, 'root', None), stage)
+        if stage=='windows' and evidence.get('bat-intent.json'):
+            evidence['session_matches']=steward.session_matches(adapter.root,run)
+        if run.get('incident'):
+            evidence['incident']=run['incident']
         if code=='check_failed':
             evidence['frames']=steward.repair.frames(exc)
-        run.update(assistant='diagnose', status='diagnosing', error=code)
+        run.update(assistant='diagnose', status='diagnosing', error=code, retry_at=0)
         b.write(s, key, run)
-        decision = guide.recover(steward.release_key(run), case,
+        # Crossing the submit boundary changes the available tools. A second,
+        # independent incident can only inspect the existing install receipt.
+        binding=steward.release_key(run)
+        if stage=='windows' and run.get('verify_only'):
+            evidence['verify_only']=True
+            binding=b.fingerprint([binding,'verify_only'])
+        decision = guide.recover(binding, case,
                                  code if code in ERRORS else 'check_failed', evidence)
         active(s, run)
         b.check(b.read(s, key) == run, 'codex_receipt_changed')
@@ -425,8 +565,11 @@ def diagnose(worker, adapter, run, code, exc):
             return False
         run['diagnosis'] = decision['reason']
         if (decision['action']=='stop' and decision['reason']=='defect' and code=='check_failed'
-                and getattr(adapter,'root',None) and guide.propose_fix(steward.release_key(run),case,evidence,adapter.root)):
-            run['repair_draft']=steward.release_key(run)
+                and getattr(adapter,'root',None)):
+            run['assistant']='repair'
+            b.write(s,key,run)
+            if guide.propose_fix(steward.release_key(run),case,evidence,adapter.root):
+                run['repair_draft']=steward.release_key(run)
         if decision['action'] not in steward.recovery_options(
                 stage, code, case['intent'], evidence, case['mode'] == 'manual'):
             return False
@@ -447,6 +590,12 @@ def tick(worker,adapter):
     stage=run['stage']
     def save():
         b.write(s,KEY+version,run)
+    def report(name):
+        b.check(name in ACTIVITY or name==stage,'check_failed')
+        run.update(activity=name,activity_at=time.time())
+        save()
+    observer=_REPORT.set(report)
+    previous=run.get('error') or run.get('last_wait')
     try:
         if run['status']=='diagnosing':
             # Interrupted inference must never default to executing the failed action.
@@ -455,6 +604,12 @@ def tick(worker,adapter):
             save()
             return True
         active(s,run)
+        if run['status']=='waiting':
+            # Clear stale error copy before a slow call. Keep the wait reason for
+            # notification deduplication and the original retry deadline.
+            run.update(status='running',error=None,detail='',retry_at=0,
+                       last_wait=previous,checking_again=True)
+            run.pop('assistant',None)
         if stage=='authorize':
             require_pass(run)
             if run['plan']['risk']>'T2':
@@ -482,7 +637,9 @@ def tick(worker,adapter):
             if recovery:
                 b.check(recovery['stage']==stage and recovery['binding']==steward.release_key(run),
                         'codex_receipt_changed')
+            report('validate')
             adapter.check(run)
+            report('reconcile')
             receipt=adapter.reconcile(stage,run)
             if receipt is None:
                 active(s,run)
@@ -496,14 +653,19 @@ def tick(worker,adapter):
                 if stage not in run['intent']:
                     run['intent'][stage]=time.time()
                     save()
+                report(stage)
                 receipt=adapter.execute(stage,run)
-                if receipt is None:receipt=adapter.reconcile(stage,run)
+                if receipt is None:
+                    report('reconcile')
+                    receipt=adapter.reconcile(stage,run)
                 if receipt is None and stage in ('record','archive','manifest','publish'):
                     raise Wait('github_pending')
             b.check(receipt,'uncertain')
             if stage in ('notify_primary','notify_copy'):b.check(receipt.get('message_id'),'notification_uncertain')
         with s.transaction():
             active(s,run)
+            for name in ('activity','activity_at','checking_again','last_wait','incident'):
+                run.pop(name,None)
             if stage=='windows' and windows_mode(s,run)=='manual':
                 if not run.get('manual_review'):
                     require_installation(run,receipt)
@@ -519,7 +681,7 @@ def tick(worker,adapter):
                 receipt=dict(receipt,ui=True,success=True,review=run['manual_review']['request'])
             run.pop('diagnosis',None)
             run.pop('assistant',None)
-            if run.pop('recovery',None):
+            if run.pop('recovery',None) or (stage=='windows' and any(e.get('session_resumed') for e in run['events'])):
                 run['assistant']='recovered'
                 run['events'].append(dict(stage=stage,at=time.time(),recovered=True))
             run['receipts'][stage]=receipt
@@ -538,30 +700,56 @@ def tick(worker,adapter):
         # Never persist raw exceptions or release a partially published job.
         run=b.read(s,KEY+version)
         code=str(exc) if isinstance(exc,(DeliveryBlocked,Wait)) and re.fullmatch('[a-z_]{1,80}',str(exc)) else 'check_failed'
-        retry=isinstance(exc,Wait) or type(exc).__name__ in ('ReadRetry','ApiError','TimeoutExpired','URLError')
+        retry=isinstance(exc,(Wait,TimeoutError,ConnectionError)) or type(exc).__name__ in ('ReadRetry','ApiError','TimeoutExpired','URLError')
         if retry and not isinstance(exc,Wait):code='remote_unavailable'
         if code=='codex_stage_unavailable':retry=True
+        if code=='codex_review_stopped' and getattr(exc,'reason',None) in steward.REASONS:
+            run['diagnosis']=exc.reason
+        transient=code=='remote_unavailable' or code in UNEXPECTED_WAITS
+        if transient or not retry:
+            run['incident']=incident(run,code,exc)
+            run['events'].append(dict(stage=stage,at=time.time(),incident=run['incident']))
+        for name in ('activity','activity_at','checking_again','last_wait'):
+            run.pop(name,None)
         if code=='manual_refresh':
             run.update(status='manual_refresh',error=code,retry_at=0)
             save()
             return True
-        if run.get('error')!=code and code in ('windows_verify_timeout','windows_installing','manual_launch','manual_update'):
+        if previous!=code and code in ('windows_verify_timeout','windows_installing','manual_launch','manual_update'):
             run['since']=time.time()
             if code in ('manual_launch','manual_update'):
                 notify(s,code+':'+run['id']+run.get('refresh_backup',{}).get('request',''),owner(s),'Версия '+version+'. '+ERRORS[code])
         run.setdefault('since',time.time())
         retry=retry and (code in ('windows_busy','windows_offline','windows_cleanup_wait','manual_launch','manual_update') or time.time()-run['since']<600)
+        if stage=='windows' and code in ('windows_installing','windows_verify_timeout','windows_uncertain') and (
+                run.get('windows_choice',{}).get('mode','auto')=='auto'):
+            # Even loss of the local hard link after submission must not enable an apply.
+            if not run.get('verify_only') and run.get('recovery',{}).get('action') in ('resume_session','retry_probe'):
+                run.pop('recovery')
+                run.pop('diagnosis',None)
+                run['events'].append(dict(stage=stage,at=time.time(),session_resumed=True))
+            run['verify_only']=True
         run.pop('assistant',None)
-        run.update(error=code,detail=getattr(exc,'detail',''),status='waiting' if retry else 'blocked',retry_at=time.time()+20)
-        if not retry:
+        detail=getattr(exc,'detail','') if isinstance(exc,Wait) and code in ('windows_busy','windows_cleanup_wait') else ''
+        run.update(error=code,detail=detail,status='waiting' if retry else 'blocked',retry_at=time.time()+20)
+        # A normal installation, a busy PC and manual actions are expected waits.
+        # Investigate an unexpected interruption before advertising any failure.
+        if (transient or not retry) and not run.get('recovery') and not run.get('diagnosis'):
             if diagnose(worker,adapter,run,code,exc):
                 save()
                 return True
+            if run['status']=='diagnosing':
+                # A veto or an interrupted decision cannot grant an operation.
+                retry=False
+        if not retry:
             run.pop('assistant',None)
+            run.pop('detail',None)
             run.pop('recovery',None)
             run['status']='blocked'
             run['events'].append(dict(stage=stage,at=time.time(),error=code))
             notify(s,'blocked:'+run['id']+':'+stage+':'+code,owner(s),
-                   'Релиз '+version+' · '+STEPS[stage]+'. '+ERRORS.get(code,'Требуется сверка.'))
+                   'Релиз '+version+' · '+STEPS[stage]+'. '+failure_text(code,True))
         save()
+    finally:
+        _REPORT.reset(observer)
     return True

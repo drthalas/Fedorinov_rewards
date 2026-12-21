@@ -217,6 +217,7 @@ if((Get-FileHash (Join-Path $dir 'request.json')).Hash -ne 'REQHASH' -or
 
 def cleanup(root,header,req,config,proof):
     """Reconcile the same cleanup after a crash. Never launch, update or stop by process name."""
+    release.phase('windows_cleanup')
     runtime=proof['runtime']
     b.check(re.fullmatch('[a-f0-9]{64}',runtime),'windows_cleanup')
     try:
@@ -485,10 +486,12 @@ def start_session(root,run,guard,req,header,ready,expected_version,capture):
     folder='ALE528-'+key
     b.check(capture in ('capture','verify_launch'),'windows_failed')
     if not ready.exists():
+        release.phase('windows_probe')
         check=probe()
         ensure_idle(check)
         b.check(check['bat']==run['receipts']['preflight']['bat'] and check['version']=='APP_VERSION = "'+expected_version+'"','windows_failed')
         guard()
+        release.phase('windows_prepare')
         ps(header+r"""
 if($writers.Count -or $listener.Count -or $session.Count -ne 1){Busy}
 if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){Busy}
@@ -503,6 +506,7 @@ if((Get-Item $dir).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'pa
                              capture_output=True,timeout=40)
             b.check(not r.returncode,'windows_failed')
         guard()
+        release.phase('windows_bat')
         candidate.atomic(ready,candidate.encode(dict(at=time.time(),task=folder+'-BAT')),True)
         ps(header+checked_files(root)+r"""
 if($writers.Count -or $listener.Count -or $session.Count -ne 1){Busy}
@@ -525,6 +529,7 @@ $launch=[pscustomobject]@{name=$name;guid=[string]$instance.InstanceGuid;start=[
 $launch|ConvertTo-Json -Compress|Set-Content (Join-Path $dir 'launch.json') -Encoding UTF8
 """.replace('BAT_HASH',check['bat']))
     # Do not relaunch the user installation on restart.
+    release.phase('windows_session')
     if ps(header+r"""
 if(!$listener.Count){'STARTING';exit}
 Require-Runtime
@@ -559,6 +564,7 @@ if(!(Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)){
         raise DeliveryBlocked('windows_failed')
     secure=header+checked_files(root)+"\nRequire-Runtime\nRequire-Edge\n"
     for attempt in range(5):
+        release.phase('edge_ready')
         state=ps(header+r"""
 $t=Get-ScheduledTask -TaskName $name
 if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){
@@ -574,6 +580,7 @@ if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyCont
         time.sleep(2)
     else:raise DeliveryBlocked('windows_edge_start')
     guard()
+    release.phase('windows_capture')
     original=ps(secure+r"""
 $prior=@($writers|Where-Object {$_.CommandLine -like '*runtime_bootstrap.py*--wait*'}|ForEach-Object {[pscustomobject]@{pid=$_.ProcessId;born=$_.CreationDate.Ticks}})
 ConvertTo-Json -InputObject $prior -Compress|Set-Content (Join-Path $dir 'bootstrap.json') -Encoding UTF8
@@ -589,10 +596,15 @@ def verify(root,run,config,guard,req,header,intent,ready,finished):
     key=run['id']
     folder='ALE528-'+key
     package=run['receipts']['package']
-    if run.get('recovery',{}).get('action')=='verify_installed':
+    action=run.get('recovery',{}).get('action')
+    if action=='resume_session':
+        b.check(ready==root/'bat-intent.json' and release.steward.session_matches(root,run)
+                and intent==root/'apply-intent.json','windows_uncertain')
+    if action=='verify_installed' or run.get('verify_only'):
         b.check(intent==root/'apply-intent.json' and intent.is_file(),'windows_uncertain')
     elif not intent.exists():
         secure,original=start_session(root,run,guard,req,header,ready,req['previous'],'capture')
+        release.phase('windows_backup')
         try:
             before=json.loads(ps(secure+r"""
 & $exe -B (Join-Path $dir 'sergey_windows_probe.py') backup
@@ -600,10 +612,12 @@ if($LASTEXITCODE -ne 0){throw 'backup'}
 """,300))
         except DeliveryBlocked:raise DeliveryBlocked('backup_failed') from None
         guard()
+        release.phase('windows_backup')
         ps(secure+"if($listener[0].OwningProcess -ne "+str(int(before['pid']))+"){throw 'server_changed'}")
         b.check(before['runtime']==original and before['backup'] and abs(time.time()-before['at'])<180,'backup_failed')
         prepared=root/'apply-prepared.json'
         candidate.atomic(prepared,candidate.encode(before))
+        release.phase('edge_apply')
         try:edge('apply',req,config,prepared,intent)
         except Exception as error:
             if intent.exists():raise release.Wait('windows_uncertain') from None
@@ -616,6 +630,7 @@ if($LASTEXITCODE -ne 0){throw 'backup'}
     before=json.loads(intent.read_text())
     header+="$post=$true\n"
     # After an apply intent, only read evidence. Never click Update twice.
+    release.phase('windows_restart')
     status=ps(header+r"""
 $status=Get-Content (Join-Path $root 'updates\update_status.json') -Raw|ConvertFrom-Json
 if($status.status -eq 'error'){'ERROR';exit}
@@ -626,6 +641,7 @@ if($listener[0].OwningProcess -eq OLD_PID){'PENDING';exit}
 """.replace('OLD_PID',str(int(before['pid']))))
     if status=='PENDING':raise release.Wait('windows_uncertain')
     b.check(status=='RESTARTED','windows_failed')
+    release.phase('windows_files')
     replacement=ps(header+checked_files(root)+r"""
 Require-Runtime
 & $exe -B (Join-Path $dir 'sergey_windows_probe.py') replacement
@@ -641,6 +657,7 @@ if($LASTEXITCODE -ne 0){throw 'post'}
     b.check(before['backup'] and before['db']==after['db'] and before['pid']!=after['pid']
             and before['version']==req['previous'] and after['version']==req['version'],'windows_failed')
     b.check(after['runtime']==replacement,'windows_failed')
+    release.phase('edge_verify')
     ps(header+"Require-Edge\n")
     edge('verify',req,config)
     receipt=dict(previous=before['version'],version=after['version'],sha256=req['sha256'],package_head=package['head'],
@@ -684,6 +701,7 @@ if((Get-Item $dir).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'pa
 if((Get-FileHash $bat).Hash -ne 'BAT_HASH'){throw 'wrong_bat'}
 if(Get-NetTCPConnection -LocalPort 19241 -State Listen -ErrorAction SilentlyContinue){Busy}
 """.replace('BAT_HASH',run['receipts']['preflight']['bat'])
+    release.phase('windows_manual')
     if finished.exists():
         result=json.loads(finished.read_text())
         b.check(result['binding']==release.windows_binding(run),'manual_invalid')

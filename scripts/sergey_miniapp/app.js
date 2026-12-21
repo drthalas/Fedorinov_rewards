@@ -22,6 +22,11 @@ const draftCommands = ['reset_draft', 'keep_draft', 'discard_draft'];
 let state, busy = false, scratchTimer, inputCache = new Map(), recorder, audioStream;
 let noticeTimer, authorizationFailed = false;
 let releaseVersion, releaseStatus = 'checking', releaseRequest = 0;
+let poll = 0, pendingPoll = false;
+const syncStatus = el('p', '', 'panel body-copy');
+syncStatus.setAttribute('role','status');
+syncStatus.hidden = true;
+screen.before(syncStatus);
 const titles = {tier:'Категория задачи',launch:'Подтверждение выпуска',consent:'Согласование',release:'Состав релиза',bundle:'Управление релизами',archive:'В архив?',manage:'Управление разработкой',root:'Меню разработки',draft:'Новая задача',draft_choice:'Создание задачи',leave_draft:'Выход из задачи',details:'Изменение описания',reset_draft:'Новый черновик',list:'Мои задачи',card:'Задача',stand:'Результат',feedback:'Замечание',problem:'Сообщить о проблеме',created:'Задача создана'};
 function el(tag, text, className) {
   const element = document.createElement(tag);
@@ -41,7 +46,7 @@ function tell(message, retry) {
 }
 async function request(path, data) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 50000);
+  const timeout = setTimeout(() => controller.abort(), path==='/api/state' ? 10000 : 50000);
   try {
     const response = await fetch(path, {
       method:data ? 'POST' : 'GET',
@@ -181,6 +186,7 @@ async function act(command, extra = {}, retryPayload) {
       inputCache.delete(oldKey);
     }
     notice.hidden = true;
+    syncStatus.hidden=true;
     showState(result);
     if (payload.command === 'dictate') tell('Расшифровываю…');
   } catch (error) {
@@ -447,6 +453,8 @@ function showState(next) {
     JSON.stringify(state.view)===JSON.stringify(next.view) && next.list_kind===state.list_kind;
   const scrollY=window.scrollY;
   const enteredMenu = state && state.view[0] !== 'root' && next.view[0] === 'root';
+  const published = next.release_card?.published && !state?.release_card?.published;
+  const finished = next.release_card?.label==='Опубликован' && state?.release_card?.label!=='Опубликован';
   if (next.speech_status && next.speech_status!==state?.speech_status) {
     inputCache.set(next.input_key,next.input);tell(next.speech_status);
   }
@@ -455,7 +463,7 @@ function showState(next) {
     render();
     showRelease();
     if(stay)window.scrollTo(0,scrollY);
-    if (enteredMenu) refreshRelease();
+    if (enteredMenu || published || finished) refreshRelease();
   } catch (error) {
     console.warn('Mini App screen rendering failed:', error.name);
     const panel = el('section', undefined, 'panel');
@@ -528,6 +536,12 @@ function render() {
         panel.append(line);
       }
       if(release.progress)panel.append(el('p',release.progress,'body-copy release-hint'));
+      if(release.retry_at){
+        const clock=el('p','','muted release-hint');
+        clock.dataset.retryAt=String(release.retry_at);
+        panel.append(clock);
+        updateRetryClock(clock);
+      }
       if(release.completed?.length){
         const history=el('details');
         history.append(el('summary','Выполненные этапы'));
@@ -671,18 +685,35 @@ function render() {
   }
   if (busy) document.querySelectorAll('button').forEach(button => {button.disabled=true;});
 }
+function updateRetryClock(clock){
+  if(!clock)return;
+  const seconds=Math.ceil(Number(clock.dataset.retryAt)-Date.now()/1000);
+  const text=seconds>0 ? 'Следующая сверка через '+seconds+' с.' : 'Ожидаем обновления статуса…';
+  if(clock.textContent!==text)clock.textContent=text;
+}
 async function refresh(force = false) {
-  if (authorizationFailed || (busy && !force)) return;
+  if (authorizationFailed || ((pendingPoll || busy) && !force)) return;
+  const sequence=++poll;
+  pendingPoll=true;
+  const previous=state;
   try {
-    const previous=state;
     const next = await request('/api/state');
-    if (previous!==state || ((busy || recorder) && !force)) return;
+    if (sequence!==poll || previous!==state || ((busy || recorder) && !force)) return;
+    syncStatus.hidden=true;
     if (!state || next.version !== state.version || force) { remember(); showState(next); }
   } catch (error) {
+    if(sequence!==poll || previous!==state || (busy && !force))return;
     if ([401,403].includes(error.status)) authorizationFailed = true;
     if (!state) {
       screen.replaceChildren(el('section', error.message || 'Сервер недоступен. Откройте меню снова.', 'panel'));
+    } else {
+      syncStatus.textContent=authorizationFailed
+        ? 'Сеанс завершён. Откройте «Меню» в Telegram заново.'
+        : 'Показаны последние полученные данные. Восстанавливаем связь…';
+      syncStatus.hidden=false;
     }
+  } finally {
+    if(sequence===poll)pendingPoll=false;
   }
 }
 back.onclick = () => act('back');
@@ -698,4 +729,8 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => { if(recorder) stopRecording(true); });
 refresh();
 refreshRelease();
+setInterval(()=>{
+  if(!syncStatus.hidden || document.hidden)return;
+  updateRetryClock(screen.querySelector('[data-retry-at]'));
+},1000);
 setInterval(refresh, 1000);

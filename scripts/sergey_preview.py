@@ -329,7 +329,10 @@ class PreviewWorker:
     def heartbeat(self):
         s=Store(Path(self.config['intake_state']))
         try:
-            while not self.stop.wait(5):s.db.execute('UPDATE preview_queue SET lease_until=? WHERE owner=? AND active=1 AND lease_until>?',(time.time()+30,self.owner,time.time()))
+            while not self.stop.wait(5):
+                s.db.execute('UPDATE preview_queue SET lease_until=? WHERE owner=? AND active=1 AND lease_until>?',(time.time()+30,self.owner,time.time()))
+                if s.meta('bundle_release_lock'):
+                    s.set_meta('release_worker_pulse',str(time.time()))
         finally:s.db.close()
     def update(self,r,stage,body=None,active=None):
         if active==0 and stage in ('cancelled','needs_owner'):
