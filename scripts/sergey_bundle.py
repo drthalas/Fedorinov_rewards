@@ -582,10 +582,11 @@ def finish(s,op,base,preview):
                     try:from . import sergey_release as cycle
                     except ImportError:import sergey_release as cycle
                     risk=max(i['tier'] for i in op['items'])
+                    author='Александр в роли Сергея' if op['user']==policy.OWNER_AS_REQUESTER else 'Сергей'
                     cycle.notify(s,'request:'+op['id'],cycle.owner(s),
-                        f"Сергей отправил на согласование релиз {cycle.target(base)} · {risk}. "
+                        f"{author} отправил на согласование релиз {cycle.target(base)} · {risk}. "
                         f"Задач в составе — {len(op['items'])}. Откройте «Управление релизами», "
-                        "выберите этот релиз и нажмите «Открыть стенд». "
+                        "в роли Александра выберите этот релиз и нажмите «Открыть стенд». "
                         "«Согласовать» запустит сборку и автоматический выпуск после успешной проверки Windows.")
                 s.event('release_review_requested',op['id'])
         write(s,'bundle_hold',hold)

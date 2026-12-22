@@ -381,9 +381,11 @@ def card(s,user,run):
         actions.append(('Разрешить публикацию','authorize_public'))
     label,progress=present_activity(run,label,progress)
     if public and 'parity' in run['receipts'] and 'notify_primary' in run['receipts']:
-        feedback=b.read(s,'release_feedback:'+plan['version'])
-        progress+=('\n' if progress else '')+{'ok':'Сергей подтвердил работу версии.',
-            'problem':'Сергей сообщил о проблеме.'}.get(feedback.get('answer'),'Ожидается подтверждение Сергея.')
+        delegated=user==policy.OWNER_AS_REQUESTER
+        feedback=b.read(s,('owner_view_feedback:' if delegated else 'release_feedback:')+plan['version'])
+        who='Александр в роли Сергея' if delegated else 'Сергей'
+        progress+=('\n' if progress else '')+{'ok':who+' подтвердил работу версии.',
+            'problem':who+' сообщил о проблеме.'}.get(feedback.get('answer'),'Ожидается ваш отзыв.' if delegated else 'Ожидается подтверждение Сергея.')
         if policy.role(s,user)=='sergey' and not feedback:
             actions.extend([('Обновил, всё работает','verified_release'),('Сообщить о проблеме','report_release')])
     if run['status']=='approval' and user==owner(s):
@@ -423,11 +425,13 @@ def respond(s,user,version,cmd,request_id):
     view=card(s,user,run) if run else None
     b.check(view and cmd in {c for _,c in view['actions']})
     if cmd in ('verified_release','report_release'):
-        key='release_feedback:'+version
+        delegated=user==policy.OWNER_AS_REQUESTER
+        key=('owner_view_feedback:' if delegated else 'release_feedback:')+version
         b.check(policy.role(s,user)=='sergey' and not s.meta(key) and 'parity' in run['receipts'])
         ok=cmd=='verified_release'
         b.write(s,key,dict(answer='ok' if ok else 'problem',at=time.time(),user=user,request=request_id))
-        notify(s,'feedback:'+version,owner(s),'Версия '+version+(' · Сергей подтвердил, что всё работает.' if ok else ' · Сергей сообщил о проблеме.'))
+        if not delegated:
+            notify(s,'feedback:'+version,owner(s),'Версия '+version+(' · Сергей подтвердил, что всё работает.' if ok else ' · Сергей сообщил о проблеме.'))
         return
     b.check(user==owner(s) and s.meta('bundle_release_lock')==version)
     if cmd in WINDOWS_ACTIONS:

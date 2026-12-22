@@ -17,11 +17,58 @@ T4 — изменения записи или хранения данных, с�
 PAUSED='Разработка временно приостановлена. Новые задачи пока не принимаются. Ваши материалы сохранены. Попробуйте позже.'
 
 
+# Internal SQLite namespace, never accepted as a Telegram identity or sent as a chat ID.
+OWNER_AS_REQUESTER=2**53-1
+
+
+def enable_owner_view(s,bot_id,owner,sergey):
+    identity=json.loads(s.meta('identity','[]'))
+    if (len(identity)!=3 or str(identity[0])!=str(bot_id) or identity[1:]!=[sergey,owner]
+            or len({bot_id,sergey,owner})!=3 or any(type(n) is not int or not 0<n<OWNER_AS_REQUESTER for n in (bot_id,sergey,owner))
+            or s.meta('owner_preview_mode')=='ale537-mirror-v1'
+            or s.meta('owner_preview_only')!='1' or s.meta('mini_railway_only')!='1'
+            or int(s.meta('owner_preview_owner','0'))!=owner):
+        raise ValueError('owner_view_identity_mismatch')
+    binding=json.dumps(identity)
+    if s.meta('owner_view_binding') not in ('',binding):
+        raise ValueError('owner_view_binding_changed')
+    if not s.meta('owner_view_binding'):s.set_meta('owner_view_binding',binding)
+
+
+def view_owner(s):
+    binding=s.meta('owner_view_binding')
+    if not binding or s.meta('owner_preview_mode')=='ale537-mirror-v1':return None
+    ids=json.loads(s.meta('identity','[]'))
+    if len(ids)!=3 or ids[2]!=int(s.meta('owner_preview_owner','0')) or json.dumps(ids)!=binding:
+        return None
+    return ids[2]
+
+
+def interface_user(s,operator):
+    if operator==OWNER_AS_REQUESTER:raise ValueError('not_a_telegram_identity')
+    if operator==view_owner(s) and s.meta('owner_view')=='sergey':
+        return OWNER_AS_REQUESTER
+    return operator
+
+
+def switchable(s,user):
+    owner=view_owner(s)
+    return bool(owner and user in (owner,OWNER_AS_REQUESTER))
+
+
+def recipient(s,user):
+    if user!=OWNER_AS_REQUESTER:return user
+    owner=view_owner(s)
+    if not owner:raise ValueError('owner_view_binding_changed')
+    return owner
+
+
 def role(s,user):
     owner=int(s.meta('owner_preview_owner','0'))
     identity=json.loads(s.meta('identity','[]'))
     if len(identity)==3 and identity[2]!=owner:return None
     if type(user) is not int or user<=0:return None
+    if user==OWNER_AS_REQUESTER:return 'sergey' if view_owner(s) else None
     if user==owner:return 'owner'
     if len(identity)==3 and user==identity[1]:return 'sergey'
     return None

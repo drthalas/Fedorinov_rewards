@@ -449,18 +449,57 @@ function releaseStatusLine(release) {
   line.setAttribute('role','status');
   return line;
 }
-function renderAutoArchive(option,entry){
-  const panel=el('section',undefined,'panel archive-option');
-  const toggle=actionButton(entry.label,entry.command,'secondary');
-  toggle.setAttribute('role','switch');
-  toggle.setAttribute('aria-label','Автоархивация Linear');
-  toggle.setAttribute('aria-checked',String(option.enabled));
-  const header=el('div',undefined,'archive-heading');
-  header.append(el('strong','Автоархивация Linear'),toggle);
-  panel.append(header,el('p',option.enabled?'Включена':'Выключена','status '+(option.enabled?'accepted':'')),
-    el('p','После выпуска, если в Linear больше '+option.threshold+' задач вне архива, бот перенесёт в архив до '+option.batch+' самых старых закрытых задач проекта без изменений '+option.days+' дней.','hint'));
-  if(option.info)panel.append(el('p',option.info,'archive-result'));
+function renderManagement(){
+  const panel=el('section',undefined,'settings-panel');
+  panel.setAttribute('aria-label','Управление разработкой');
+  function setting(title,enabled,on,off,icon,description){
+    const row=el('button',undefined,'setting-row');
+    row.setAttribute('role','switch');
+    row.setAttribute('aria-label',title);
+    row.setAttribute('aria-checked',String(enabled));
+    if(description)row.setAttribute('aria-description',description);
+    const command=enabled?off:on;
+    if(state.actions.some(entry=>entry.command===command)){
+      row.onclick=()=>act(command);
+    }else row.setAttribute('aria-disabled','true');
+    const ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg');
+    svg.setAttribute('viewBox','0 0 24 24');
+    svg.setAttribute('aria-hidden','true');
+    const path=document.createElementNS(ns,'path');
+    path.setAttribute('d',icon);
+    svg.append(path);
+    row.append(svg,el('span',title),el('span',undefined,'setting-track'));
+    panel.append(row);
+  }
+  const archive=state.auto_archive;
+  if(archive){
+    setting('Архивация в Linear',archive.enabled,'archive_on','archive_off',
+      'M3 4h18v4H3z M5 8v12h14V8 M10 12h4',
+      'После выпуска архивировать старые закрытые задачи при превышении лимита. '+(archive.info||''));
+    setting('Приём задач',state.admission,'resume_intake','pause_intake',
+      'M3 14h5l2 3h4l2-3h5 M3 14l3-9h12l3 9v6H3z M12 7v5 M9.5 9.5h5',
+      'Приём новых задач в роли Сергея');
+  }
+  if(state.operator_view){
+    const roles=el('div',undefined,'settings-roles');
+    roles.setAttribute('role','group');
+    roles.setAttribute('aria-label','Рабочая роль');
+    for(const [role,title] of [['owner','Александр'],['sergey','Сергей']]){
+      const selected=role===state.operator_view;
+      const button=el('button',title);
+      button.setAttribute('aria-pressed',String(selected));
+      if(!selected)button.onclick=()=>act('view_'+role);
+      roles.append(button);
+    }
+    const group=el('div',undefined,'settings-role-row');
+    group.append(roles);
+    panel.append(group);
+  }
   screen.append(panel);
+  for(const entry of state.actions.filter(a=>a.command.startsWith('consent:'))){
+    screen.append(actionButton(entry.label,entry.command));
+  }
 }
 function renderReleaseActions(){
   for(const entry of state.actions){
@@ -522,6 +561,7 @@ function taskListRow(task,command) {
     };
   }
   row.append(header,link,options);
+  if(task.operator_created)row.append(el('p','Александр · права Сергея','hint'));
   if(task.category_floor && task.category_floor>task.category){
     row.append(el('p','Для выпуска по риску кода применяется '+task.category_floor+'.','hint'));
   }
@@ -589,11 +629,22 @@ function render() {
     : name==='created' && state.task.kind==='bug' ? 'Баг зарегистрирован'
     : name==='card' && state.task.kind==='bug' ? 'Баг' : titles[name] || 'Задачи';
   renderHeaderMenu();
+  document.querySelector('#app').classList.toggle('at-settings',name==='manage');
+  let roleMark=document.querySelector('#live-role');
+  if(state.operator_view==='sergey'){
+    if(!roleMark){
+      roleMark=el('div','Права Сергея · Рабочий бот','role-mark');
+      roleMark.id='live-role';
+      document.querySelector('header').after(roleMark);
+    }
+  }else roleMark?.remove();
   back.hidden = !state.back || ['problem','reset_draft'].includes(name);
   back.textContent = name === 'leave_draft' ? 'Продолжить' : 'Назад';
   home.hidden = ['root','leave_draft'].includes(name);
   screen.replaceChildren();
-  if (name === 'root') {
+  if (name === 'manage') {
+    renderManagement();
+  } else if (name === 'root') {
     const root = el('section', undefined, 'home');
     for (const [title, subtitle, symbol, command, variant] of [
       ...(state.approval_title ? [[state.approval_title,'Ожидает вашего согласования','↗','release:current','']] : []),
@@ -601,7 +652,7 @@ function render() {
       ['Завести баг', 'Сообщите, что работает неправильно', '!', 'bug', 'bug'],
       ['Мои задачи', 'Статусы и проверка', '≡', 'list', ''],
       ['Управление релизами', 'Подготовка и история выпусков', '↗', 'bundle', ''],
-      ...(state.owner ? [['Управление разработкой', state.admission ? 'Приём задач Сергея открыт' : 'Приём задач Сергея на паузе', '⚙', 'manage', '']] : []),
+      ...(state.owner || state.operator_view ? [['Управление разработкой', state.owner ? 'Настройки и роль' : 'Сменить роль', '⚙', 'manage', '']] : []),
     ]) {
       const button = el('button', undefined, 'home-action ' + variant);
       const copy = el('div');
@@ -775,8 +826,6 @@ function render() {
                    el('p', state.task.title), status(state.task));
       if(['blocked','needs_owner'].includes(state.task.stage) && state.task.next)
         field(panel,'Причина остановки',state.task.next);
-    } else if(name==='manage'){
-      panel.append(el('h1',state.admission?'Приём открыт':'Приём на паузе'),el('p',state.text,'muted'));
     } else panel.append(el('div', state.text, 'body-copy'));
     if(state.transcript && state.phase!=='ready')field(panel,'Расшифровка',state.transcript);
     screen.append(panel);
@@ -784,14 +833,11 @@ function render() {
   const canInput = ['details','feedback','problem'].includes(name) ||
     (name === 'draft' && ['empty','question'].includes(state.phase));
   if (canInput) screen.append(inputForm());
-  if (!['root','list','bundle','release'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
+  if (!['root','list','bundle','release','manage'].includes(name) && !(name === 'card' && ['review','accepted'].includes(state.task.stage)) && state.actions.length) {
     const actions = el('div', undefined, 'actions');
-    const archiveToggle = name==='manage' && state.owner && state.auto_archive
-      ? state.actions.find(entry=>entry.command===(state.auto_archive.enabled?'archive_off':'archive_on')) : null;
-    state.actions.filter(entry=>entry!==archiveToggle).forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
+    state.actions.forEach((entry,index) => actions.append(actionButton(entry.label,entry.command,
       name==='tier' || index>0 && ['consent','launch'].includes(name) || ['cancel_launch','archive_cancel','details','cancel','cancel_reset','resume_draft','discard_draft','restart','changes','problem','stand'].includes(entry.command) ? 'secondary' : 'primary')));
     screen.append(actions);
-    if (archiveToggle) renderAutoArchive(state.auto_archive,archiveToggle);
   }
   if (focus && canInput) {
     const field = document.querySelector('textarea');

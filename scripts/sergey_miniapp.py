@@ -19,9 +19,11 @@ from urllib.request import Request, urlopen
 try:
     from .sergey_intake import Store
     from .sergey_mini_flow import snapshot, mutate, Invalid
+    from .sergey_policy import interface_user
 except ImportError:
     from sergey_intake import Store
     from sergey_mini_flow import snapshot, mutate, Invalid
+    from sergey_policy import interface_user
 
 ASSETS = Path(__file__).resolve().parent / 'sergey_miniapp'
 MAX_BODY = 22 * 1024 * 1024
@@ -146,7 +148,7 @@ def make_server(address, state_path, token, owner_id, *, qa_key=None, release_re
                     if mirror is not None:
                         return mirror.action(store,user,payload,release_reader)
                     return mutate(store, user, payload, release_reader=release_reader)
-                result=snapshot(store,user)
+                result=snapshot(store,interface_user(store,user))
                 return mirror.screen(result) if mirror is not None else result
 
         def do_GET(self):

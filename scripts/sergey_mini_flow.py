@@ -86,6 +86,8 @@ def summary(d):
 def contract(d):
     a=summary(d)
     bug=d.get('kind')=='bug'
+    author='Александр (права Сергея)' if d.get('user_id')==policy.OWNER_AS_REQUESTER else (
+        'Сергей' if d.get('role')=='sergey' else 'Александр (Owner)')
     intro=['## Подтверждённая постановка', a['title'], 'Где меняется — '+a['path'], 'Сейчас — '+a['actual']]
     if bug:
         require(a['steps'],'Уточните шаги воспроизведения.')
@@ -94,7 +96,7 @@ def contract(d):
     desc='\n\n'.join([*intro,
         'Ожидается — '+a['expected'], 'Объём — '+a['change'],
         'Сохранить — '+a['frozen'], 'Как проверить — '+a['check'],
-        '## Происхождение', 'Telegram ALE-528 · @dev_rewards_bot · Mini App · '+('Сергей' if d.get('role')=='sergey' else 'Александр (Owner)'),
+        '## Происхождение', 'Telegram ALE-528 · @dev_rewards_bot · Mini App · '+author,
         f"Диалог `{d['id']}` · ревизия {d['revision']} · {d['tier']} · релиз {d['base_release']}",
         'Подтверждение в Telegram Mini App `'+d['confirmation_update']+'`',
         'Разрешена только проверка на закрытом Railway. Выпуск запрещён.'])
@@ -362,6 +364,8 @@ def snapshot(s,user):
     opened=policy.accepting(s)
     bug=bool(d and d.get('kind')=='bug' and name in ('draft','details','reset_draft','leave_draft'))
     out={'owner':owner,'admission':opened,'bug':bug}
+    switchable=policy.switchable(s,user)
+    if switchable:out['operator_view']='owner' if owner else 'sergey'
     if name in ('draft','details') and d and d.get('feedback_submit'):
         out['correction']=d['feedback_binding']['number']
     saved=[dict(id=k,kind=x.get('kind','task'),title=((x.get('analysis') or {}).get('title') or st['scratch'].get(k+':'+str(x['revision'])+':draft') or x.get('request') or 'Новое описание')[:100])
@@ -408,7 +412,9 @@ def snapshot(s,user):
                     title='Релиз '+releases.target(bundle.read(s,'owner_preview_base'))+' · '+pending['risk']
                     out['approval_title']=title
                     actions.append((title,'release:current'))
-        elif not opened:text=policy.PAUSED
+        else:
+            if switchable:actions.append(('Управление разработкой','manage'))
+            if not opened:text=policy.PAUSED
     elif name in ('bundle','release'):
         cards=release_cards(group_state,tasks)
         for run in releases.runs(s):
@@ -494,13 +500,15 @@ def snapshot(s,user):
         else:
             text='Состав изменился. Откройте его заново.'
             actions=[('Управление релизами','bundle')]
-    elif name=='manage' and owner:
-        text=('Сергей может создавать новые задачи.' if opened else 'Приём новых задач Сергея приостановлен.')+' Уже отправленные задачи и ваши заявки продолжают обрабатываться.'
-        actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
+    elif name=='manage' and (owner or switchable):
         out['auto_archive']=archive.view(s)
-        actions.append(('Выключить','archive_off') if out['auto_archive']['enabled'] else ('Включить','archive_on'))
-        for n,i in releases.requests(s).items():
-            actions.insert(0,('На согласовании · '+n+' · '+i['title'],'consent:'+n))
+        if owner:
+            actions=[('Приостановить приём задач Сергея','pause_intake')] if opened else [('Возобновить приём задач Сергея','resume_intake')]
+            actions.append(('Выключить','archive_off') if out['auto_archive']['enabled'] else ('Включить','archive_on'))
+            for n,i in releases.requests(s).items():
+                actions.insert(0,('На согласовании · '+n+' · '+i['title'],'consent:'+n))
+        if switchable:
+            actions.append(('Сергей','view_sergey') if owner else ('Александр','view_owner'))
     elif name=='tier' and owner:
         item=tiers.options(s,user,v[1])
         if item and item['stamp']==v[2] and item['editable']:
@@ -523,6 +531,9 @@ def snapshot(s,user):
             for other in tiers.delegated(s,user):
                 if other['number'] not in known:delegated.append(other)
             for task in tasks+delegated:
+                if task['kind']=='delegated':
+                    author=tiers.lookup(s,task['number'])
+                    if author and author['user_id']==policy.OWNER_AS_REQUESTER:task['operator_created']=True
                 item=tiers.options(s,user,task['number'])
                 if not item:continue
                 task.update(category=item['tier'],category_stamp=item['stamp'],category_floor=item['floor'],
@@ -622,7 +633,8 @@ def snapshot(s,user):
         key='feedback:'+t['id']+':'+str(t['revision'])+':'+st.get('feedback_form','')
         text='Опишите замечания. Проверьте текст перед отправкой.'
         actions=[('Отменить','cancel')]
-    version=hashlib.sha256(json.dumps([st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
+    mode=[user,s.meta('owner_view_epoch')] if switchable else None
+    version=hashlib.sha256(json.dumps([mode,st['seq'],v,t,group_state.get('version'),tasks if name=='list' else None,
                                       out.get('tier_item'),out.get('draft_summary'),out.get('auto_archive'),out.get('releases'),out.get('release_card'),out.get('plan_id'),out.get('creation_issue'),
                                       saved if name=='list' else None,actions,text,opened,s.meta('admission_epoch')],sort_keys=True).encode()).hexdigest()[:24]
     pending=bool(key and st.get('dictation',{}).get('key')==key)
@@ -667,6 +679,9 @@ def add_source(d,p,text,files):
 
 
 def mutate(s,user,p,*,release_reader,build_check=None):
+    # The caller supplies only the verified operator, never an identity from the payload.
+    operator=user
+    user=policy.interface_user(s,operator)
     cmd=p.get('command')
     require(isinstance(cmd,str))
     request_id=p.get('id','')
@@ -674,7 +689,11 @@ def mutate(s,user,p,*,release_reader,build_check=None):
     if cmd=='input' and p.get('kind')=='voice':cmd='dictate'
     if cmd!='scratch':
         require(isinstance(request_id,str) and re.fullmatch('[a-f0-9-]{36}',request_id))
+    switching=cmd in ('view_sergey','view_owner')
     receipt=f'mini-action:{user}:{request_id}'
+    if switching:
+        require(operator==policy.view_owner(s) and policy.switchable(s,user))
+        receipt=f'owner-view-action:{request_id}'
     if request_id and s.meta(receipt):return snapshot(s,user)
     if cmd in ('changes','input','accept'):
         initial=snapshot(s,user)
@@ -697,6 +716,7 @@ def mutate(s,user,p,*,release_reader,build_check=None):
         require(initial['owner'] and initial['view']==['manage'] and initial['version']==p.get('version'))
         latest=release_reader()
     with s.transaction():
+        require(user==policy.interface_user(s,operator),'Роль изменилась. Откройте актуальный экран.')
         if request_id and s.meta(receipt):return snapshot(s,user)
         st=load(s,user)
         screen=snapshot(s,user)
@@ -873,8 +893,16 @@ def mutate(s,user,p,*,release_reader,build_check=None):
                         st['view']=['release','current']
                     else:st['view']=screen['view']
             elif cmd=='manage':
-                require(policy.role(s,user)=='owner')
+                require(policy.role(s,user)=='owner' or policy.switchable(s,user))
                 st.update(view=['manage'],stack=[['root']])
+            elif switching:
+                require(name=='manage' and operator==policy.view_owner(s))
+                role='sergey' if cmd=='view_sergey' else 'owner'
+                st.update(view=['root'],stack=[])
+                st.pop('launch_ticket',None)
+                s.set_meta('owner_view',role)
+                s.set_meta('owner_view_epoch',request_id)
+                s.event('owner_view_changed',role+' '+request_id)
             elif cmd in ('pause_intake','resume_intake'):
                 require(policy.role(s,user)=='owner' and name=='manage')
                 s.set_meta('sergey_admission','open' if cmd=='resume_intake' else 'paused')
@@ -966,7 +994,9 @@ def mutate(s,user,p,*,release_reader,build_check=None):
         save(s,user,st)
         s.set_meta(receipt,cmd)
         s.event('mini_action',json.dumps([request_id,cmd,st.get('current'),st['view']]))
-        return snapshot(s,user)
+        if user==policy.OWNER_AS_REQUESTER:
+            s.event('owner_as_requester',request_id+' '+cmd.partition(':')[0])
+        return snapshot(s,policy.interface_user(s,operator))
 
 
 def analyze_next(s,user,engine):

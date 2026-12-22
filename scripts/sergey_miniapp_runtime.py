@@ -19,12 +19,15 @@ from sergey_intake import service_lock
 from sergey_intake import Store, Telegram, protected_config, safe_text, Linear
 from sergey_analyst import CodexAnalyst
 from sergey_mini_flow import process_jobs
+import sergey_policy as policy
 PRIVATE = Path(__file__).resolve().parents[1] / 'data/sergey-intake'
 
 
 def verify_bot(bot, config):
-    if bot.call('getMe', {})['username'] != 'dev_rewards_bot':
+    me=bot.call('getMe', {})
+    if me['username'] != 'dev_rewards_bot':
         raise RuntimeError('Unexpected bot identity')
+    return me['id']
 
 from sergey_miniapp import ASSETS, build_id, make_server, published_version
 from sergey_linear_archive import ArchiveClient, monitor
@@ -146,15 +149,18 @@ def main():
     cfg = protected_config(PRIVATE / 'credentials.json')
     config = {'token':cfg['BOT_TOKEN'], 'owner_id':cfg['OWNER_USER_ID']}
     bot = Telegram(config['token'])
-    verify_bot(bot, config)
+    bot_id=verify_bot(bot, config)
     stopped = threading.Event()
     process = None
     with service_lock(PRIVATE / 'miniapp.lock'):
+        state=Store(PRIVATE/'intake.sqlite3')
+        with closing(state.db),state.transaction():
+            policy.enable_owner_view(state,bot_id,config['owner_id'],cfg['SERGEY_USER_ID'])
         server = make_server(('127.0.0.1', PORT), PRIVATE / 'intake.sqlite3', config['token'], config['owner_id'],sergey_id=cfg['SERGEY_USER_ID'])
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         analyst = CodexAnalyst(PRIVATE.parents[1], PRIVATE / 'mini-media', bot, redactor=safe_text)
-        worker = threading.Thread(target=process_jobs, args=(PRIVATE / 'intake.sqlite3', (config['owner_id'],cfg['SERGEY_USER_ID']), analyst, Linear(cfg['LINEAR_API_KEY'],cfg['LABEL_IDS']), stopped),daemon=True)
+        worker = threading.Thread(target=process_jobs, args=(PRIVATE / 'intake.sqlite3', (config['owner_id'],cfg['SERGEY_USER_ID'],policy.OWNER_AS_REQUESTER), analyst, Linear(cfg['LINEAR_API_KEY'],cfg['LABEL_IDS']), stopped),daemon=True)
         worker.start()
         threading.Thread(target=monitor,args=(PRIVATE/'intake.sqlite3', ArchiveClient(PRIVATE/'linear-archive.json'),
                                                published_version,stopped),daemon=True).start()

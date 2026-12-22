@@ -160,6 +160,9 @@ class Store:
         return json.loads(row[0]) if row else None
 
     def enqueue(self, key: str, kind: str, payload: dict):
+        if kind=='telegram' and payload.get('chat_id')==policy.OWNER_AS_REQUESTER:
+            payload=dict(payload,chat_id=policy.recipient(self,policy.OWNER_AS_REQUESTER),
+                         text='Режим Сергея · '+payload['text'])
         self.db.execute("INSERT OR IGNORE INTO outbox(key,kind,payload,updated) VALUES(?,?,?,?)",
                         (key, kind, json.dumps(payload, ensure_ascii=False), time.time()))
 
