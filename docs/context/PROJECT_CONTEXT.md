@@ -1,5 +1,14 @@
 # Контекст проекта
 
+## 2.0.49 · 2026-12-22
+
+- Добавлена подпись для элементов списка.
+- Изменено отображение названия на экране и в разделе справочников.
+
+Задачи Linear — ALE-569 r1, ALE-568 r1.
+
+Затронутые файлы — backend/app/routers/biography_enrichment.py, backend/app/routers/guides.py, backend/app/static/styles.css, backend/app/templates/_user_nav.html, backend/app/templates/legacy.html, tests/test_ale568_database_label.py, tests/test_ale568_title_navigation.py, tests/test_ale569_inactive_label.py.
+
 ## 2.0.48 · 2026-12-21
 
 - Уточнён текст подсказки.
