@@ -304,8 +304,9 @@ class Simulation:
         self.w=worker
 
     def documentation(self,run):
-        from .sergey_candidate import editorial_options
-        return editorial_options(run['plan'],read_git=lambda *args:bundle.git(*args,cwd=self.w.repo))
+        from .sergey_candidate import editorial_options,editorial
+        return editorial_options(editorial.accepted_plan(run['plan'],self.w.intake),
+                                 read_git=lambda *args:bundle.git(*args,cwd=self.w.repo))
 
     def check(self,run):
         check(run['scope']==MODE and self.w.intake.meta('owner_preview_mode')==MODE)
@@ -333,6 +334,11 @@ class Simulation:
                 check(z.testzip() is None)
                 files={i.filename:hashlib.sha256(z.read(i)).hexdigest() for i in z.infolist() if not i.is_dir()}
             check(files and 'backend/app/main.py' in files)
+            if run.get('editorial',{}).get('source')=='accepted-v1':
+                from .sergey_candidate import edited_notes,editorial
+                notes,_=edited_notes(editorial.accepted_plan(p,w.intake),run['editorial'],
+                                     read_git=lambda *args:bundle.git(*args,cwd=w.repo))
+                result['public_notes']=[n.rstrip('.') for n in notes]
             result.update(head=head,version=p['version'],files=files,
                           sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),size=archive.stat().st_size)
         elif stage in ('channel','windows','archive','manifest','publish','parity'):
@@ -356,7 +362,9 @@ class Simulation:
         elif stage.startswith('notify_'):
             role='sergey' if stage=='notify_primary' else 'owner'
             key='mirror-release:'+run['id']+':'+role
-            w.intake.enqueue(key,'telegram',dict(chat_id=ACTORS[role],text='Учебный выпуск '+p['version']+' завершён. Публикации нет.'))
+            notes=run['receipts']['package'].get('public_notes',[])
+            detail=''.join(f'\n{n}. {line}.' for n,line in enumerate(notes[:8],1))
+            w.intake.enqueue(key,'telegram',dict(chat_id=ACTORS[role],text='Учебный выпуск '+p['version']+' завершён. Публикации нет.'+detail))
             result['message_id']=key
         elif stage=='linear':
             with w.intake.transaction():

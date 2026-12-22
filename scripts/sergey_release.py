@@ -587,6 +587,7 @@ def supervise(worker, adapter, run):
     if stage == 'package':
         run['editorial'] = dict(notes=result['notes'], checks=result['checks'], prose=result.get('prose',[]),
                                 digest=b.fingerprint(case['changes']))
+        if any('brief' in c for c in case['changes']):run['editorial']['source']='accepted-v1'
     run.setdefault('supervised', {})[stage] = binding
     run.pop('assistant', None)
     b.write(s, KEY+version, run)

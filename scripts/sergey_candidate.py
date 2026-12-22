@@ -11,11 +11,12 @@ import urllib.request
 import zipfile
 
 try:
-    from . import sergey_bundle as b
+    from . import sergey_bundle as b, sergey_release_notes as editorial
     from .sergey_delivery import ROOT
     from .sergey_production import sha, REPO
 except ImportError:
     import sergey_bundle as b
+    import sergey_release_notes as editorial
     from sergey_delivery import ROOT
     from sergey_production import sha, REPO
 
@@ -79,9 +80,11 @@ def notes(plan,*,read_git=None):
             'rewards':'наград','guides':'справочников','booklet':'буклетов','about':'раздела «О программе»'}
     changes=[]
     for item in plan['items']:
-        names=read_git('diff','--name-only',item['head']+'^',item['head']).decode().splitlines()
+        first=item.get('first_head',item['head'])
+        b.check(re.fullmatch('[a-f0-9]{40}',first) and re.fullmatch('[a-f0-9]{40}',item['head']),'knowledge_missing')
+        names=read_git('diff','--name-only',first+'^',item['head']).decode().splitlines()
         if names==[TEMPLATE]:
-            before=read_git('show',item['head']+'^:'+TEMPLATE).decode()
+            before=read_git('show',first+'^:'+TEMPLATE).decode()
             after=read_git('show',item['head']+':'+TEMPLATE).decode()
             labels_about=[
                 ('<dt>Режим работы</dt>','<dt>Рабочий режим</dt>','Подпись режима на вкладке «О программе» изменена на «Рабочий режим».'),
@@ -117,20 +120,23 @@ PUBLIC_WORDS = """Изменена Изменено Изменены Измен�
 подсказка подсказок программе ошибки состояние сообщения сообщение об ошибке""".split()
 
 
-def public_sentence(value):
+def public_sentence(value,change=None):
+    if change and 'brief' in change:return editorial.allowed(value,change)
     words = value.removesuffix('.').split(' ')
     return (3 <= len(words) <= 16 and len(value) <= 130 and words[0] in PUBLIC_WORDS
             and words[0].istitle() and all(w in PUBLIC_WORDS and w.islower() for w in words[1:]))
 
 
 def editorial_options(plan,*,read_git=None):
-    """Use only the accepted product history. Titles, requests and private proofs stay out."""
+    """Match each approved brief to its own cumulative product diff. Keep source material private."""
     read_git=read_git or b.git
     changes, files = [], {}
     for index, (item, default) in enumerate(zip(plan['items'], notes(plan,read_git=read_git), strict=True)):
         head = item['head']
         b.check(re.fullmatch('[a-f0-9]{40}', head), 'knowledge_missing')
-        raw = read_git('diff', '--no-ext-diff', '--no-textconv', '-U0', head+'^', head, '--',
+        first=item.get('first_head',head)
+        b.check(re.fullmatch('[a-f0-9]{40}',first),'knowledge_missing')
+        raw = read_git('diff', '--no-ext-diff', '--no-textconv', '-U0', first+'^', head, '--',
                     'backend/app/templates', 'backend/app/static', 'backend/app/services',
                     'backend/app/routers', 'HELP_RU.md', 'README.md').decode(errors='replace')
         lines = [line[:400] for line in raw.splitlines() if line.startswith(('+', '-'))
@@ -155,12 +161,18 @@ def editorial_options(plan,*,read_git=None):
                                  ('enrichment', 'наполнения данных'), ('about', 'сведений о программе')):
                 if any(line.startswith('+++ b/backend/') and token in line for line in lines):
                     options.append('Обновлён раздел '+label+'.')
-        changes.append(dict(notes=options, checks=qa, compose=plan['version']!='2.0.41' and bool(lines)))
+        facts={}
+        if 'brief' in item and plan['version']!='2.0.41':
+            neutral=default.removesuffix(' ('+item['number']+').').rstrip('.')+'.'
+            fallback,facts=editorial.describe(item,raw,neutral)
+            # Do not let a generic choice displace a specific, verified description.
+            options=[fallback]
+        changes.append(dict(notes=options, checks=qa, compose=plan['version']!='2.0.41' and bool(lines),**facts))
     return changes, files
 
 
-def edited_notes(plan, selection):
-    changes, _ = editorial_options(plan)
+def edited_notes(plan, selection,*,read_git=None):
+    changes, _ = editorial_options(plan,read_git=read_git)
     b.check(selection['digest'] == b.fingerprint(changes), 'codex_receipt_changed')
     def select(field):
         indices = selection[field]
@@ -171,7 +183,7 @@ def edited_notes(plan, selection):
     for index, value in enumerate(selection.get('prose', [])):
         b.check(index < len(changes) and isinstance(value, str),'codex_receipt_changed')
         if value:
-            b.check(changes[index]['compose'] and public_sentence(value),'codex_receipt_changed')
+            b.check(changes[index]['compose'] and public_sentence(value,changes[index]),'codex_receipt_changed')
             summaries[index] = value.removesuffix('.')+'.'
     return summaries, select('checks')
 

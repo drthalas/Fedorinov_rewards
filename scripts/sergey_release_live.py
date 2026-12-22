@@ -195,12 +195,14 @@ class Adapter(LiveAdapter):
             raise
 
     def documentation(self,run):
-        return rc.editorial_options(run['plan'])
+        return rc.editorial_options(rc.editorial.accepted_plan(run['plan'],self.worker.intake))
 
     def execute(self,stage,run):
         p=run['plan']
         if stage=='preflight':return self.preflight(p,run['scope'])
         if stage=='package':
+            if run.get('editorial',{}).get('source')=='accepted-v1':
+                p=rc.editorial.accepted_plan(p,self.worker.intake)
             return rc.build(self.root,p,run['at'],self.worker.config,run.get('editorial'),
                             inspect_only=run.get('recovery',{}).get('action')=='inspect_package')
         if stage=='channel':
