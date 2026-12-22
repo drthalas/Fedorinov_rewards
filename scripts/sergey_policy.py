@@ -74,6 +74,28 @@ def role(s,user):
     return None
 
 
+def requester_ids(s,user):
+    """Effective authors for submitted work only. Never use for an editor or media."""
+    if user==OWNER_AS_REQUESTER and view_owner(s):
+        return (user,json.loads(s.meta('identity'))[1])
+    return (user,)
+
+
+def can_act(s,user,author):
+    return bool(role(s,user) and author in requester_ids(s,user))
+
+
+def valid_acceptance(s,author,request,task,contract):
+    actor=request.get('actor',author)
+    if not can_act(s,actor,author):return False
+    if actor!=author:
+        if (actor!=OWNER_AS_REQUESTER or request.get('operator')!=view_owner(s)
+                or request.get('task')!=task or request.get('contract')!=contract):return False
+        saved=s.meta('owner-acceptance:'+request['update_id'])
+        if not saved or json.loads(saved)!=request:return False
+    return s.meta(f"mini-action:{actor}:"+request['update_id'])=='accept'
+
+
 def accepting(s):
     return s.meta('sergey_admission','paused')=='open'
 

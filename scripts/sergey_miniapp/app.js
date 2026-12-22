@@ -344,6 +344,24 @@ function cardCopy(value) {
     .join('\n').replace(/на стенде Railway|на Railway/gi,'на тестовом стенде')
     .replace(/Railway/gi,'тестовый стенд');
 }
+function standHelp(address){
+  const help=el('details',undefined,'stand-help');
+  help.append(el('summary','Если стенд не открылся'));
+  help.append(el('p','Стенд закрыт паролем. Если вы видите пустое окно, откройте ссылку в браузере и войдите с данными стенда.','hint'));
+  const link=el('a',address);
+  link.href=address;
+  link.target='_blank';
+  link.rel='noopener noreferrer';
+  help.append(link);
+  return help;
+}
+function hasStandHelp(address){
+  if(rehearsal || !address)return false;
+  try{
+    const url=new URL(address);
+    return url.origin==='https://kavaleris-rewards.up.railway.app' && !url.username && !url.password;
+  }catch{return false;}
+}
 function taskPanel(task) {
 
   const panel = el('section', undefined, 'panel');
@@ -352,10 +370,13 @@ function taskPanel(task) {
   panel.append(head, el('h1', task.title), status(task));
   if(task.kind==='delegated'){
     if(task.reason)field(panel,'Причина остановки',task.reason);
-    if(task.stage==='review')field(panel,'Приёмка','Результат проверяет Сергей.');
+    if(task.stage==='review')field(panel,'Приёмка','Для приёмки откройте задачу в режиме Сергея.');
+    if(hasStandHelp(task.preview))panel.append(standHelp(task.preview));
     for(const [label,value] of task.fields)field(panel,label,cardCopy(value));
     return panel;
   }
+  if (task.shared_task) field(panel,'Автор','Сергей');
+  if (task.accepted_by_owner) field(panel,'Приёмка','Принял Александр в роли Сергея.');
   if (task.tier_reason) field(panel,'Сложность',cardCopy(task.tier_reason));
   if (task.base_release) field(panel, 'Релиз при создании', task.base_release);
   if (['review','accepted'].includes(task.stage) && state.actions.length) {
@@ -364,6 +385,7 @@ function taskPanel(task) {
       entry.label, entry.command, entry.command === 'accept' || entry.command.startsWith('include:') ? 'primary' : 'secondary',
     )));
     panel.append(actions);
+    if(hasStandHelp(task.preview))panel.append(standHelp(task.preview));
   } else if (task.stage !== 'accepted') field(panel, 'Следующее действие', task.next);
   if (task.version) field(panel, 'Версия', task.version);
   if (task.feedback.length) field(panel, 'Последнее замечание', cardCopy(task.feedback.at(-1)));
@@ -518,7 +540,8 @@ function taskListRow(task,command) {
   const title=task.kind==='bug'?'Баг · '+task.number:task.number;
   const header=el('div',undefined,'task-header');
   const label=el('div',title,'task-number');
-  if(task.category || task.release_tier)label.append(el('span',task.category || task.release_tier,'tier'));
+  const level=task.category || task.release_tier || task.tier;
+  if(level && level!=='—')label.append(el('span',level,'tier'));
   const mark=el('span',task.category_pending?'Сохраняем…':task.waiting?'Ожидайте…':task.included?'✓ В составе':'','decision-mark');
   mark.setAttribute('role','status');
   const consent={pending:'На согласовании',approved:'Согласовано',returned:'На доработку',rejected:'Отклонено',missing:'Нужно согласование'};
@@ -529,14 +552,10 @@ function taskListRow(task,command) {
   options.id='options-'+task.number;
   options.hidden=true;
   const commands=state.actions.filter(e=>e.command==='tier:'+task.number || e.command==='include:'+task.number || e.command==='archive:'+task.number || e.command==='ask:'+task.number || e.command==='consent:'+task.number);
-  if(commands.length || task.included!==undefined){
+  if(commands.length){
     const toggle=el('button','Действия','bundle-toggle');
     toggle.setAttribute('aria-controls',options.id);
     toggle.setAttribute('aria-expanded','false');
-    if(!commands.length){
-      toggle.disabled=true;
-      toggle.setAttribute('aria-disabled','true');
-    }
     toggle.onclick=()=>{
       const opening=options.hidden;
       for(const other of screen.querySelectorAll('.bundle-toggle[aria-expanded=true]')){
@@ -555,13 +574,18 @@ function taskListRow(task,command) {
   link.setAttribute('aria-label',title+' '+task.title+' '+task.label);
   link.append(el('strong',task.title),status(task));
   link.onclick=()=>act(command);
-  if(task.kind==='delegated'){
-    row.onclick=event=>{
-      if(!event.target.closest('button,.actions'))link.click();
-    };
+  if(!commands.length && task.stage==='review'){
+    const open=el('button','Проверить','bundle-toggle review-task');
+    open.setAttribute('aria-label','Проверить '+task.number);
+    open.onclick=()=>link.click();
+    header.append(open);
   }
+  row.onclick=event=>{
+    if(!event.target.closest('button,.actions'))link.click();
+  };
   row.append(header,link,options);
   if(task.operator_created)row.append(el('p','Александр · права Сергея','hint'));
+  if(task.shared_task)row.append(el('p','Автор · Сергей','hint'));
   if(task.category_floor && task.category_floor>task.category){
     row.append(el('p','Для выпуска по риску кода применяется '+task.category_floor+'.','hint'));
   }
@@ -719,7 +743,10 @@ function render() {
       }
       screen.append(panel);
       const stand=state.actions.find(entry=>entry.command==='bundle_stand');
-      if(stand && state.preview)screen.append(actionButton(stand.label,stand.command,release.owner_release?'secondary':'primary'));
+      if(stand && state.preview){
+        screen.append(actionButton(stand.label,stand.command,release.owner_release?'secondary':'primary'));
+        if(hasStandHelp(state.preview))screen.append(standHelp(state.preview));
+      }
       if(release.reviewed && !release.owner_release && !release.pending && !state.can_launch){
         const locked=el('button','Выпустить релиз','action secondary locked-action');
         locked.disabled=true;

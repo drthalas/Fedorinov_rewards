@@ -105,6 +105,8 @@ def contract(d):
     if d.get('feedback_binding'):
         prior=d['feedback_binding']
         desc+='\n\n## Замечание к сборке r'+str(prior['revision'])+'\n\n'+d['feedback'][-1]
+        if d.get('feedback_actor')==policy.OWNER_AS_REQUESTER and d.get('user_id')!=policy.OWNER_AS_REQUESTER:
+            desc+='\n\nЗамечание отправил Александр в роли Сергея.'
         desc+=f"\n\nПредыдущая редакция {d['previous_revision']}, HEAD `{prior['head']}`. Новая сборка r{prior['revision']+1} требует отдельной приёмки."
     if d.get('release_problem'):
         desc+='\n\n## Проблема после релиза '+d['release_problem']
@@ -187,11 +189,20 @@ def sergey_card(s,user,number):
 def task_info(s,user):
     tasks=[]
     pins=bundle.read(s,'owner_preview_base').get('pins',{})
-    for rec in s.db.execute('SELECT body FROM drafts WHERE user_id=? AND json_extract(body,\'$.issue_id\') IS NOT NULL ORDER BY rowid DESC',(user,)):
+    authors=policy.requester_ids(s,user)
+    marks=','.join('?' for _ in authors)
+    for rec in s.db.execute(f"""SELECT body,user_id FROM drafts WHERE user_id IN ({marks})
+            AND json_extract(body,'$.issue_id') IS NOT NULL ORDER BY rowid DESC""",authors):
         d=json.loads(rec[0])
+        author=rec[1]
         r=row(s,d['id'])
+        if author!=user:
+            try:from .sergey_preview import confirmed_mini
+            except ImportError:from sergey_preview import confirmed_mini
+            if (not r or r['user_id']!=author or d.get('user_id')!=author
+                    or d.get('issue_id')!=r['issue_id'] or not confirmed_mini(s,r)):continue
         b=json.loads(r['body']) if r else {}
-        cache=s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],user)).fetchone()
+        cache=s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],author)).fetchone()
         remote=json.loads(cache[0]) if cache else None
         number=r['identifier'] if r else (remote or {}).get('identifier') or re.search(r'ALE-\d+',d['issue_url'])[0]
         label,action,_,links=local_stage(s,d,remote)
@@ -245,7 +256,8 @@ def task_info(s,user):
                          if b.get('actual_tier','')>d.get('tier','') else '')),path=a.get('screen',''),change='\n'.join(a.get('scope',[])),
             check='\n'.join(a.get('acceptance',[])),frozen='\n'.join(a.get('frozen',[])),
             base_release=d.get('base_release'),revision=r['revision'] if r else d['revision'],
-            feedback=d.get('feedback',[]),details=a.get('image_observations',[]),
+            feedback=d.get('feedback',[]),details=a.get('image_observations',[]) if user==author else [],
+            shared_task=author!=user,accepted_by_owner=(b.get('acceptance_request') or {}).get('actor')==policy.OWNER_AS_REQUESTER,
             contract_revision=r['contract_revision'] if r else None, history=[h['revision'] for h in b.get('history',[]) if h.get('accepted_at')],
             head=b.get('deployed_head') if stage in ('accepted','review') else None,url=d['issue_url'],linear=(remote or {}).get('state',{}).get('name'),
             preview=b.get('preview_url') if stage in ('review','accepted') else None,token=bound['token'] if bound else None))
@@ -389,7 +401,7 @@ def snapshot(s,user):
         base=bundle.read(s,'owner_preview_base')
         if base.get('production_head') and base['head']==base.get('current_head'):
             try:own_requests={i['number']:bundle.approval(s,i) for i in bundle.parts(s,base)
-                              if i['user']==user and i['tier'] in ('T3','T4')}
+                              if policy.can_act(s,user,i['user']) and i['tier'] in ('T3','T4')}
             except (KeyError,DeliveryBlocked):pass
     for task in tasks:
         item=members.get(task['number'])
@@ -779,13 +791,22 @@ def mutate(s,user,p,*,release_reader,build_check=None):
             elif name=='feedback':
                 t=screen['task']
                 require(not st.get('dictation') and text and kind=='text' and checked==st.get('feedback_binding')==binding(s,user,t['id']))
-                old=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(t['id'],user)).fetchone()[0])
+                source=row(s,t['id'])
+                require(source and policy.can_act(s,user,source['user_id']))
+                old=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(t['id'],source['user_id'])).fetchone()[0])
+                old['feedback_actor']=user
                 require(old.get('mini') and not old.get('test_only'))
                 require(not s.db.execute('SELECT 1 FROM preview_queue WHERE active=1 AND draft_id!=?',(t['id'],)).fetchone())
                 old.update(feedback_for=t['id'],files=files.copy(),feedback_context=summary(old),
                            feedback_binding=checked,previous_revision=old['revision'])
                 old.pop('transcript',None)
                 old['feedback_context']['instruction']='Новая правка от текущей сборки. Сейчас отображается прежнее ожидаемое значение. В итог включи только последнее замечание и его уточнения.'
+                if source['user_id']!=user:
+                    # Only the confirmed contract is needed to clarify a shared task.
+                    old['sources']=[]
+                    old['analysis']['image_observations']=[]
+                    old['feedback_context']['details']=[]
+                    old.pop('request',None)
                 old['feedback_start']=len(old['sources'])
                 old.setdefault('feedback',[]).append(text)
                 add_source(old,p,text,files)
@@ -987,9 +1008,15 @@ def mutate(s,user,p,*,release_reader,build_check=None):
                 t=screen['task']
                 r=row(s,t['id'])
                 b=json.loads(r['body'])
-                require(r['user_id']==user and r['stage']=='review' and t['token'] and b['review_token']==t['token'] and r['revision']==t['revision'])
+                require(policy.can_act(s,user,r['user_id']) and r['stage']=='review' and t['token'] and b['review_token']==t['token'] and r['revision']==t['revision'])
                 b['acceptance_request']=dict(update_id=request_id,head=b['deployed_head'],deployment_id=b['deployment_id'],preview_revision=r['revision'],at=time.time())
-                s.db.execute("UPDATE preview_queue SET stage='accept_requested',body=? WHERE draft_id=?",(json.dumps(b),t['id']))
+                if r['user_id']!=user:
+                    require(user==policy.OWNER_AS_REQUESTER and operator==policy.view_owner(s))
+                    req=b['acceptance_request']
+                    req.update(actor=user,operator=operator,task=t['id'],contract=r['contract_hash'])
+                    bundle.write(s,'owner-acceptance:'+request_id,req)
+                require(s.db.execute("UPDATE preview_queue SET stage='accept_requested',body=?,updated=? WHERE draft_id=? AND stage='review' AND revision=?",
+                        (json.dumps(b),time.time(),t['id'],r['revision'])).rowcount==1)
             else:raise Invalid(403,'Выпуск отключён.')
         save(s,user,st)
         s.set_meta(receipt,cmd)
@@ -1079,13 +1106,19 @@ def analyze_next(s,user,engine):
         d['saved']=current.get('saved',False)
         if d.get('feedback_submit') and d['phase']=='creating':
             r=row(s,d['id'])
-            require(r['stage']=='feedback')
+            require(r['stage']=='feedback' and policy.can_act(s,user,r['user_id']))
+            # Media is read from the editor's profile. The confirmed task keeps its author.
+            d['user_id']=r['user_id']
             d['confirmation_update']=d['feedback_submit']
             d.pop('feedback_submit')
             d['state']='confirmed'
             payload=contract(d)
-            remote=json.loads(s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],user)).fetchone()[0])
-            payload.update(updated_draft=d,previous_hash=r['contract_hash'],review_state=remote['state']['id'],contract_revision=d['revision'],preview_revision=r['revision']+1)
+            remote=json.loads(s.db.execute('SELECT body FROM task_cache WHERE draft_id=? AND user_id=?',(d['id'],r['user_id'])).fetchone()[0])
+            updated=d
+            if user!=r['user_id']:
+                previous=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(d['id'],r['user_id'])).fetchone()[0])
+                updated=dict(d,sources=previous['sources']+d['sources'],feedback_start=len(previous['sources']))
+            payload.update(updated_draft=updated,previous_hash=r['contract_hash'],review_state=remote['state']['id'],contract_revision=d['revision'],preview_revision=r['revision']+1)
             s.enqueue(f"preview-revision:{d['id']}:{d['revision']}",'linear_revision',payload)
             s.db.execute("UPDATE preview_queue SET stage='revision_sync' WHERE draft_id=?",(d['id'],))
         st['drafts'][d['id']]=d

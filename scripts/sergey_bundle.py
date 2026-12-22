@@ -70,7 +70,7 @@ def parts(s, base):
         req = h['acceptance_request']
         check(h['accepted_at'] and h['railway_only_acceptance'] and req['preview_revision'] == rev
               and req['deployment_id'] == h['deployment_id'] and req['head'] == h['head']
-              and s.meta(f"mini-action:{r['user_id']}:"+req['update_id']) == 'accept'
+              and policy.valid_acceptance(s,r['user_id'],req,r['draft_id'],h['contract_hash'])
               and h['validated']['hash'] == h['contract_hash'] == contract_hash(h['contract'])
               and h['validated']['revision'] == h['contract_revision']
               and policy.role(s,r['user_id']) and b['mode'] == s.meta('owner_preview_mode')
@@ -115,7 +115,7 @@ def approval(s,item):
 def permitted(s, user, items):
     role = policy.role(s, user)
     return role == 'owner' or (role == 'sergey' and bool(items) and all(
-        i['user'] == user and i['tier'] in policy.TIERS for i in items))
+        policy.can_act(s,user,i['user']) and i['tier'] in policy.TIERS for i in items))
 
 
 def can_include(s,item):
@@ -211,7 +211,7 @@ def selection(s,base,items,hold):
         pick=picks.get(n)
         if not pick or not can_include(s,item):continue
         role=policy.role(s,pick.get('user'))
-        if (role=='owner' or (role=='sergey' and pick['user']==item['user'])) and (
+        if (role=='owner' or (role=='sergey' and policy.can_act(s,pick['user'],item['user']))) and (
                 pick.get('stamp')==fingerprint([base['production_head'],item])):
             decisions.setdefault(n,pick)
     return decisions
@@ -227,7 +227,7 @@ def select_accepted(s,user,number):
     item=next((i for i in accepted_items(s,base) if i['number']==number),None)
     role=policy.role(s,user)
     check(item and can_include(s,item) and
-          (role=='owner' or (role=='sergey' and item['user']==user)))
+          (role=='owner' or (role=='sergey' and policy.can_act(s,user,item['user']))))
     picks=read(s,'bundle_choices')
     picks[number]=dict(user=user,at=time.time(),operation=uuid.uuid4().hex,
                        stamp=fingerprint([base['production_head'],item]))
@@ -286,7 +286,7 @@ def inspect(s, user):
         return result
     partial=not permitted(s,user,items)
     if partial:
-        items=[i for i in items if policy.role(s,user)=='sergey' and i['user']==user]
+        items=[i for i in items if policy.role(s,user)=='sergey' and policy.can_act(s,user,i['user'])]
         if not items:return result
         result.update(partial=True,text='Здесь видны только ваши задачи. Общий состав подтверждает Александр.')
     result['reviewed']=bool(hold.get('reviewed')) and not partial
@@ -297,12 +297,12 @@ def inspect(s, user):
         result['version']=fingerprint([result['version'],s.meta('telegram_release_enabled'),SINGLE_APPROVAL])
     result['planning']=bool((active or partial) and not op and not hold.get('reviewed'))
     result['items']=[dict(number=i['number'],title=i['title'],approval=approval(s,i),tier=i['tier'],
-                          delegated=i['user']!=user,
+                          delegated=not policy.can_act(s,user,i['user']),
                           included=bool(hold.get('reviewed') or i['number'] in decisions)) for i in items]
     if active:
         result.update(pending='developing',reviewed=False,
                       version=fingerprint([result['version'],active['draft_id'],active['stage'],active['revision']]))
-        if active['user_id']==user or policy.role(s,user)=='owner':
+        if policy.can_act(s,user,active['user_id']) or policy.role(s,user)=='owner':
             result['active_number']=active['identifier']
             result['active_stage']=active['stage']
             b=json.loads(active['body'])

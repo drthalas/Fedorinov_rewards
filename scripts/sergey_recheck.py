@@ -24,7 +24,7 @@ def binding(s,user,key):
     if s.meta('tier_operation'):return None
     if s.meta("bundle_release_lock") or s.meta("bundle_op") or s.meta("archive:"+key) or s.meta("released:"+key):return None
     r=row(s,key)
-    if (not r or r['user_id']!=user or not confirmed_mini(s,r)
+    if (not r or not policy.can_act(s,user,r['user_id']) or not confirmed_mini(s,r)
             or s.meta('mini_railway_only')!='1' or s.meta('owner_preview_only')!='1'
             or not policy.role(s,user) or r['stage'] not in ('accepted','review')):
         return None
@@ -88,6 +88,12 @@ def sync(s,linear,item,p,allow_write):
         raise DeliveryBlocked('feedback_binding_changed')
     old=json.loads(s.db.execute('SELECT body FROM drafts WHERE id=? AND user_id=?',(key,r['user_id'])).fetchone()[0])
     new=p['updated_draft']
+    actor=new.get('feedback_actor',r['user_id'])
+    if new.get('user_id')!=r['user_id'] or not policy.can_act(s,actor,r['user_id']):
+        raise DeliveryBlocked('feedback_origin_mismatch')
+    if actor!=r['user_id'] and (actor!=policy.OWNER_AS_REQUESTER
+            or s.meta(f"mini-action:{actor}:"+str(new.get('confirmation_update')))!='input'):
+        raise DeliveryBlocked('feedback_origin_mismatch')
     target=dict(r,revision=p['preview_revision'],contract_revision=p['contract_revision'],contract_hash=contract_hash(p['description']))
     if contract(new)['description']!=p['description'] or new['tier'] not in policy.TIERS or new.get('test_only'):
         raise DeliveryBlocked('feedback_content_changed')

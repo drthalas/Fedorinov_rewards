@@ -140,7 +140,8 @@ def stage_label(stage,body):
 
 
 def accepted_message(r,body):
-    return r['identifier']+' · '+STAGES['accepted']+'.'
+    suffix=' Приёмку выполнил Александр.' if (body.get('acceptance_request') or {}).get('actor')==policy.OWNER_AS_REQUESTER else ''
+    return r['identifier']+' · '+STAGES['accepted']+'.'+suffix
 
 
 def baseline_note(body):
@@ -484,6 +485,8 @@ class PreviewWorker:
         # and update issues, but cannot create comments. Reconcile legacy intent
         # read-only, and persist the actual Owner action as the acceptance record.
         req=body['acceptance_request']
+        if 'actor' in req and not policy.valid_acceptance(self.intake,r['user_id'],req,r['draft_id'],r['contract_hash']):
+            raise DeliveryBlocked('preview_acceptance_binding_changed')
         if (issue['state']['id']!=self.config['linear_states']['review']
                 or req['preview_revision']!=r['revision'] or r['revision']!=body['verified_revision']
                 or req['head']!=body['deployed_head'] or req['head']!=body['source_head']
@@ -521,6 +524,8 @@ class PreviewWorker:
             base=json.loads(self.intake.meta('owner_preview_base'))
             if base['current_deployment']!=req['deployment_id'] or base['current_head']!=req['head']:
                 raise DeliveryBlocked('accepted_preview_no_longer_deployed')
+            if 'actor' in req and not policy.valid_acceptance(self.intake,r['user_id'],req,r['draft_id'],r['contract_hash']):
+                raise DeliveryBlocked('preview_acceptance_binding_changed')
             if not self.update(r,'accepted',body,active=0):return
             base.update(head=req['head'],composition=body['composition'])
             bundle.accept_extension(self.intake,r,base,body.get('preview_url'))

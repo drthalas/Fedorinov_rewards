@@ -253,8 +253,9 @@ def proposal(s,user):
     items=b.parts(s,base)
     stamp=b.fingerprint([base,items])
     review=hold['reviewed']
+    reviewer=b.release_actor(s,hold)
     b.check(items and b.can_review(s,user,items) and set(hold['decisions'])==set(base['composition'][1:])
-            and hold['stamp']==review['stamp']==stamp and b.release_actor(s,hold)==user)
+            and hold['stamp']==review['stamp']==stamp and policy.can_act(s,user,reviewer))
     single=b.owner_release(s,items)
     if single or review.get('policy'):
         b.check(single and review.get('policy')==b.SINGLE_APPROVAL and user==owner(s)
@@ -270,6 +271,7 @@ def proposal(s,user):
         b.check(user==owner(s) and version==VERSION and base['head']==PILOT
                 and [(i['number'],i['revision']) for i in items]==[('ALE-549',1),('ALE-551',1),('ALE-553',1)])
     return dict(base=base,items=items,actor=user,version=version,risk=max(i['tier'] for i in items),
+                **({'reviewer':reviewer} if reviewer!=user else {}),
                 review=b.fingerprint(hold),preview=hold['preview'],stamp=stamp,
                 **(dict(policy=b.SINGLE_APPROVAL,submitted_by=review['user'],submission=review['action'],
                         scope=review['scope']) if single else {}))
@@ -281,7 +283,13 @@ def launchable(s,user):
     if s.db.execute("SELECT 1 FROM preview_queue WHERE stage='queued'").fetchone():return None
     try:
         plan=proposal(s,user)
-        if b.fingerprint(plan)!=s.meta('telegram_release_ready'):return None
+        checked=plan
+        if 'reviewer' in plan:
+            # The worker checked the author's exact plan. A proxy must still explicitly launch it.
+            if plan['risk']>'T2' or user!=policy.OWNER_AS_REQUESTER:return None
+            checked=dict(plan)
+            checked['actor']=checked.pop('reviewer')
+        if b.fingerprint(checked)!=s.meta('telegram_release_ready'):return None
         return plan
     except (KeyError,TypeError,ValueError,DeliveryBlocked):return None
 
@@ -338,7 +346,7 @@ def windows_mode(s,run):
 def card(s,user,run):
     plan=run['plan']
     public='publish' in run['receipts']
-    if not public and user not in (run['actor'],owner(s)) and not any(i['user']==user for i in plan['items']):return None
+    if not public and user not in (run['actor'],owner(s)) and not any(policy.can_act(s,user,i['user']) for i in plan['items']):return None
     error=run.get('error')
     step=STEPS[run['stage']]
     if single(run) and run['stage']=='authorize':step='Сверяем проверенную сборку перед публикацией'
@@ -410,7 +418,7 @@ def card(s,user,run):
             label='Статус не обновляется'
             progress='Обработчик не отвечает. Последний этап — '+step.lower()+'.'
             waiting=False
-    visible=[i for i in plan['items'] if user==owner(s) or i['user']==user]
+    visible=[i for i in plan['items'] if user==owner(s) or policy.can_act(s,user,i['user'])]
     if public and not visible:
         visible=[dict(number='Изменение',title=line) for line in run['receipts']['package'].get('public_notes',[])]
     return dict(title='Релиз '+plan['version'],label=label,published=public,execution=True,
@@ -508,6 +516,12 @@ def active(s,run):
             and b.can_review(s,run['actor'],p['items']) and p['actor']==run['actor']
             and b.fingerprint(b.read(s,'bundle_hold'))==p['review'])
     b.check(max(i['tier'] for i in p['items'])==p['risk'])
+    if 'reviewer' in p:
+        b.check(p['risk']<='T2' and run['actor']==policy.OWNER_AS_REQUESTER
+                and policy.can_act(s,run['actor'],p['reviewer'])
+                and b.release_actor(s,b.read(s,'bundle_hold'))==p['reviewer'])
+    elif run['actor']==policy.OWNER_AS_REQUESTER:
+        b.check(b.release_actor(s,b.read(s,'bundle_hold'))==run['actor'])
     if run['stage'] not in ('preflight','package') and run.get('status')!='choose_windows':
         mode=windows_mode(s,run)
         if run.get('refresh_backup'):
