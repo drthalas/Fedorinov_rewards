@@ -721,7 +721,10 @@ def legacy_index(
         return templates.TemplateResponse(request, "legacy.html", context)
 
     if active_tab == "search":
-        if q.strip() or scope != "all":
+        if not any(key in request.query_params for key in ("q", "scope", "mode", "photo_mode")):
+            # Prefill the form without running a blank search or changing existing result links.
+            context.update(scope="reward_numbers", mode="exact", photo_mode="photos")
+        elif q.strip() or scope != "all":
             search_results = search_all(
                 settings.rewards_db_path,
                 q,

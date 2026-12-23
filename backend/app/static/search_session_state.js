@@ -2,13 +2,15 @@
   "use strict";
 
   const STORAGE_KEY = "fedorinov:search-session-url";
+  const FORM_KEY = "fedorinov:search-session-form";
+  const SEARCH_FIELDS = ["scope", "mode", "q", "photo_mode"];
   const DEFAULT_URL = "/legacy?tab=search";
   const SUMMARY_STORAGE_KEY = "fedorinov:summary-session-url";
   const SUMMARY_DEFAULT_URL = "/legacy?tab=summary";
   const REWARDS_STORAGE_KEY = "fedorinov:rewards-session-url";
   const REWARDS_DEFAULT_URL = "/legacy?tab=rewards";
   const TRANSIENT_REWARDS_KEYS = new Set(["created", "error", "media_cleanup", "message", "status"]);
-  let resetNavigation = false;
+  let skipSearchUrlSave = false;
   let summaryResetNavigation = false;
 
   function searchUrl(value) {
@@ -23,15 +25,14 @@
     }
   }
 
-  function hasResultsState(url) {
-    return Boolean((url.searchParams.get("q") || "").trim()) ||
-      (url.searchParams.get("scope") || "all") !== "all";
+  function hasSearchParams(url) {
+    return SEARCH_FIELDS.some((key) => url.searchParams.has(key));
   }
 
   function storedUrl() {
     try {
       const url = searchUrl(window.sessionStorage.getItem(STORAGE_KEY) || "");
-      return url && hasResultsState(url) ? `${url.pathname}${url.search}${url.hash}` : "";
+      return url && hasSearchParams(url) ? `${url.pathname}${url.search}${url.hash}` : "";
     } catch (error) {
       return "";
     }
@@ -44,9 +45,9 @@
   }
 
   function saveCurrentUrl() {
-    if (resetNavigation) return false;
+    if (skipSearchUrlSave) return false;
     const url = searchUrl(window.location.href);
-    if (!url || !hasResultsState(url)) return false;
+    if (!url || !hasSearchParams(url)) return false;
     const value = `${url.pathname}${url.search}${url.hash}`;
     try {
       window.sessionStorage.setItem(STORAGE_KEY, value);
@@ -58,13 +59,51 @@
   }
 
   function clear() {
-    resetNavigation = true;
+    skipSearchUrlSave = true;
     try {
       window.sessionStorage.removeItem(STORAGE_KEY);
+      window.sessionStorage.removeItem(FORM_KEY);
     } catch (error) {
       // Session storage may be disabled; reset navigation must still work.
     }
     updateNavigation("");
+  }
+
+  function bindSearchForm(form) {
+    const url = searchUrl(window.location.href);
+    if (!url) return;
+
+    function rememberForm() {
+      try {
+        const values = new URLSearchParams();
+        for (const key of SEARCH_FIELDS) values.set(key, form.elements.namedItem(key).value);
+        window.sessionStorage.setItem(FORM_KEY, values.toString());
+      } catch (error) {
+        // The form still works without session storage.
+      }
+    }
+
+    if (hasSearchParams(url)) {
+      rememberForm();
+    } else {
+      try {
+        const saved = new URLSearchParams(window.sessionStorage.getItem(FORM_KEY) || "");
+        for (const key of SEARCH_FIELDS) {
+          if (!saved.has(key)) continue;
+          const control = form.elements.namedItem(key);
+          control.value = saved.get(key);
+          if (control.tagName === "SELECT") control.dispatchEvent(new Event("change"));
+        }
+      } catch (error) {
+        // Keep the server-rendered defaults if storage is unavailable.
+      }
+    }
+
+    form.addEventListener("input", () => {
+      // Keep edits as a draft instead of submitting them or replaying stale results.
+      if (!skipSearchUrlSave) clear();
+      rememberForm();
+    });
   }
 
   function summaryUrl(value) {
@@ -177,7 +216,7 @@
   }
 
   function initialize() {
-    resetNavigation = false;
+    skipSearchUrlSave = false;
     summaryResetNavigation = false;
     saveCurrentUrl();
     updateNavigation();
@@ -196,7 +235,10 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", initialize);
+  document.addEventListener("DOMContentLoaded", () => {
+    initialize();
+    document.querySelectorAll(".legacy-search-form").forEach(bindSearchForm);
+  });
   window.addEventListener("pageshow", initialize);
   window.addEventListener("pagehide", () => {
     saveCurrentUrl();
