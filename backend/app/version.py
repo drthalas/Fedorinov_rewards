@@ -1,3 +1,3 @@
 APP_NAME = "Награды и награждённые"
-APP_VERSION = "2.0.50"
-APP_VERSION_DATE = "2026-12-22"
+APP_VERSION = "2.0.51"
+APP_VERSION_DATE = "2026-12-23"
