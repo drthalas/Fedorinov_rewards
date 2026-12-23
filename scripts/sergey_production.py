@@ -33,6 +33,38 @@ class ReadRetry(RuntimeError):
     pass
 
 
+def failure_kind(stderr,status):
+    """Keep only a fixed diagnostic class. CLI output can contain credentials and URLs."""
+    text=stderr.lower()
+    if status==429 or b'rate limit' in text:return 'rate_limit'
+    if status in (401,403) or any(t in text for t in (b'authentication failed',b'permission denied',
+            b'not accessible by integration',b'not logged',b'bad credentials',b'forbidden',
+            b'not authorized',b'authentication required',b'permission was denied')):return 'access'
+    if status in (408,500,502,503,504):return 'server'
+    if status is not None or any(t in text for t in (b'already exists',b'validation failed',
+            b'protected branch',b'rejected',b'non-fast-forward',b'stale info')):return 'rejected'
+    if b'certificate' in text or b'host key' in text:return 'trust'
+    if any(t in text for t in (b'no such host',b'could not resolve',b'name resolution',
+            b'nodename nor servname',b'getaddrinfo',b'lookup api.github.com')):return 'dns'
+    if any(t in text for t in (b'dial tcp',b'connection refused',b'network is unreachable',
+            b'could not connect',b'tls handshake timeout')):return 'connect'
+    if any(t in text for t in (b'timeout',b'timed out',b'deadline exceeded')):return 'timeout'
+    if any(t in text for t in (b'connection reset',b'broken pipe',b'eof',b'error connecting to',
+            b'connection closed',b'connection was closed',b'remote end hung up')):return 'disconnect'
+    return 'unknown'
+
+
+def command_error(args,cause,status=None):
+    exc=ReadRetry('remote_command_failed')
+    exc.cause=cause
+    exc.http_status=status
+    if args[:2]==['git','push']:
+        exc.write='push'
+    elif args[:2]==['gh','release'] and args[2] in ('create','upload','edit'):
+        exc.write=args[2]
+    return exc
+
+
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
@@ -149,11 +181,17 @@ class LiveAdapter:
     def command(self,args,*,binary=False,not_found=False):
         try:
             r=subprocess.run(args,cwd=self.work,capture_output=True,timeout=60)
-        except (OSError,subprocess.TimeoutExpired):
-            self.diagnostic(args,error='transport_unavailable')
-            raise ReadRetry('transport_unavailable') from None
-        status=re.search(rb'HTTP\s+(\d{3})',r.stderr)
-        self.diagnostic(args,exit_code=r.returncode,http_status=int(status[1]) if status else None)
+        except (OSError,subprocess.TimeoutExpired) as exc:
+            cause='timeout' if isinstance(exc,subprocess.TimeoutExpired) else 'local'
+            self.diagnostic(args,error=cause)
+            raise command_error(args,cause) from None
+        match=re.search(rb'HTTP(?:/[\d.]+)?\s+(\d{3})\b',r.stderr,re.I)
+        status=int(match[1]) if match else None
+        cause=failure_kind(r.stderr,status) if r.returncode else None
+        if cause=='unknown' and r.returncode==1 and status is None and args[:2]==['gh','release']:
+            # The CLI explicitly reported failure; this still never permits a blind retry.
+            cause='cli_failed'
+        self.diagnostic(args,exit_code=r.returncode,http_status=status,error=cause)
         if r.returncode:
             if not_found and b'HTTP 404' in r.stderr:return None
             diagnostic=(r.stderr+r.stdout).lower()
@@ -161,7 +199,7 @@ class LiveAdapter:
                 raise DeliveryBlocked('main_branch_policy_rejected')
             if b'host key verification failed' in diagnostic:
                 raise DeliveryBlocked('git_host_identity_verification_failed')
-            raise ReadRetry('remote_command_failed')
+            raise command_error(args,cause,status)
         return r.stdout if binary else r.stdout.decode().strip()
 
     def git(self,*args):return self.command(['git',*args])
@@ -174,14 +212,21 @@ class LiveAdapter:
     def refs(self):
         lines=self.git('ls-remote','origin','refs/heads/main','refs/tags/v'+self.release_version,'refs/tags/v'+self.release_version+'^{}').splitlines()
         return {line.split()[1]:line.split()[0] for line in lines}
-    def release(self):
-        # The tag endpoint returns published releases, not the draft we just created.
-        matches=[]
+    def release_inventory(self):
+        # The tag endpoint alone cannot prove a private draft is absent.
+        rows=[]
         for page in range(1,101):
             releases=self.api(f'releases?per_page=100&page={page}')
-            matches.extend(r for r in releases if r['tag_name']=='v'+self.release_version)
-            if len(releases)<100:break
-        else:raise ReadRetry('release_list_pagination_incomplete')
+            if not isinstance(releases,list) or len(releases)>100:
+                raise ReadRetry('release_list_pagination_incomplete')
+            rows.extend(releases)
+            if len(releases)<100:
+                if len({r['id'] for r in rows})!=len(rows):raise ReadRetry('release_list_pagination_incomplete')
+                return rows
+        raise ReadRetry('release_list_pagination_incomplete')
+
+    def release(self):
+        matches=[r for r in self.release_inventory() if r['tag_name']=='v'+self.release_version]
         if len(matches)>1:raise DeliveryBlocked('duplicate_release_records')
         return self.api('releases/'+str(matches[0]['id'])) if matches else None
 

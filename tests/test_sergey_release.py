@@ -599,6 +599,7 @@ class ReleaseTest(unittest.TestCase):
                 mutations.append(v['id'])
                 item.update(description=v['text'],state=dict(id='done',type='completed'))
                 if len(mutations)==1:raise TimeoutError
+                return dict(issueUpdate=dict(success=True))
             return dict(issue=item)
         adapter.linear=SimpleNamespace(call=call)
         with self.assertRaises(TimeoutError):adapter.linear_results(run,True)

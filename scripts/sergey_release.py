@@ -73,6 +73,12 @@ ERRORS={
     'windows_verify_failed':'Версия установлена. Проверка версии или доступности данных в Edge не прошла.',
     'uncertain':'Нет подтверждения операции. Нужна сверка, повторная отправка запрещена.',
     'github_pending':'GitHub ещё не вернул результат. Проверяем состояние без повторной отправки.',
+    'write_pending':'Сверяем результат с сервисом. Уже выполненные действия не повторяем.',
+    'write_exhausted':'После повторной попытки подтверждения нет. Дальше доступна только сверка.',
+    'recovery_access':'Нет подтверждённых прав для восстановления. Повторная отправка остановлена.',
+    'write_rejected':'Сервис отклонил изменение. Проверьте права и параметры операции.',
+    'release_inventory_incomplete':'Не удалось проверить полный список выпусков и черновиков. Повторная запись не выполнялась.',
+    'recovery_state_changed':'При повторной сверке изменилось внешнее состояние. Нужна проверка.',
     'release_conflict':'В GitHub найдена другая версия или изменился main.',
     'linear_changed':'Изменились постановка или статус задачи в Linear.',
     'knowledge_missing':'Нет проверенного описания изменений для выпуска.',
@@ -133,10 +139,40 @@ def incident(run,code,exc):
         kind='other'
     data=dict(operation=step,kind=kind,code=code,
               elapsed=max(0,int(time.time()-run.get('activity_at',time.time()))))
+    cause=getattr(exc,'cause',None)
+    if cause in steward.TRANSIENT_CAUSES+('access','rejected','trust','unknown','local'):
+        data['cause']=cause
+        status=getattr(exc,'http_status',None)
+        if type(status) is int and 100<=status<=599:data['http']=status
+        if step==run['stage'] and step in steward.RECOVERABLE_WRITES and getattr(exc,'write',None)==steward.RECOVERABLE_WRITES[step]:
+            data['write']=exc.write
     limit=getattr(exc,'timeout',None)
     if kind=='TimeoutExpired' and type(limit) in (float,int) and 0<limit<=3600:
         data['timeout']=int(limit)
     return data
+
+
+def last_cause(run):
+    # A later failed read must not erase the reason we first entered recovery.
+    for event in reversed(run.get('events',[])):
+        if event.get('stage')!=run['stage']:continue
+        incident=event.get('incident') or {}
+        detail={'dns':'Не удалось определить адрес сервиса.',
+                'connect':'Не удалось установить соединение.',
+                'timeout':'Время ожидания ответа истекло.',
+                'disconnect':'Соединение было прервано.',
+                'server':'Внешний сервис вернул ошибку.',
+                'rate_limit':'Сервис временно ограничил число запросов.',
+                'access':'Сервис отказал в доступе.',
+                'trust':'Не подтверждена подлинность сервиса.',
+                'rejected':'Запрос отклонён сервисом.',
+                'local':'Не удалось запустить локальную команду.',
+                'cli_failed':'Команда GitHub завершилась с кодом 1 без подтверждения операции.'
+                }.get(incident.get('cause'))
+        if detail:
+            status=incident.get('http')
+            return detail+(' HTTP '+str(status) if type(status) is int and 100<=status<=599 else '')
+    return ''
 
 
 def failure_text(code,final):
@@ -146,6 +182,7 @@ def failure_text(code,final):
             'windows_uncertain':'Не удалось подтвердить результат установки. Не запускайте обновление повторно.',
             'windows_installing':'Нет подтверждения перезапуска. Не запускайте обновление повторно.',
             'github_pending':'GitHub не подтвердил операцию. Нужна сверка результата.',
+            'write_pending':'Сервис не подтвердил результат. Требуется сверка без повторной записи.',
             'remote_unavailable':'Не удалось завершить сверку. Проверьте доступность сервиса.',
         }
         if code in stopped:return stopped[code]
@@ -161,6 +198,8 @@ def present_activity(run,label,progress):
     public='Опубликован · ' if 'publish' in run['receipts'] else ''
     last=run.get('incident',{})
     where=ACTIVITY.get(last.get('operation'),STEPS[stage])
+    if state=='waiting' and reason=='write_pending':
+        return public+'Сверяем результат',STEPS[stage]+'. '+ERRORS['write_pending']
     if state=='diagnosing':
         title='Codex проверяет этап'
         message=('Codex готовит исправление для проверки Александром.' if assistant=='repair'
@@ -403,6 +442,9 @@ def card(s,user,run):
     if run['status']=='blocked' and run.get('incident'):
         where=ACTIVITY.get(run['incident']['operation'])
         if where:progress+='\nПоследний шаг — '+where[0].lower()+where[1:]+'.'
+    if user==owner(s) and run['status']=='blocked':
+        detail=last_cause(run)
+        if detail:progress+='\n'+detail
     if user==owner(s) and run['status']=='blocked' and run.get('repair_draft'):
         progress+='\n'+steward.STATUS['draft']
     if user==owner(s) and run.get('diagnosis') in steward.REASONS and run['status']=='blocked':
@@ -619,7 +661,15 @@ def diagnose(worker, adapter, run, code, exc):
         if stage=='windows' and run.get('verify_only'):
             evidence['verify_only']=True
             binding=b.fingerprint([binding,'verify_only'])
-        decision = guide.recover(binding, case,
+        decision_key=binding
+        failure=run.get('incident',{})
+        if (case['intent'] and stage in steward.RECOVERABLE_WRITES
+                and failure.get('write')==steward.RECOVERABLE_WRITES[stage]
+                and failure.get('cause') in steward.TRANSIENT_CAUSES
+                and not s.meta('release_write_retry:'+run['id']+':'+stage)):
+            evidence.update(write=failure['write'],cause=failure['cause'])
+            decision_key=b.fingerprint([binding,'failed_write',run['intent'][stage]])
+        decision = guide.recover(decision_key, case,
                                  code if code in ERRORS else 'check_failed', evidence)
         active(s, run)
         b.check(b.read(s, key) == run, 'codex_receipt_changed')
@@ -637,10 +687,66 @@ def diagnose(worker, adapter, run, code, exc):
             return False
         run.update(recovery=dict(stage=stage, action=decision['action'], binding=steward.release_key(run)),
                    assistant='recheck', status='waiting', retry_at=time.time()+10)
-        run['events'].append(dict(stage=stage, at=time.time(), recovery=decision['action'], error=code))
+        if decision['action']=='recover_write':
+            run['recovery'].update(write=evidence['write'],cause=evidence['cause'],original=run['intent'][stage])
+        run['events'].append(dict(stage=stage,at=time.time(), recovery=decision['action'], error=code))
         return True
     except Exception:
         return False
+
+# A retry is tied to one immutable execution, the failed command and its original intent.
+# Ambiguous sends, updater actions and crashes without failure evidence are never replayed.
+VISIBILITY_SECONDS=120
+PROBE_SPACING=30
+
+
+def authorize_recovery(s,adapter,run):
+    stage=run['stage']
+    recovery=run['recovery']
+    original=run['intent'][stage]
+    key=KEY+run['plan']['version']
+    fence='release_write_retry:'+run['id']+':'+stage
+    b.check(stage in steward.RECOVERABLE_WRITES and recovery['action']=='recover_write'
+            and recovery['binding']==steward.release_key(run)
+            and recovery.get('write')==steward.RECOVERABLE_WRITES[stage]
+            and recovery.get('cause') in steward.TRANSIENT_CAUSES
+            and recovery.get('original')==original and stage not in run['receipts'],
+            'codex_receipt_changed')
+    active(s,run)
+    require_pass(run)
+    spent=b.read(s,fence)
+    if spent:
+        # Even if the worker crashed after the reservation, only reconciliation is safe.
+        if time.time()-spent['at']<VISIBILITY_SECONDS:raise Wait('write_pending')
+        raise DeliveryBlocked('write_exhausted')
+    first=recovery.get('first')
+    if first and (time.time()-first['at']<PROBE_SPACING or time.time()-original<VISIBILITY_SECONDS):
+        raise Wait('write_pending')
+    evidence=adapter.recovery_probe(stage,run)
+    if first and adapter.reconcile(stage,run) is not None:
+        # A late write became visible between the inventory and the final check.
+        # Let the normal receipt path adopt it on the next tick.
+        raise Wait('write_pending')
+    b.check(isinstance(evidence,str) and re.fullmatch('[a-f0-9]{64}',evidence),'release_inventory_incomplete')
+    now=time.time()
+    with s.transaction():
+        active(s,run)
+        b.check(b.read(s,key)==run and not s.meta(fence),'codex_receipt_changed')
+        if not first:
+            recovery['first']=dict(at=now,evidence=evidence)
+            run['events'].append(dict(stage=stage,at=now,absence_verified=True))
+            b.write(s,key,run)
+        else:
+            b.check(first['evidence']==evidence,'recovery_state_changed')
+            if now-first['at']>=PROBE_SPACING and now-original>=VISIBILITY_SECONDS:
+                reservation=dict(at=now,binding=recovery['binding'],evidence=evidence,original=original)
+                b.write(s,fence,reservation)
+                run['events'].append(dict(stage=stage,at=now,retry_reserved=True))
+                b.write(s,key,run)
+                s.event('release_write_retry',run['plan']['version']+' '+stage)
+                return
+    raise Wait('write_pending')
+
 
 def tick(worker,adapter):
     """Single launchd worker. Durable intent before mutation, verify the external outcome before advancing."""
@@ -713,16 +819,25 @@ def tick(worker,adapter):
             receipt=adapter.reconcile(stage,run)
             if receipt is None:
                 active(s,run)
-                if recovery and (recovery['action']=='reconcile' or (
-                      recovery['action']=='retry_probe' and stage in steward.EXTERNAL and stage in run['intent'])):
-                    raise DeliveryBlocked('uncertain')
-                if stage in ('record','archive','manifest','publish') and stage in run['intent']:
-                    if time.time()-run['intent'][stage]<120:raise Wait('github_pending')
-                if stage in run['intent'] and stage in ('merge','tag','record','archive','manifest','publish','notify_primary','notify_copy'):
-                    raise DeliveryBlocked('uncertain')
-                if stage not in run['intent']:
-                    run['intent'][stage]=time.time()
-                    save()
+                if recovery and recovery['action']=='recover_write':
+                    authorize_recovery(s,adapter,run)
+                    active(s,run)
+                else:
+                    if stage in ('record','archive','manifest','publish') and stage in run['intent']:
+                        if time.time()-run['intent'][stage]<VISIBILITY_SECONDS:raise Wait('github_pending')
+                    if recovery and (recovery['action']=='reconcile' or (
+                          recovery['action']=='retry_probe' and stage in steward.EXTERNAL and stage in run['intent'])):
+                        raise DeliveryBlocked('uncertain')
+                    if stage in run['intent'] and s.meta('release_write_retry:'+run['id']+':'+stage):
+                        raise DeliveryBlocked('write_exhausted')
+                    if stage in run['intent'] and (stage in steward.RECOVERABLE_WRITES or stage in ('notify_primary','notify_copy')):
+                        raise DeliveryBlocked('uncertain')
+                    if stage not in run['intent']:
+                        if recovery and recovery['action']=='retry_probe' and stage in steward.RECOVERABLE_WRITES:
+                            run.pop('recovery')
+                            run.pop('diagnosis',None)
+                        run['intent'][stage]=time.time()
+                        save()
                 report(stage)
                 receipt=adapter.execute(stage,run)
                 if receipt is None:
@@ -778,6 +893,9 @@ def tick(worker,adapter):
         retry=isinstance(exc,(Wait,TimeoutError,ConnectionError)) or type(exc).__name__ in ('ReadRetry','ApiError','TimeoutExpired','URLError')
         if retry and not isinstance(exc,Wait):code='remote_unavailable'
         if code=='codex_stage_unavailable':retry=True
+        if stage in steward.RECOVERABLE_WRITES and getattr(exc,'cause',None) in ('access','rejected','trust','local'):
+            code='recovery_access' if exc.cause=='access' else 'write_rejected'
+            retry=False
         if code=='codex_review_stopped' and getattr(exc,'reason',None) in steward.REASONS:
             run['diagnosis']=exc.reason
         transient=code=='remote_unavailable' or code in UNEXPECTED_WAITS
@@ -807,6 +925,9 @@ def tick(worker,adapter):
         run.pop('assistant',None)
         detail=getattr(exc,'detail','') if isinstance(exc,Wait) and code in ('windows_busy','windows_cleanup_wait') else ''
         run.update(error=code,detail=detail,status='waiting' if retry else 'blocked',retry_at=time.time()+20)
+        if retry and code=='write_pending':
+            # Older Mini App servers also recognize this as an active check.
+            run['assistant']='recheck'
         # A normal installation, a busy PC and manual actions are expected waits.
         # Investigate an unexpected interruption before advertising any failure.
         if (transient or not retry) and not run.get('recovery') and not run.get('diagnosis'):

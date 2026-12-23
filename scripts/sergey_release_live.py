@@ -10,13 +10,13 @@ import urllib.request
 try:
     from . import sergey_bundle as b, sergey_candidate as rc, sergey_release as cycle, sergey_windows as windows
     from .sergey_delivery import DeliveryBlocked, DeliveryStore, ROOT, private_json, contract_hash
-    from .sergey_intake import Store, TEAM_ID, Linear
+    from .sergey_intake import Store, TEAM_ID, Linear, ApiError
     from .sergey_production import LiveAdapter, REPO, sha, fingerprint
     from .sergey_recheck import live_build
 except ImportError:
     import sergey_bundle as b, sergey_candidate as rc, sergey_release as cycle, sergey_windows as windows
     from sergey_delivery import DeliveryBlocked, DeliveryStore, ROOT, private_json, contract_hash
-    from sergey_intake import Store, TEAM_ID, Linear
+    from sergey_intake import Store, TEAM_ID, Linear, ApiError
     from sergey_production import LiveAdapter, REPO, sha, fingerprint
     from sergey_recheck import live_build
 
@@ -133,16 +133,18 @@ class Adapter(LiveAdapter):
         latest=self.api('releases/latest')
         b.check(latest['id']==pre['latest'] or ('publish' in run['intent'] and
                 latest['id']==run['receipts']['record']['release_id']),'release_conflict')
-        if stage in ('package','channel','windows','merge','publish'):
+        recovering=run.get('recovery',{}).get('action')=='recover_write'
+        if stage in ('package','channel','windows','merge','publish') or (
+                recovering and stage in ('tag','record','archive','manifest')):
             self.verify_items(p)
             cycle.phase('railway_read')
             b.check(live_build(b.identity(p['base'],p['items'])),'bundle_preview_changed')
         if stage in ('windows','merge','publish'):
             b.check(sha(rc.CHANNEL/'latest.json')==run['receipts']['channel']['manifest']
                     and sha(rc.CHANNEL/'artifacts'/package['filename'])==package['sha256'],'candidate_conflict')
-        if stage=='merge':
+        if stage=='merge' or (recovering and stage=='tag'):
             b.check(self.git('remote','get-url','origin') in ('git@github.com:'+REPO+'.git','https://github.com/'+REPO+'.git'))
-            if main==old:b.baseline(p['base'])
+            if stage=='merge' and main==old:b.baseline(p['base'])
         if 'windows' in run['receipts']:
             notes=(self.work/'release_notes'/(p['version']+'.md')).read_text()
             rc.atomic(self.root/'release-notes.md',(notes+'\nALE-528 artifact '+fingerprint(self.binding(run))+'\n').encode(),True)
@@ -157,9 +159,75 @@ class Adapter(LiveAdapter):
         elif 'record' not in run['intent']:
             b.check(not self.release(),'release_conflict')
 
-    def linear_results(self,run,apply=False):
+    def recovery_probe(self,stage,run):
+        """Read-only proof for a single recovery attempt. Never infer absence from a failed read."""
+        b.check(stage==run['stage'] and stage in run['intent'] and stage not in run['receipts'],
+                'release_conflict')
+        p=run['plan']
+        if stage=='linear':
+            pending=self.linear_results(run,audit=True)
+            if not pending:raise cycle.Wait('write_pending')
+            return b.fingerprint([run['id'],stage,pending])
+        b.check(stage in ('merge','tag','record','archive','manifest','publish'),'release_conflict')
+        repo=json.loads(self.command(['gh','api','repos/'+REPO]))
+        b.check(repo['full_name'].lower()==REPO.lower() and repo['permissions']['push'] is True,
+                'recovery_access')
+        binding=self.binding(run)
+        marker='ALE-528 artifact '+fingerprint(binding)
+        tag='v'+p['version']
+        inventory=self.release_inventory()
+        latest=run['receipts']['preflight']['latest']
+        b.check(any(q['id']==latest and q['draft'] is False for q in inventory),'release_inventory_incomplete')
+        matches=[]
+        for item in inventory:
+            b.check(type(item['id']) is int and type(item['draft']) is bool
+                    and isinstance(item['tag_name'],str) and 'body' in item and 'name' in item,
+                    'release_inventory_incomplete')
+            same_tag=item['tag_name']==tag
+            same_marker=marker in (item['body'] or '')
+            if same_tag or same_marker or (item['name'] or '').endswith(' '+tag):
+                b.check(same_tag and same_marker,'release_conflict')
+                matches.append(item)
+        b.check(len(matches)<=1,'release_conflict')
+        asset_ids=[]
+        if stage in ('merge','tag','record'):
+            if matches:
+                if stage=='record':raise cycle.Wait('github_pending')
+                raise DeliveryBlocked('release_conflict')
+        else:
+            record=run['receipts']['record']['release_id']
+            b.check(matches and matches[0]['id']==record,'release_conflict')
+            release=self.api('releases/'+str(record))
+            b.check(release['id']==record and release['tag_name']==tag and marker in release['body']
+                    and not release['prerelease'],'release_conflict')
+            if not release['draft'] and stage=='publish':raise cycle.Wait('github_pending')
+            b.check(release['draft'] is True,'release_conflict')
+            expected=[(binding['filename'],binding['zip_sha256'],binding['size'],'archive'),
+                      ('latest.json',binding['manifest_sha256'],Path(self.config['manifest']).stat().st_size,'manifest')]
+            required={'archive':0,'manifest':1,'publish':2}[stage]
+            assets=release['assets']
+            if required<2 and any(a['name']==expected[required][0] for a in assets):
+                raise cycle.Wait('github_pending')
+            b.check(len(assets)==required and all(a['state']=='uploaded' for a in assets),'release_conflict')
+            for name,digest,size,step in expected[:required]:
+                found=self.asset(release,name,digest,size)
+                b.check(found and found==run['receipts'][step],'release_conflict')
+                asset_ids.append(found['asset_id'])
+        refs=self.refs()
+        main=refs.get('refs/heads/main')
+        tag_head=refs.get('refs/tags/'+tag)
+        if (stage=='merge' and main==binding['package_head']) or (stage=='tag' and tag_head==binding['package_head']):
+            raise cycle.Wait('github_pending')
+        b.check(main==(binding['expected_main'] if stage=='merge' else binding['package_head'])
+                and tag_head==(None if stage in ('merge','tag') else binding['package_head']),
+                'release_conflict')
+        return b.fingerprint([repo['id'],binding,stage,main,tag_head,latest,asset_ids,
+                              sorted(q['id'] for q in inventory)])
+
+    def linear_results(self,run,apply=False,*,audit=False):
         version=run['plan']['version']
         complete=[]
+        pending=[]
         for item in run['plan']['items']:
             issue=self.linear.call('query($id:String!){issue(id:$id){id identifier description state{id type}}}',{'id':item['issue']})['issue']
             b.check(issue and issue['identifier']==item['number'],'linear_changed')
@@ -177,9 +245,22 @@ class Adapter(LiveAdapter):
                 complete.append(item['number'])
                 continue
             b.check(contract_hash(text)==item['current'] and issue['state']['id']==self.worker.config['linear_states']['review'],'linear_changed')
+            if audit:
+                pending.append(item['issue'])
+                continue
             if not apply:return None
-            self.linear.call('mutation($id:String!,$state:String!,$text:String!){issueUpdate(id:$id,input:{stateId:$state,description:$text}){success}}',
-                             {'id':item['issue'],'state':run['receipts']['preflight']['done'],'text':text+suffix})
+            try:
+                result=self.linear.call('mutation($id:String!,$state:String!,$text:String!){issueUpdate(id:$id,input:{stateId:$state,description:$text}){success}}',
+                                        {'id':item['issue'],'state':run['receipts']['preflight']['done'],'text':text+suffix})
+            except (ApiError,TimeoutError,ConnectionError) as exc:
+                reason=getattr(exc,'linear_reason',None)
+                if reason in ('permission','rejected','issue_limit'):
+                    raise DeliveryBlocked('recovery_access' if reason=='permission' else 'write_rejected') from None
+                exc.write='issue_update'
+                exc.cause='rate_limit' if reason=='rate_limit' else 'disconnect'
+                raise
+            b.check(result.get('issueUpdate',{}).get('success') is True,'linear_changed')
+        if audit:return pending
         return self.linear_results(run) if apply else dict(completed=complete)
 
     def reconcile(self,stage,run):

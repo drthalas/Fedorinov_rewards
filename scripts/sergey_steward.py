@@ -30,6 +30,10 @@ TOOLS = {
 }
 EXTERNAL = ('merge', 'tag', 'record', 'archive', 'manifest', 'publish', 'parity',
             'notify_primary', 'notify_copy', 'linear')
+# Only the adapter can attest which mutation failed. A lost response alone is not proof.
+RECOVERABLE_WRITES = {'merge':'push','tag':'push','record':'create','archive':'upload',
+                      'manifest':'upload','publish':'edit','linear':'issue_update'}
+TRANSIENT_CAUSES = ('dns','connect','timeout','disconnect','server','rate_limit','cli_failed')
 REASONS = {
     'ready': 'Проверка пройдена.',
     'transport': 'Сервис не ответил вовремя.',
@@ -66,7 +70,12 @@ Normal requests have already been authorized for this specific scope by the cont
 a guarded procedure, never report that an external operation succeeded. On a normal request use ready.
 On failure choose the safest available recovery. For a recovery action use reason transport (timeout),
 visibility (pending receipt) or evidence (verification needed). Use conflict or defect only with stop.
-reconcile only reads external receipts. verify_installed
+reconcile only reads external receipts. recover_write requests a guarded recovery after a failed
+mutation. Prefer recover_write for a transient failure or cli_failed when offered. cli_failed
+means a completed GitHub CLI process exited 1 without a parsed HTTP response. The controller checks the
+current permissions, release and artifact, observes the state twice and may repeat only the one
+missing step once. It never blindly retries or resends a notification. Use stop for a conflict.
+verify_installed
 can only verify an existing install intent. inspect_package revalidates existing bytes. retry_probe
 only repeats a safe probe or resumes a previously authorized stage before its first intent.
 resume_session continues the SAME previously authorized Windows session before submission.
@@ -162,8 +171,11 @@ def signals(root, stage):
                     continue
                 if isinstance(row, dict) and row.get('tool') in ('gh', 'git'):
                     status = row.get('http_status')
-                    events.append(dict(tool=row['tool'], ok=row.get('exit_code') == 0,
-                                       http=status if type(status) is int and 100 <= status <= 599 else None))
+                    event=dict(tool=row['tool'], ok=row.get('exit_code') == 0,
+                               http=status if type(status) is int and 100 <= status <= 599 else None)
+                    if row.get('error') in TRANSIENT_CAUSES+('access','rejected','trust','unknown','local'):
+                        event['cause']=row['error']
+                    events.append(event)
     return dict(commands=events)
 
 
@@ -217,6 +229,10 @@ def recovery_options(stage, code, intent, evidence, manual=False):
         return ['reconcile']
     if stage == 'channel' and intent and evidence.get('channel_intent') and code == 'remote_unavailable':
         return ['inspect_channel']
+    if (intent and code=='remote_unavailable' and stage in RECOVERABLE_WRITES
+            and evidence.get('write')==RECOVERABLE_WRITES[stage]
+            and evidence.get('cause') in TRANSIENT_CAUSES):
+        return ['recover_write','reconcile']
     if stage in EXTERNAL and code in ('uncertain', 'notification_uncertain', 'remote_unavailable',
                                       'check_failed', 'github_pending', 'public_parity_pending'):
         return ['reconcile'] if intent else ['retry_probe']
