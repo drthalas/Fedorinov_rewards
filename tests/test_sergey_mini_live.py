@@ -644,6 +644,88 @@ class MiniTests(unittest.TestCase):
         self.send('confirm')
         self.assertEqual(self.s.db.execute("SELECT count(*) FROM outbox WHERE kind='linear'").fetchone()[0],2)
 
+    def confirmed_request(self,operator=11,kind='new'):
+        from scripts import sergey_policy as policy
+        self.s.set_meta('identity',json.dumps([900,11,22]))
+        self.s.set_meta('sergey_admission','open')
+        policy.enable_owner_view(self.s,900,22,11)
+        actor=policy.interface_user(self.s,operator)
+        def submit(cmd,**extra):
+            view=flow.snapshot(self.s,actor)
+            args=dict(command=cmd,id=str(uuid.uuid4()),version=view['version'],**extra)
+            flow.mutate(self.s,operator,args,release_reader=lambda:'2.0.40')
+        submit(kind)
+        submit('input',kind='text',text='Личное описание')
+        state=flow.load(self.s,actor)
+        draft=flow.draft(state)
+        draft.update(tier='T3',phase='ready',analysis=dict(title='Изменить поиск',screen='Поиск',
+            steps=['Открыть поиск'],actual='Нет',expected='Есть',scope=['Изменение'],frozen=['Данные'],
+            acceptance=['Проверить'],image_observations=[]))
+        flow.save(self.s,actor,state)
+        self.assertFalse(self.s.db.execute("SELECT 1 FROM outbox WHERE kind='telegram'").fetchone())
+        submit('confirm',release_version='2.0.40')
+        item=self.s.db.execute("SELECT * FROM outbox WHERE kind='linear' ORDER BY rowid DESC").fetchone()
+        payload=json.loads(item['payload'])
+        return item,dict(id=payload['id'],identifier='ALE-900',description=payload['description'],
+                         url='https://linear.app/drthalas/issue/ALE-900/test')
+
+    def test_owner_gets_one_notice_for_sergey_after_linear_ack(self):
+        from scripts.sergey_intake import dispatch_one
+        from unittest.mock import Mock
+        self.s.set_meta('owner_view','sergey')
+        item,result=self.confirmed_request()
+        bot,api=Mock(),Mock()
+        api.create.return_value=result
+        bot.call.return_value={'message_id':17}
+        self.assertTrue(dispatch_one(self.s,bot,api))
+        bot.call.assert_not_called()
+        self.restart()
+        self.assertTrue(dispatch_one(self.s,bot,api))
+        method,notice=bot.call.call_args.args
+        self.assertEqual((method,notice['chat_id']),('sendMessage',22))
+        self.assertEqual(notice['text'],'Сергей создал задачу\nALE-900 · T3\n\nИзменить поиск')
+        self.assertEqual(notice['reply_markup']['inline_keyboard'][0][0]['url'],
+                         'https://linear.app/drthalas/issue/ALE-900')
+        self.assertNotIn('Личное описание',str(notice))
+        complete_linear(self.s,item,result)
+        self.assertFalse(dispatch_one(self.s,bot,api))
+        self.assertEqual(bot.call.call_count,1)
+        api.create.assert_called_once()
+
+    def test_recovered_bug_notification_and_ambiguous_send(self):
+        from scripts.sergey_intake import dispatch_one,reconcile_linear,ApiError
+        from unittest.mock import Mock
+        item,result=self.confirmed_request(kind='bug')
+        bot,api=Mock(),Mock()
+        api.create.side_effect=ApiError('timeout')
+        api.find.side_effect=[None,result]
+        dispatch_one(self.s,bot,api)
+        self.restart()
+        self.assertEqual(reconcile_linear(self.s,api),0)
+        self.assertFalse(dispatch_one(self.s,bot,api))
+        self.assertEqual(reconcile_linear(self.s,api),1)
+        self.assertEqual(reconcile_linear(self.s,api),0)
+        bot.call.side_effect=ApiError('timeout')
+        self.assertTrue(dispatch_one(self.s,bot,api))
+        notice=bot.call.call_args.args[1]
+        self.assertEqual(notice['chat_id'],22)
+        self.assertIn('Сергей зарегистрировал баг',notice['text'])
+        self.restart()
+        self.assertFalse(dispatch_one(self.s,bot,api))
+        self.assertEqual(bot.call.call_count,1)
+        self.assertEqual(flow.row(self.s,json.loads(item['payload'])['draft_id'])['stage'],'queued')
+
+    def test_no_owner_notice_for_either_owner_profile(self):
+        from scripts.sergey_intake import dispatch_one
+        from unittest.mock import Mock
+        bot,api=Mock(),Mock()
+        for role in ('owner','sergey'):
+            self.s.set_meta('owner_view',role)
+            _,api.create.return_value=self.confirmed_request(operator=22)
+            self.assertTrue(dispatch_one(self.s,bot,api))
+            self.assertFalse(dispatch_one(self.s,bot,api))
+        bot.call.assert_not_called()
+
     def test_sergey_notification_and_no_replay(self):
         self.s.set_meta('identity',json.dumps([900,11,22]))
         intake=Intake(self.s,11,22)

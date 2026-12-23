@@ -88,6 +88,13 @@ class Mirror(unittest.TestCase):
             row=flow.row(self.s,d['id'])
             self.assertEqual((row['user_id'],row['identifier'],row['stage']),(11,'TEST-1','queued'))
             self.assertTrue(m.preview.confirmed_mini(self.s,row))
+            bot=Mock()
+            bot.call.return_value={'message_id':7}
+            self.assertTrue(intake.dispatch_one(self.s,m.Notices(bot,100),issues))
+            notice=bot.call.call_args.args[1]
+            self.assertEqual(notice['chat_id'],100)
+            self.assertIn('ТЕСТ · Александр\nСергей создал задачу\nTEST-1 · T2',notice['text'])
+            self.assertNotIn('reply_markup',notice)
             send(22,'list')
             view=send(22,'show_delegated')
             self.assertEqual(view['tasks'][0]['number'],'TEST-1')

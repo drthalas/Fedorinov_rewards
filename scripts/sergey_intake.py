@@ -817,6 +817,31 @@ class Linear:
                 and len(data['issues']['nodes'])>=250)
 
 
+def notify_owner_created(store: Store, draft: dict, payload: dict, result: dict):
+    """Enqueue with the Linear receipt, including a receipt recovered after a timeout."""
+    author = draft["user_id"]
+    if (author == policy.OWNER_AS_REQUESTER or draft.get("role") != "sergey"
+            or not draft.get("mini") or not draft.get("confirmation_update")
+            or draft.get("test_only") or payload.get("test_only")
+            or policy.role(store, author) != "sergey"):
+        return
+    owner = int(store.meta("owner_preview_owner", "0"))
+    if policy.role(store, owner) != "owner" or owner == author:
+        return
+    number = result["identifier"]
+    event = "Сергей зарегистрировал баг" if payload.get("kind") == "bug" else "Сергей создал задачу"
+    title = " ".join(safe_text(payload["title"]).split())
+    if len(title) > 200:
+        title = title[:199].rstrip() + "…"
+    notice = dict(chat_id=owner, text=f"{event}\n{number} · {draft['tier']}\n\n{title}",
+                  disable_web_page_preview=True)
+    if re.fullmatch(r"ALE-[0-9]+", number):
+        notice["reply_markup"] = {"inline_keyboard": [[
+            {"text": "Открыть в Linear", "url": "https://linear.app/drthalas/issue/" + number}
+        ]]}
+    store.enqueue("owner-created:" + result["id"], "telegram", notice)
+
+
 def complete_linear(store: Store, item: dict, result: dict):
     payload = json.loads(item["payload"])
     if result.get("id") != payload["id"] or not str(result.get("url", "")).startswith("https://linear.app/"):
@@ -830,6 +855,7 @@ def complete_linear(store: Store, item: dict, result: dict):
         except ImportError:from sergey_preview import enqueue_created
         enqueue_created(store,draft,payload,result)
     if payload.get('mini'):
+        notify_owner_created(store, draft, payload, result)
         store.event("linear_created", draft["id"])
         return
     text=f"Задача создана: {result['url']}\n{draft['tier']}. "+('Owner preview-пилот: T1/T2 — очередь до Railway; T3/T4 — решение Owner. Релизные стадии выключены.' if draft.get('owner_preview_mode') else 'Исполнение ожидает разрешения. Откройте «Мои задачи».')
